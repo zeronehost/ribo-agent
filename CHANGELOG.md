@@ -4,6 +4,12 @@
 > 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
 
+## [0.0.5] — 2026-11-27
+
+### 变更（Changed）
+
+- **发布工作流改为纯 tag 触发**：独立的 `docs.yml` 合并进 `release.yml`（新增 `docs-build` / `docs-deploy` 两个 job），mdBook 文档随推送 `v*` tag 自动部署到 GitHub Pages，不再有手动部署或随 main 分支部署；同时移除 `release.yml` 的 `workflow_dispatch` 手动入口与「仅构建不发布 / 仅同步到 Gitee」两种手动模式，全部 job 统一由 tag 推送触发，Gitee 同步的 tag 直接取 `github.ref_name`。
+
 ## [v0.0.4] — 2026-11-27
 
 ### 新增（Added）
