@@ -26,6 +26,7 @@ use std::collections::BTreeMap;
 
 use ra_core::error::RiboResult;
 
+use crate::events::PluginEventKind;
 use crate::traits::ToolManifest;
 use crate::wasm::abi::parse_manifest;
 
@@ -34,12 +35,33 @@ use crate::wasm::abi::parse_manifest;
 /// 结构与 guest ABI 的 manifest JSON 同构（`plugin_id` + `tools`），
 /// 经 [`AuthorityManifest::from_json`] 解析——`timeout_hint_ms` 走与
 /// guest 自述相同的双向钳制，保证两侧比较语义一致。
+///
+/// `event_subscribe` 是**宿主扩展字段**（事件订阅白名单）：由宿主侧载
+/// 声明，guest 自述不参与订阅授权（见 [`RawAuthorityManifest`]）。
 #[derive(Debug, Clone)]
 pub struct AuthorityManifest {
   /// 权威 plugin_id：与 guest 自述不一致 → 拒绝加载。
   pub plugin_id: String,
   /// 权威工具清单：逐项比对名称 / schema / 超时 / 幂等 / 内存覆写。
   pub tools: Vec<ToolManifest>,
+  /// 宿主授权的事件订阅白名单（缺省空 = 不订阅，`on_event` 不被调用）。
+  pub event_subscribe: Vec<PluginEventKind>,
+}
+
+/// 权威清单的宿主扩展字段解析（**仅宿主侧**，与 guest 自述 ABI 隔离）。
+///
+/// 刻意**不**把 `event_subscribe` 加进 [`crate::wasm::abi::parse_manifest`]
+/// 的 `RawPluginManifest`——那会让 guest 通过自述清单伪造订阅授权。
+/// 本结构只声明宿主扩展字段，serde 默认忽略其余字段；`plugin_id` / `tools`
+/// 仍由 `parse_manifest` 解析（复用超时钳制逻辑，不复制实现）。
+#[derive(Debug, serde::Deserialize)]
+struct RawAuthorityManifest {
+  /// 宿主授权的事件订阅白名单（缺省为空 = 不订阅）。
+  ///
+  /// serde 严格解析：未知字符串（如拼写错误）直接反序列化失败，
+  /// 装配期 Fail-Fast，不进入运行时静默过滤。
+  #[serde(default)]
+  event_subscribe: Vec<PluginEventKind>,
 }
 
 impl AuthorityManifest {
@@ -47,13 +69,24 @@ impl AuthorityManifest {
   ///
   /// # Errors
   ///
-  /// JSON 结构非法 → `plugin.plugin_exec_failed`（与 guest manifest
-  /// 解析同一错误域）。
+  /// - JSON 结构非法 → `plugin.plugin_exec_failed`（与 guest manifest
+  ///   解析同一错误域）；
+  /// - `event_subscribe` 含未知标签 → 同上（含原始解析错误，装配期
+  ///   Fail-Fast，不静默降级为空订阅）。
   pub fn from_json(bytes: &[u8]) -> RiboResult<Self> {
     let m = parse_manifest(bytes)?;
+    let raw: RawAuthorityManifest =
+      serde_json::from_slice(bytes).map_err(|e| {
+        crate::error::plugin_exec_failed(
+          &m.plugin_id,
+          "authority manifest",
+          &format!("invalid event_subscribe: {e}"),
+        )
+      })?;
     Ok(Self {
       plugin_id: m.plugin_id,
       tools: m.tools,
+      event_subscribe: raw.event_subscribe,
     })
   }
 }
@@ -154,6 +187,7 @@ mod tests {
     AuthorityManifest {
       plugin_id: plugin_id.to_string(),
       tools: names.iter().map(|n| tool(n)).collect(),
+      event_subscribe: Vec::new(),
     }
   }
 
@@ -202,6 +236,7 @@ mod tests {
         } }),
         ..tool("echo")
       }],
+      event_subscribe: Vec::new(),
     };
     let tools = vec![tool("echo")];
     let err = check_authority("t", &tools, &auth).expect_err("must reject");
@@ -219,6 +254,47 @@ mod tests {
     let err = check_authority("t", &[], &auth).expect_err("must reject");
     assert!(
       err.message().contains("authority manifest mismatch"),
+      "got: {}",
+      err.message()
+    );
+  }
+
+  // 场景：manifest 缺省 event_subscribe → 解析成功且订阅为空（旧清单零行为变化）。
+  #[test]
+  fn missing_event_subscribe_defaults_to_empty() {
+    let auth = AuthorityManifest::from_json(br#"{"plugin_id":"t","tools":[]}"#)
+      .expect("valid manifest");
+    assert!(auth.event_subscribe.is_empty());
+  }
+
+  // 场景：合法 event_subscribe → 解析为对应 kind 集合。
+  #[test]
+  fn event_subscribe_parses_kinds() {
+    let auth = AuthorityManifest::from_json(
+      br#"{"plugin_id":"t","tools":[],
+           "event_subscribe":["turn_start","tool_execution_end"]}"#,
+    )
+    .expect("valid manifest");
+    assert_eq!(
+      auth.event_subscribe,
+      vec![
+        PluginEventKind::TurnStart,
+        PluginEventKind::ToolExecutionEnd,
+      ]
+    );
+  }
+
+  // 场景：event_subscribe 含未知标签（拼写错误）→ 装配期 Fail-Fast，
+  // 不静默降级为空订阅。
+  #[test]
+  fn unknown_event_kind_fails_fast() {
+    let err = AuthorityManifest::from_json(
+      br#"{"plugin_id":"t","tools":[],
+           "event_subscribe":["turn_starts"]}"#,
+    )
+    .expect_err("unknown variant must fail");
+    assert!(
+      err.message().contains("unknown variant"),
       "got: {}",
       err.message()
     );

@@ -13,9 +13,10 @@
 use std::time::Duration;
 
 use async_trait::async_trait;
-use ra_agent::events::AgentEvent;
 use ra_core::error::RiboResult;
 use ra_tools::context::ToolContext;
+
+use crate::events::PluginEventTag;
 
 /// 插件抽象：插件生态的语言无关声明边界。
 ///
@@ -59,9 +60,28 @@ pub trait Plugin: Send + Sync {
     ctx: &ToolContext,
   ) -> RiboResult<serde_json::Value>;
 
-  /// 可选事件订阅（宿主当前**不调用**；经 Manifest 门禁启用后仅
-  /// 转发脱敏元事件 / `type_tag`，避免对话内容泄露与广播路径阻塞）。
-  fn on_event(&self, _event: &AgentEvent) {}
+  /// 可选事件订阅：仅接收宿主授权（Manifest `event_subscribe`）且已投影为
+  /// [`PluginEventTag`] 的脱敏元事件。默认空实现——未声明订阅的插件
+  /// 永远不会被调用。
+  ///
+  /// # 契约：best-effort 旁路监听
+  ///
+  /// - 本回调是**同步、尽力而为**的旁路通知：不保证送达、不保证实时，
+  ///   绝不参与回合结果判定；宿主广播满缓冲会丢帧（`Lagged`），插件
+  ///   不得依赖事件做状态一致性判断；
+  /// - **禁止**在回调内做 IO、sleep、锁等待或任何可能阻塞的操作；
+  /// - 若插件需要缓冲事件，必须使用**有界通道或环形缓冲区**，满载时
+  ///   主动丢弃最旧事件；**不得使用无界队列**——主循环产出可能远快于
+  ///   插件消费，无界缓冲会造成内存无限增长；
+  /// - 宿主侧 `broadcast` 的容量上限是第一道背压防线，插件侧有界缓冲
+  ///   是第二道；
+  /// - 同一插件收到的事件**严格按发射顺序（FIFO）**送达；不同插件之间
+  ///   互不共享状态（某插件 panic 被 `catch_unwind` 隔离，不影响其他插件）。
+  ///
+  /// 实现方在类型上只能拿到 [`PluginEventTag`]（白名单投影产物），无法
+  /// 访问消息正文、工具参数或工具结果——脱敏由宿主 [`crate::events::
+  /// project_event`] 统一保证，插件侧不做、也无需再做权限校验。
+  fn on_event(&self, _event: &PluginEventTag) {}
 }
 
 /// 插件工具声明：适配器据此生成 `AgentTool`。

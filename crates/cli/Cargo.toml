@@ -29,6 +29,8 @@ jiff = { workspace = true }
 dirs = { workspace = true }
 rpassword = { workspace = true }
 tokio = { workspace = true }
+# 插件事件分发器的取消令牌（CliSession::spawn_event_dispatcher 装配）
+tokio-util = { workspace = true }
 tracing = { workspace = true }
 tracing-appender = { workspace = true }
 tracing-subscriber = { workspace = true }

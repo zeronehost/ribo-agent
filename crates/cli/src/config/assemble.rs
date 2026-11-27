@@ -21,6 +21,10 @@ use ra_harness::{
   SkillsLoader, SystemPromptBuilder, load_instructions,
 };
 use ra_plugins::acl::{PluginAcl, UrlPolicy};
+use ra_plugins::dispatcher::{
+  DispatcherHandle, PluginEventDispatcher, Subscriptions,
+};
+use ra_plugins::events::PluginEventKind;
 use ra_plugins::provenance::{
   SignedAuthority, TrustedKeys, VerificationPolicy,
 };
@@ -91,6 +95,13 @@ pub struct CliSession {
   pub plugin_registry: Option<Arc<PluginRegistry>>,
   /// 装配期加载成功的插件 ID（启动横幅 / 装配摘要展示）。
   pub loaded_plugins: Vec<String>,
+  /// 装配期构造的插件事件分发器（**已构造、未 spawn**）：`tokio::spawn`
+  /// 上移到入口（`spawn_event_dispatcher`），装配层保持零 runtime 依赖。
+  /// 无授权订阅的插件 → `None`（零开销、零行为变化）。
+  pub event_dispatcher: Option<PluginEventDispatcher>,
+  /// 入口 spawn 后的分发器句柄（退出路径 `shutdown_event_dispatcher`
+  /// 取消并回收 task）。
+  pub event_dispatcher_handle: Option<DispatcherHandle>,
 }
 
 /// 解析示例用模型 ID。
@@ -880,6 +891,12 @@ fn collect_plugin_specs(outcome: &LoadOutcome) -> RiboResult<Vec<PluginSpec>> {
 /// 跨源 `plugin_id` 冲突并**致命**（列出全部来源）；`true` 时降级为
 /// Warning + 首声明胜出（与 registry 二道防线行为一致）。
 ///
+/// 同时返回事件订阅白名单（`plugin_id → 已授权事件种类`）：来自
+/// `SignedAuthority.manifest.event_subscribe`（宿主侧载，guest 自述不参与
+/// 订阅授权；未知 kind 已在 `AuthorityManifest::from_json` 装配期
+/// Fail-Fast）。此处做第二层**投影可达性校验**：kind 合法但当前无对应
+/// 投影 → `warn!` 而非运行时静默丢弃（设计 §4.4）。
+///
 /// # Errors
 /// - wasm 文件读取失败（`config.plugin_load_failed`）；
 /// - [`WasmPluginHost::load`] 失败（编译 / manifest / 命名，`plugin.plugin_*`）；
@@ -889,10 +906,11 @@ fn load_and_register_plugins(
   outcome: &LoadOutcome,
   registry: &PluginRegistry,
   allow_duplicate_plugin_id: bool,
-) -> RiboResult<Vec<String>> {
+) -> RiboResult<(Vec<String>, Subscriptions)> {
   let specs = collect_plugin_specs(outcome)?;
   let host = WasmPluginHost::new()?;
   let mut loaded = Vec::with_capacity(specs.len());
+  let mut subscriptions: Subscriptions = Vec::new();
   let mut seen: std::collections::HashMap<String, String> =
     std::collections::HashMap::new();
   let mut duplicates: Vec<(String, Vec<String>)> = Vec::new();
@@ -939,7 +957,29 @@ fn load_and_register_plugins(
       seen.insert(plugin_id.clone(), spec.source.clone());
       registry.register(Arc::clone(&plugin))?;
       tracing::info!(plugin = %plugin_id, "plugin registered");
-      loaded.push(plugin_id);
+      loaded.push(plugin_id.clone());
+      // 事件订阅白名单：仅在插件实际注册时提取（首声明胜出语义一致）
+      if let Some(authority) = spec.authority.as_ref() {
+        let kinds: HashSet<PluginEventKind> = authority
+          .manifest
+          .event_subscribe
+          .iter()
+          .copied()
+          .inspect(|kind| {
+            if !kind.projectable() {
+              // 有授权但无投影：装配期显式告警，不进入运行时静默丢弃
+              tracing::warn!(
+                plugin = %plugin_id,
+                kind = kind.type_tag(),
+                "subscribed event kind has no projection; events will be dropped"
+              );
+            }
+          })
+          .collect();
+        if !kinds.is_empty() {
+          subscriptions.push((plugin_id, kinds));
+        }
+      }
     }
   }
   if !duplicates.is_empty() && !allow_duplicate_plugin_id {
@@ -960,7 +1000,7 @@ fn load_and_register_plugins(
       msg,
     ));
   }
-  Ok(loaded)
+  Ok((loaded, subscriptions))
 }
 
 /// 回合在途句柄：TUI 与 CLI 共用 prompt 发起逻辑。
@@ -979,6 +1019,27 @@ pub struct TurnHandle {
 }
 
 impl CliSession {
+  /// 启动插件事件分发 task（由 CLI/TUI 入口在 runtime 上下文内调用；
+  /// 装配层不 spawn）。
+  ///
+  /// 无订阅插件（`event_dispatcher == None`）时为 no-op——零开销、
+  /// 零行为变化。
+  pub fn spawn_event_dispatcher(&mut self) {
+    if let Some(dispatcher) = self.event_dispatcher.take() {
+      self.event_dispatcher_handle = Some(dispatcher.spawn());
+    }
+  }
+
+  /// 优雅关停插件事件分发 task（Repl / TUI 退出路径调用）。
+  ///
+  /// `tokio::select!` 监听取消令牌，无新事件时也即时收敛；`await join`
+  /// 回收 task。未 spawn（`None`）时为 no-op。
+  pub async fn shutdown_event_dispatcher(&mut self) {
+    if let Some(handle) = self.event_dispatcher_handle.take() {
+      handle.shutdown().await;
+    }
+  }
+
   /// 发起一轮对话并返回在途句柄（结果通道为复位权威，对齐 Repl.turn_done_rx）。
   ///
   /// **Send 边界**：`tokio::spawn` 要求闭包 Future 为 `Send`；`harness`
@@ -1229,23 +1290,23 @@ fn assemble_impl(
     None => true,
   };
 
-  let (plugin_registry, loaded_plugins) =
+  let (plugin_registry, loaded_plugins, subscriptions) =
     if outcome.plugins.enabled && project_code_trusted {
       let registry = PluginRegistry::new(Arc::clone(&manager));
-      let loaded = load_and_register_plugins(
+      let (loaded, subscriptions) = load_and_register_plugins(
         outcome,
         &registry,
         options.allow_duplicate_plugin_id,
       )?;
       tracing::info!(plugins = ?loaded, "plugins assembled");
-      (Some(Arc::new(registry)), loaded)
+      (Some(Arc::new(registry)), loaded, subscriptions)
     } else {
       if outcome.plugins.enabled && !project_code_trusted {
         tracing::info!("plugins skipped: project not code-trusted");
       } else {
         tracing::debug!("plugins disabled, skipping wasm plugin loading");
       }
-      (None, Vec::new())
+      (None, Vec::new(), Vec::new())
     };
   let tools = Arc::new(ToolManagerAdapter::new(Arc::clone(&manager)));
 
@@ -1260,6 +1321,21 @@ fn assemble_impl(
     .with_max_iterations(outcome.session.max_iterations);
   let harness = Arc::new(Harness::new(agent, provider, store));
   let events = harness.subscribe(); // 透传
+
+  // 插件事件分发器（装配只构造、不 spawn；spawn 由入口负责）。
+  // 无订阅插件 → None：不构造、零开销、零行为变化。
+  let event_dispatcher = match plugin_registry.as_ref() {
+    Some(registry) if !subscriptions.is_empty() => {
+      Some(PluginEventDispatcher::new(
+        Arc::clone(registry),
+        harness.subscribe(), // 与 CliSession.events 独立的 receiver
+        subscriptions,
+        tokio_util::sync::CancellationToken::new(),
+      ))
+    }
+    _ => None,
+  };
+
   Ok(CliSession {
     harness,
     events,
@@ -1275,6 +1351,8 @@ fn assemble_impl(
     skill_diagnostics,
     plugin_registry,
     loaded_plugins,
+    event_dispatcher,
+    event_dispatcher_handle: None,
   })
 }
 
