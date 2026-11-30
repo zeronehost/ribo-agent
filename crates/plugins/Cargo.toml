@@ -38,3 +38,5 @@ wasmtime = { workspace = true, optional = true }
 
 [dev-dependencies]
 wat.workspace = true
+# fuel 独立进程用例：把 PDK guest core module 封装为组件（组件-only ABI）
+wit-component.workspace = true

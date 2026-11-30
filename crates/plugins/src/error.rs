@@ -41,7 +41,7 @@ pub const PLUGIN_INTERNAL: &str = "plugin.plugin_internal";
 ///
 /// 注意与 `ra_tools::error::invalid_arguments()`（`tool.invalid_arguments`）
 /// 区分：后者是 LLM 传入的工具参数错，本码是 **guest 传给 host 的
-/// ptr/len/key** 违约（经 `guest_error:` 前缀收敛为 [`PLUGIN_EXEC_FAILED`]）。
+/// ptr/len/key** 违约（经类型化 `result` 收敛为 [`PLUGIN_EXEC_FAILED`]）。
 pub const PLUGIN_INVALID_ARGUMENTS: &str = "plugin.plugin_invalid_arguments";
 /// 错误码：来源校验失败——签名无效 / 摘要不符 / 签名者不在信任列表。
 ///

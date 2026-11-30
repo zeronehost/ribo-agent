@@ -4,6 +4,30 @@
 > 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
 
+## [0.0.5] — 2026-11-30
+
+### 新增（Added）
+
+- **插件事件订阅门禁**：Manifest 通过 `event_subscribe` 声明订阅，宿主只向插件转发 `PluginEventTag` 白名单投影，消息流与工具结果等载荷不进入插件；独立分发 task 承担 panic 隔离与即时取消，未授权订阅在装配期拒绝。
+- **WIT 组件契约 `ribo:plugin@1.0.0`**：`wit/plugin.wit` 定义 world 与五个命名接口 `log` / `storage` / `http` / `events` / `tool`，导出 `plugin-id` / `list-tools` / `execute`。宿主用 `bindgen!` 生成绑定，guest 用 `wit-bindgen` 生成导出；版本内嵌于组件二进制，加载期校验。
+- **组件宿主实现层**：新增 `component` 模块下的 bindings、convert、host、plugin 四个文件，实现 Host trait 与 WIT 到宿主类型的双向转换。ACL、配额与 URL 策略拒绝改为 WIT `result` 类型化返回；宿主记录拒绝事实，在执行收口时还原 `plugin.plugin_forbidden` 与响应超限语义。
+- **PDK 组件化**：`#[ribo_plugin]` 改为生成 `impl Guest` 与 `export!`，`#[ribo_tool]` 标注的工具函数签名保持不变，作者侧 API 零变更；`io` 模块四个 host import 改为类型化函数。
+- **编译缓存与资源限额**：`ModuleCache` 升级为 `CompiledCache`，按 blake3 内容哈希缓存 `Arc<Component>`，全局只编译一次；组件实例配额设为 4，覆盖 component wrapper、guest core module 与 canonical ABI 适配层。
+
+### 变更（Changed）
+
+- **发布工作流改为纯 tag 触发**：独立的 `docs.yml` 合并进 `release.yml`（新增 `docs-build` / `docs-deploy` 两个 job），mdBook 文档随推送 `v*` tag 自动部署到 GitHub Pages，不再有手动部署或随 main 分支部署；同时移除 `release.yml` 的 `workflow_dispatch` 手动入口与「仅构建不发布 / 仅同步到 Gitee」两种手动模式，全部 job 统一由 tag 推送触发，Gitee 同步的 tag 直接取 `github.ref_name`。
+- **插件 ABI 升级为 WIT 组件模型，Breaking**：宿主只接受组件二进制，旧的 core module 产物无法加载，须用当前 PDK 重新构建。工具作者 API 不变，信任链、权威 manifest、签名校验、ACL 与资源配额维持原有语义。
+- **测试 guest 统一为真实组件**：e2e、CLI 签名与 fuel 测试改用 `ComponentEncoder` 把 PDK 产出的 core module 封装为组件，fuel 预算按组件加载期的 canonical ABI 开销调整。
+- **storage get 增加错误通道**：WIT `storage::get` 由 `option<string>` 改为 `result<option<string>, storage-error>`，ACL 拒绝、非法 key 与内部错误不再折叠成 `None`；插件可区分「key 不存在」与各类失败。PDK 的 `storage::get` 签名不变，host 错误映射为 `Err(String)`。
+- **storage value 仅接受 UTF-8，Breaking**：组件 ABI 以字符串承载 value，PDK 的 `storage::put` 虽仍接收 `&[u8]`，写入前会校验 UTF-8 并对非法字节返回带 key 与偏移量的错误。原先直接存二进制的插件需先做 base64 / hex 编码。
+- **文档口径同步**：插件开发文档与 README 相关表述改为 WASM 组件，并注明当前仅提供 Rust PDK。
+
+### 移除（Removed）
+
+- **v0 core ABI 全部代码**：删除 `wasm/abi.rs` 的线性内存打包指针与帧化返回、`pdk/src/runtime.rs` 的 guest 分配器、文本前缀错误协议，以及加载期的 v0 拒载头检查。非组件字节交给 `Component::new` 原生报错。
+- **PDK 的 `build_manifest`**：v0 JSON manifest 构造函数及其单测，组件模型下 manifest 由 WIT record 生成。
+
 ## [v0.0.4] — 2026-11-27
 
 ### 新增（Added）

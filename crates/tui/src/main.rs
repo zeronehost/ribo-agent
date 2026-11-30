@@ -149,7 +149,7 @@ async fn main() -> ExitCode {
   }
 
   // 装配（失败在 guard 前 stderr 退出）
-  let session: CliSession = match assemble_with_options(
+  let mut session: CliSession = match assemble_with_options(
     &outcome,
     Vec::new(),
     AssembleOptions {
@@ -163,6 +163,8 @@ async fn main() -> ExitCode {
       return ExitCode::FAILURE;
     }
   };
+  // 插件事件分发 task：入口在 runtime 内 spawn（装配层只构造、不 spawn）
+  session.spawn_event_dispatcher();
 
   // raw mode + panic hook + 主循环
   let _log_guard = log_guard; // guard 持有至进程结束（非阻塞 writer）

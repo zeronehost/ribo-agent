@@ -1,6 +1,6 @@
 [package]
 name = "ra-plug-pdk"
-description = "插件 PDK：guest 侧 Rust SDK，封装 ABI v0（线性内存 / args 信封 / host import）"
+description = "插件 PDK：guest 侧 Rust SDK，封装 WASM 组件 ABI（args 信封 / 类型化 host import）"
 version.workspace = true
 authors.workspace = true
 edition.workspace = true
@@ -13,3 +13,5 @@ license.workspace = true
 ra-plug-pdk-macro = { workspace = true }
 # serde = { workspace = true }
 serde_json = { workspace = true }
+# 组件 guest 绑定（wit-bindgen generate! 生成 Guest trait / host import）
+wit-bindgen = { workspace = true }

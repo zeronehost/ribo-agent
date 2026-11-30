@@ -728,6 +728,9 @@ impl App {
   /// 本函数以 [`lifecycle::finish_exit`]（`process::exit`）结束进程，
   /// 正常不返回。
   async fn exit_flow(mut self) {
+    // 插件事件分发 task 随会话退出：select! 监听取消令牌、即时收敛，
+    // 远快于落盘等待窗口，不阻塞退出流程（未 spawn 则 no-op）
+    self.session.shutdown_event_dispatcher().await;
     // 键盘 task 在退出等待期持续存活（主循环持有 Receiver）
     if let TurnState::Running { key, handle } = &mut self.state.turn {
       // 第 1 步：stop 在途回合（触发取消）

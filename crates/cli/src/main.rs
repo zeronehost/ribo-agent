@@ -115,7 +115,7 @@ async fn main() -> ExitCode {
   let options = ra_cli::config::assemble::AssembleOptions {
     allow_duplicate_plugin_id: args.allow_duplicate_plugin_id,
   };
-  let session = match ra_cli::config::assemble::assemble_with_options(
+  let mut session = match ra_cli::config::assemble::assemble_with_options(
     &outcome,
     Vec::new(),
     options,
@@ -127,6 +127,8 @@ async fn main() -> ExitCode {
       return ExitCode::FAILURE;
     }
   };
+  // 插件事件分发 task：入口在 runtime 内 spawn（装配层只构造、不 spawn）
+  session.spawn_event_dispatcher();
 
   // REPL 主循环
   let repl = Repl::new(

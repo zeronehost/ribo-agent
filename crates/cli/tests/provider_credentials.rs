@@ -185,7 +185,7 @@ fn t12_auth_key_literal_dollar_is_not_expanded() {
   assert_eq!(mode_of(&outcome), "real");
   assert_eq!(
     outcome.provider.providers[0].api_key, "$RIBO_SHOULD_NOT_EXPAND",
-    "auth.toml value must be used verbatim (D5/T12)"
+    "auth.toml value must be used verbatim"
   );
 }
 

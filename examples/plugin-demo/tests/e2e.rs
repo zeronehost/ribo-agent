@@ -1,10 +1,12 @@
-//! 端到端集成测试（预编译 wasm）：
+//! 端到端集成测试（预编译 WASM 组件）：
 //!
-//! 1. 以 `cargo build --target wasm32-unknown-unknown` 构建 PDK guest；
-//! 2. `WasmPluginHost::load` 加载 manifest（真实 PDK 宏导出 + ABI v0）；
-//! 3. `PluginRegistry` 原子注册 → `ToolManager` 全链路执行；
-//! 4. 验证 config 信封、storage 跨 execute 持久、epoch 超时与
-//!    熔断白名单。
+//! 1. 以 `cargo build --target wasm32-unknown-unknown` 构建 PDK guest
+//!    （wit-bindgen 产出 core module + component-type custom section）；
+//! 2. `wit_component::ComponentEncoder` 把 core module 封装为真正的
+//!    组件二进制（等价于 `wasm-tools component new`，无需 CLI）；
+//! 3. `WasmPluginHost::load` 加载组件（真实 PDK 宏 `impl Guest`）；
+//! 4. `PluginRegistry` 原子注册 → `ToolManager` 全链路执行；
+//! 5. 验证 config 信封、storage 跨 execute 持久、epoch 超时与熔断白名单。
 //!
 //! 运行方式：本 crate 已是根 workspace 成员（根 `Cargo.toml` 的
 //! `members = ["crates/*", "examples/*", ...]`），可直接
@@ -39,10 +41,14 @@ use ra_tools::manager::ToolManager;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
-/// 构建 guest wasm 并读取字节。
+/// 构建 guest 并封装为 WASM 组件二进制。
+///
+/// 步骤：cargo 构建 core module（wit-bindgen 嵌入 component-type
+/// custom section）→ `ComponentEncoder` 读取该 section 生成组件。
+/// 组件头为 `00 61 73 6d 0d 00 01 00`。
 ///
 /// 构建失败直接 panic：集成测试的前提就是 guest 可构建，失败信息
-/// 附 stderr 便于定位（编译错误 / 缺 wasm32 target）。
+/// 附 stderr 便于定位（编译错误 / 缺 wasm32 target / WIT 元数据缺失）。
 fn build_guest_wasm() -> Vec<u8> {
   let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
   let cargo = env!("CARGO");
@@ -73,8 +79,17 @@ fn build_guest_wasm() -> Vec<u8> {
     .join("wasm32-unknown-unknown")
     .join("debug")
     .join("plugin_demo.wasm");
-  std::fs::read(&wasm)
-    .unwrap_or_else(|e| panic!("read guest artifact {}: {e}", wasm.display()))
+  let core = std::fs::read(&wasm)
+    .unwrap_or_else(|e| panic!("read guest artifact {}: {e}", wasm.display()));
+
+  // wit-bindgen 产出的是 core module（带 component-type custom section），
+  // 必须经 ComponentEncoder 封装才是宿主可加载的组件。若 guest 未正确
+  // 生成组件元数据，module() 会返回错误——此处 panic 附原始信息便于定位。
+  let mut encoder = wit_component::ComponentEncoder::default();
+  encoder
+    .module(&core)
+    .expect("guest must carry component-type metadata (wit-bindgen export!)");
+  encoder.encode().expect("encode guest component")
 }
 
 /// 构造一次 `ToolCall`。

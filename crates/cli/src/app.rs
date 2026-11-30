@@ -129,6 +129,8 @@ impl<S: LineSource + Send + 'static> Repl<S> {
         },
       }
     }
+    // 退出路径：回收插件事件分发 task（cancel 即时收敛，未 spawn 则 no-op）
+    self.session.shutdown_event_dispatcher().await;
     Ok(())
   }
 

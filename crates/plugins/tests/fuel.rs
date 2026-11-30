@@ -9,6 +9,12 @@
 //! 2. `OnceLock` 语义不变（两次 `global()` 同一指针）；
 //! 3. fuel 耗尽的死循环 guest 被中断，错误码为 `plugin.plugin_timeout`
 //!    （结构化 `Trap::OutOfFuel` → Timeout，而不是 guest/宿主错误）。
+//!
+//! guest 用 plugin-demo 的 `spin`（无限循环），core wasm 经
+//! `ComponentEncoder` 封装为组件后交给宿主。
+
+use std::path::Path;
+use std::process::Command;
 
 use ra_plugins::acl::PluginAcl;
 use ra_plugins::error::PLUGIN_TIMEOUT;
@@ -16,53 +22,71 @@ use ra_plugins::wasm::host::WasmPluginHost;
 use ra_plugins::wasm::runtime::PluginRuntime;
 use ra_tools::context::ToolContext;
 
+/// 构建 plugin-demo guest 并封装为组件。
+fn build_demo_component() -> Vec<u8> {
+  let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+    .parent()
+    .and_then(Path::parent)
+    .expect("ra-plugins must live under the workspace root");
+  let guest_manifest = workspace_root
+    .join("examples")
+    .join("plugin-demo")
+    .join("Cargo.toml");
+  let output = Command::new(env!("CARGO"))
+    .arg("build")
+    .arg("--manifest-path")
+    .arg(&guest_manifest)
+    .arg("--target")
+    .arg("wasm32-unknown-unknown")
+    .output()
+    .expect("spawn guest build");
+  assert!(
+    output.status.success(),
+    "guest build failed:\n{}",
+    String::from_utf8_lossy(&output.stderr)
+  );
+
+  let core = workspace_root
+    .join("target")
+    .join("wasm32-unknown-unknown")
+    .join("debug")
+    .join("plugin_demo.wasm");
+  let bytes = std::fs::read(&core)
+    .unwrap_or_else(|e| panic!("read guest artifact {}: {e}", core.display()));
+  let mut encoder = wit_component::ComponentEncoder::default();
+  encoder
+    .module(&bytes)
+    .expect("guest must carry component-type metadata (wit-bindgen export!)");
+  encoder.encode().expect("encode guest component")
+}
+
 #[tokio::test]
 async fn fuel_enabled_process_interrupts_infinite_guest() {
   // SAFETY: 集成测试二进制内只有本文件一个用例，且在首次调用
   // PluginRuntime::global() 之前设置；无其它线程并发读取这些变量。
   unsafe {
     std::env::set_var("RIBO_PLUGINS_ENABLE_FUEL", "1");
-    std::env::set_var("RIBO_PLUGINS_FUEL_LIMIT", "20000");
+    // 加载期也要花 fuel，死循环又要在 100ms epoch 到期前先烧完，
+    // trap_reason 才会是 "fuel" 而不是 "epoch"。
+    std::env::set_var("RIBO_PLUGINS_FUEL_LIMIT", "1000000");
   }
 
   let runtime = PluginRuntime::global().expect("fuel runtime init");
   assert!(runtime.cfg.enable_fuel, "fuel must be enabled from env");
-  assert_eq!(runtime.cfg.fuel_limit, 20_000);
+  assert_eq!(runtime.cfg.fuel_limit, 1_000_000);
   let again = PluginRuntime::global().expect("runtime init again");
   assert!(
     std::ptr::eq(runtime, again),
     "OnceLock must keep the same runtime instance"
   );
 
-  // manifest 用 WAT 字符串承载，双引号需转义；长度按原始 JSON 计算
-  let manifest = r#"{"plugin_id":"fuelguest","tools":[{"name":"t","description":"spin","parameters":{},"timeout_hint_ms":5000,"idempotent":true}]}"#;
-  let manifest_wat = manifest.replace('"', "\\\"");
-  let wat_src = format!(
-    r#"(module
-      (memory (export "memory") 1)
-      (data (i32.const 16) "{manifest_wat}")
-      (func (export "alloc") (param i32) (result i32) (i32.const 4096))
-      (func (export "dealloc") (param i32 i32))
-      (func (export "list_tools") (result i32 i32)
-        (i32.const 16) (i32.const {len}))
-      (func (export "execute") (param i32 i32 i32 i32) (result i32 i32)
-        (local $i i32)
-        (block $exit
-          (loop $spin
-            (br_if $exit (i32.ge_u (local.get $i) (i32.const 1000000000)))
-            (local.set $i (i32.add (local.get $i) (i32.const 1)))
-            (br $spin)))
-        (i32.const 0) (i32.const 0)))"#,
-    len = manifest.len(),
-  );
-  let wasm = wat::parse_str(&wat_src).expect("valid WAT");
-
+  let wasm = build_demo_component();
   let host = WasmPluginHost::new().expect("host");
   let plugin = host
     .load(&wasm, None, &PluginAcl::default())
     .expect("load must succeed with fuel budget in list_tools store");
   let err = plugin
-    .execute("t", serde_json::json!({}), &ToolContext::detached())
+    .execute("spin", serde_json::json!({}), &ToolContext::detached())
     .await
     .expect_err("fuel must abort the infinite guest");
   assert_eq!(err.code(), PLUGIN_TIMEOUT, "got: {err}");

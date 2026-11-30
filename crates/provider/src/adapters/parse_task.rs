@@ -3,7 +3,7 @@
 //! 各服务商的差异只在「帧 → 事件」的方言映射上（[`LineFlow`] 的返回值）。
 //! 建流之后的编排完全同构，因此收敛到一处：
 //!
-//! - 生产者义务第 1 条：先推 `Start`；
+//! - 生产者须先推 `Start`；
 //! - `cancel` 与 body 读取竞争，取消以 `Aborted` 终结；
 //! - 逐帧分派，消费端消失即停止解析并释放连接；
 //! - EOF 冲刷残余帧后 `finalize`（含截断检测）；
@@ -110,7 +110,7 @@ pub(crate) fn spawn_sse_task<F>(
     let mut parser = SseParser::default();
     let mut consumer_gone = false;
 
-    // 生产者义务第 1 条：Start 必须是第一个事件。
+    // Start 必须是生产者推出的第一个事件。
     let started = ProviderEvent::Start {
       partial: aggregator.snapshot(),
     };

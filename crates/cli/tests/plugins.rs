@@ -6,6 +6,7 @@
 //! guest 构建与专用 CI，不进 workspace 主路径）。
 
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use ra_cli::config::assemble::assemble_with_steps;
 use ra_cli::config::{
@@ -374,24 +375,91 @@ fn signature_message(plugin_id: &str, wasm: &[u8], manifest: &[u8]) -> Vec<u8> {
   msg
 }
 
+/// 构造真实组件 fixture + 与之匹配的权威清单。
+///
+/// 复用 `plugin-demo` guest 的构建流程：`cargo build --target
+/// wasm32-unknown-unknown` 产出带 component-type custom section 的
+/// core module，再由 `ComponentEncoder` 封装成组件。
+///
+/// 权威清单必须与 guest 自述逐字段一致（`check_authority`），字段取自
+/// `examples/plugin-demo/src/lib.rs` 的四个 `#[ribo_tool]` 声明。
 fn signed_guest() -> (Vec<u8>, Vec<u8>) {
-  let manifest = br#"{"plugin_id":"signed","tools":[]}"#.to_vec();
-  let wat_src = format!(
-    r#"(module
-      (memory (export "memory") 1)
-      (data (i32.const 16) "{m}")
-      (func (export "alloc") (param i32) (result i32) (i32.const 4096))
-      (func (export "dealloc") (param i32 i32))
-      (func (export "list_tools") (result i32 i32)
-        (i32.const 16) (i32.const {len}))
-      (func (export "execute") (param i32 i32 i32 i32) (result i32 i32)
-        (i32.const 0) (i32.const 0)))"#,
-    m = String::from_utf8(manifest.clone())
-      .unwrap()
-      .replace('"', "\\\""),
-    len = manifest.len(),
+  let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+    .parent()
+    .and_then(Path::parent)
+    .expect("ra-cli must live under the workspace root");
+  let guest_manifest = workspace_root
+    .join("examples")
+    .join("plugin-demo")
+    .join("Cargo.toml");
+  let output = Command::new(env!("CARGO"))
+    .arg("build")
+    .arg("--manifest-path")
+    .arg(&guest_manifest)
+    .arg("--target")
+    .arg("wasm32-unknown-unknown")
+    .output()
+    .expect("spawn guest build");
+  assert!(
+    output.status.success(),
+    "guest build failed:\n{}",
+    String::from_utf8_lossy(&output.stderr)
   );
-  (wat::parse_str(&wat_src).expect("valid WAT"), manifest)
+  let core = std::fs::read(
+    workspace_root
+      .join("target")
+      .join("wasm32-unknown-unknown")
+      .join("debug")
+      .join("plugin_demo.wasm"),
+  )
+  .expect("read guest artifact");
+  let mut encoder = wit_component::ComponentEncoder::default();
+  encoder
+    .module(&core)
+    .expect("guest must carry component-type metadata (wit-bindgen export!)");
+  let wasm = encoder.encode().expect("encode guest component");
+
+  let manifest = br#"{
+    "plugin_id": "demo",
+    "tools": [
+      {
+        "name": "echo",
+        "description": "Echoes the arguments back",
+        "parameters": { "type": "object", "properties": {} },
+        "idempotent": true
+      },
+      {
+        "name": "greet",
+        "description": "Greets a name with a configurable prefix, counting visits in storage",
+        "parameters": {
+          "type": "object",
+          "properties": { "name": { "type": "string" } },
+          "required": ["name"]
+        },
+        "idempotent": true
+      },
+      {
+        "name": "spin",
+        "description": "Spins the CPU forever; demonstrates epoch timeout",
+        "parameters": { "type": "object", "properties": {} },
+        "idempotent": true,
+        "timeout_hint_ms": 100
+      },
+      {
+        "name": "fetch",
+        "description": "Fetches a URL through the host http proxy",
+        "parameters": {
+          "type": "object",
+          "properties": { "url": { "type": "string" } },
+          "required": ["url"]
+        },
+        "idempotent": false,
+        "timeout_hint_ms": 10000
+      }
+    ]
+  }"#
+  .to_vec();
+  (wasm, manifest)
 }
 
 /// 写入一套完整签名材料，返回可复用的插件配置。
@@ -404,7 +472,7 @@ fn signed_fixture(
   let pair = ring::signature::Ed25519KeyPair::from_seed_unchecked(seed)
     .expect("valid seed");
   let digest = blake3::hash(wasm);
-  let sig = pair.sign(&signature_message("signed", wasm, manifest));
+  let sig = pair.sign(&signature_message("demo", wasm, manifest));
   let trusted = ring::signature::Ed25519KeyPair::from_seed_unchecked(seed)
     .expect("valid seed");
   // 公钥白名单固定为 .ribo/trusted_keys.json（内容为 JSON 格式）
@@ -511,7 +579,7 @@ fn plugins_signed_wasm_loads() {
   let schema = signed_fixture(dir.path(), &wasm, &manifest, &[7; 32]);
   let outcome = outcome_with(dir.path(), schema);
   let session = assemble_with_steps(&outcome, Vec::new()).expect("assemble");
-  assert_eq!(session.loaded_plugins, vec!["signed".to_string()]);
+  assert_eq!(session.loaded_plugins, vec!["demo".to_string()]);
 }
 
 /// 场景：wasm 被替换（签名仍指向旧摘要）→ 编译前拒绝。
