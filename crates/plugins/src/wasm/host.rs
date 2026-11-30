@@ -1,21 +1,21 @@
-//! `WasmPluginHost`：加载 `.wasm` 为 `Plugin`，及 `WasmPlugin` 的
+//! `WasmPluginHost`：加载组件 `.wasm` 为 `Plugin`，及 `WasmPlugin` 的
 //! Stateless 执行实现。
 //!
-//! 加载链路：`.wasm` 字节 → `ModuleCache`（blake3 内容哈希，全局只编译
-//! 一次）→ `list_tools()`（加载期一次并缓存）→ `parse_manifest` →
-//! `plugin_id` 命名校验 → `Arc<dyn Plugin>`。
+//! 加载链路：组件字节 → `CompiledCache`（blake3 内容哈希，全局只编译一次）
+//! → 一次性 Store 实例化 → `plugin-id()` 导出 + `list-tools()` 导出（加载期
+//! 各一次）→ `validate_plugin_id` + 权威清单逐项比对 → `Arc<dyn Plugin>`。
 //!
 //! 架构不变量：
 //!
 //! - **单例共享**：所有 host 共享同一 `&'static PluginRuntime`（Engine +
-//!   ticker + ModuleCache），`WasmPluginHost` 不持有 ticker guard、
+//!   ticker + CompiledCache），`WasmPluginHost` 不持有 ticker guard、
 //!   **不实现 `Drop`**（全局 ticker 不属于任何 host）；
-//! - **Stateless Store**：每次 `execute` 新建 `Store + Instance`（并发
+//! - **Stateless Store**：每次 `execute` 新建 `Store + 组件实例`（并发
 //!   隔离、无状态串台）；插件级状态（storage / 限流器 / 连接池）挂
 //!   [`PluginShared`] 跨调用存活；
-//! - **config 经 args 信封**：`init_config` 已删除——加载期写入
-//!   的 globals 会在 Stateless 模型下被重置，config 改为随
-//!   `{"config": cfg, "args": args}` 每次 execute 传入。
+//! - **config 经 args 信封**：加载期写 globals 会在 Stateless 模型下
+//!   被重置，config 改为随 `{"config": cfg, "args": args}` 每次传入；
+//! - **组件-only**：只接受组件二进制，非法字节由 `Component::new` 拒绝。
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -23,16 +23,22 @@ use std::time::Duration;
 use async_trait::async_trait;
 use ra_core::error::RiboResult;
 use ra_tools::context::ToolContext;
+use tokio_util::sync::CancellationToken;
+use wasmtime::component::Component;
 
 use crate::acl::PluginAcl;
-use crate::error::PLUGIN_INVALID_ARGUMENTS;
+use crate::error::{PLUGIN_INVALID_ARGUMENTS, plugin_exec_failed};
 use crate::provenance::{
   SignedAuthority, VerificationPolicy, verify_provenance,
 };
 use crate::traits::{Plugin, ToolManifest};
-use crate::wasm::abi;
-use crate::wasm::hostfns::{LogRateLimiter, build_linker};
-use crate::wasm::runtime::{HostState, PluginRuntime, run_tool};
+use crate::wasm::component::bindings::Plugin as ComponentBindings;
+use crate::wasm::component::convert;
+use crate::wasm::component::plugin::build_component_linker;
+use crate::wasm::hostfns::LogRateLimiter;
+use crate::wasm::runtime::{
+  HostState, PluginRuntime, epoch_ticks_for, run_tool,
+};
 use crate::wasm::storage::Storage;
 
 /// 插件级共享状态：跨 execute 存活，不受「每次新建 Store」影响。
@@ -58,12 +64,12 @@ pub struct PluginShared {
 /// Engine（`PluginRuntime::global()` 单例）与 `Linker`（构建一次、
 /// `Arc` 复用，`instantiate` 为只读方法可并发调用）。
 pub struct WasmPluginHost {
-  /// 进程级单例（Engine + 唯一 ticker + ModuleCache + 运行参数）。
+  /// 进程级单例（Engine + 唯一 ticker + CompiledCache + 运行参数）。
   runtime: &'static PluginRuntime,
-  /// host import 集合（构建一次，跨 execute 复用）。
-  linker: Arc<wasmtime::Linker<HostState>>,
-  // ModuleCache 不在此：Module 与 Engine 绑定，随 Engine 一起收归
-  // PluginRuntime 全局单例，多 host 对同一 wasm 只编译一次。
+  /// 组件 host import 集合（构建一次，跨 execute 复用）。
+  linker: Arc<wasmtime::component::Linker<HostState>>,
+  // CompiledCache 不在此：Component 与 Engine 绑定，随 Engine 一起收归
+  // PluginRuntime 全局单例，多 host 对同一组件只编译一次。
 }
 
 impl core::fmt::Debug for WasmPluginHost {
@@ -81,7 +87,7 @@ impl WasmPluginHost {
   /// `plugin.plugin_internal`。
   pub fn new() -> RiboResult<Self> {
     let runtime = PluginRuntime::global()?;
-    let linker = Arc::new(build_linker(&runtime.engine)?);
+    let linker = Arc::new(build_component_linker(&runtime.engine)?);
     Ok(Self { runtime, linker })
   }
 
@@ -157,7 +163,7 @@ impl WasmPluginHost {
     self.load_inner(wasm_bytes, config, acl, authority.map(|a| &a.manifest))
   }
 
-  /// 加载主体（权威清单校验 + 编译 + 注册 manifest）。
+  /// 加载主体（组件编译 + 一次性实例化读 manifest + 权威校验）。
   fn load_inner(
     &self,
     wasm_bytes: &[u8],
@@ -165,12 +171,12 @@ impl WasmPluginHost {
     acl: &PluginAcl,
     authority: Option<&crate::authority::AuthorityManifest>,
   ) -> RiboResult<Arc<dyn Plugin>> {
-    // 编译（缓存键 = 内容哈希；多 host 只编译一次）
-    let module = self
+    // 组件编译（缓存键 = 内容哈希；多 host 只编译一次）
+    let component = self
       .runtime
-      .module_cache
+      .compiled_cache
       .get_or_compile(&self.runtime.engine, wasm_bytes)
-      .map_err(|e| crate::error::plugin_internal("module compile", e))?;
+      .map_err(|e| crate::error::plugin_internal("component compile", e))?;
 
     // 插件级共享状态（加载期一次，跨 execute 存活）
     let shared = Arc::new(PluginShared {
@@ -180,49 +186,76 @@ impl WasmPluginHost {
       config: Arc::new(self.runtime.cfg.clone()),
     });
 
-    // list_tools（加载期一次；结果缓存）
-    let raw = abi::call_list_tools(
-      &self.runtime.engine,
-      &self.linker,
-      &module,
+    // 一次性 Store：加载期调 plugin-id + list-tools（2s epoch 预算），
+    // 结果随后缓存到 WasmPlugin，不再重复实例化。
+    let state = HostState::new(
+      acl.clone(),
+      CancellationToken::new(),
+      String::new(),
+      "list_tools".to_string(),
       &shared,
-      acl,
-    )?;
-    let manifest = abi::parse_manifest(&raw)?;
+    );
+    let mut store = wasmtime::Store::new(&self.runtime.engine, state);
+    store.set_epoch_deadline(epoch_ticks_for(Duration::from_secs(2)));
+    store.limiter(|s| &mut s.limits);
+    if shared.config.enable_fuel {
+      store
+        .set_fuel(shared.config.fuel_limit)
+        .map_err(|e| crate::error::plugin_internal("list_tools set fuel", e))?;
+    }
+    let bindings =
+      ComponentBindings::instantiate(&mut store, &component, &self.linker)
+        .map_err(|e| {
+          plugin_exec_failed(
+            "<unknown>",
+            "load",
+            &format!("component instantiate: {e}"),
+          )
+        })?;
 
-    // 权威清单校验（信任链闭合）
+    // plugin-id 导出提供宿主侧唯一标识
+    let plugin_id = bindings.call_plugin_id(&mut store).map_err(|e| {
+      plugin_exec_failed("<unknown>", "plugin-id", &format!("{e}"))
+    })?;
+
+    // list-tools 导出（WIT record → 宿主 ToolManifest，含钳制）
+    let wit_tools = bindings.call_list_tools(&mut store).map_err(|e| {
+      plugin_exec_failed(&plugin_id, "list_tools", &format!("{e}"))
+    })?;
+    let tools = wit_tools
+      .into_iter()
+      .map(|w| convert::wit_manifest_to_host(w, &plugin_id))
+      .collect::<RiboResult<Vec<ToolManifest>>>()?;
+
+    // 权威清单校验（信任链闭合：plugin_id + 工具清单逐项比对）
     if let Some(auth) = authority {
-      crate::authority::check_authority(
-        &manifest.plugin_id,
-        &manifest.tools,
-        auth,
-      )?;
+      crate::authority::check_authority(&plugin_id, &tools, auth)?;
     }
 
-    // plugin_id 校验（前缀合法性前置）
-    crate::adapter::validate_plugin_id(&manifest.plugin_id)?;
+    // plugin_id 命名校验（前缀合法性前置）
+    crate::adapter::validate_plugin_id(&plugin_id)?;
 
     Ok(Arc::new(WasmPlugin {
       runtime: self.runtime,
-      module,
+      component,
       linker: Arc::clone(&self.linker),
-      plugin_id: manifest.plugin_id,
+      plugin_id,
       config,
       acl: acl.clone(),
-      manifests: manifest.tools,
+      manifests: tools,
       shared,
     }))
   }
 }
 
-/// WASM 插件实例（`Plugin` 的 WASM 载体）。
+/// WASM 组件实例（`Plugin` 的组件载体）。
 pub struct WasmPlugin {
   /// 进程级单例。
   runtime: &'static PluginRuntime,
-  /// 编译好的模块（来自全局 ModuleCache）。
-  module: Arc<wasmtime::Module>,
-  /// host import 集合（跨 execute 复用）。
-  linker: Arc<wasmtime::Linker<HostState>>,
+  /// 编译好的组件（来自全局 CompiledCache）。
+  component: Arc<Component>,
+  /// 组件 host import 集合（跨 execute 复用）。
+  linker: Arc<wasmtime::component::Linker<HostState>>,
   /// 插件 ID：来自 `list_tools` 顶层 manifest（经命名约束校验）。
   plugin_id: String,
   /// 插件级配置（`Some(cfg)` 时经 args 信封注入；`None` 透传）。
@@ -324,10 +357,10 @@ impl Plugin for WasmPlugin {
     }
     timeout = timeout.min(self.shared.config.tool_timeout_ceiling);
 
-    // 执行（spawn_blocking + Stateless Store）
+    // 执行（spawn_blocking + Stateless Store + 组件实例）
     run_tool(
       &self.runtime.engine,
-      &self.module,
+      &self.component,
       &self.linker,
       &self.shared,
       &acl,

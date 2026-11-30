@@ -28,7 +28,7 @@ use ra_core::error::RiboResult;
 
 use crate::events::PluginEventKind;
 use crate::traits::ToolManifest;
-use crate::wasm::abi::parse_manifest;
+use crate::wasm::component::convert::parse_manifest;
 
 /// 宿主侧权威清单：插件 ID 与工具清单的唯一信任源。
 ///
@@ -50,8 +50,9 @@ pub struct AuthorityManifest {
 
 /// 权威清单的宿主扩展字段解析（**仅宿主侧**，与 guest 自述 ABI 隔离）。
 ///
-/// 刻意**不**把 `event_subscribe` 加进 [`crate::wasm::abi::parse_manifest`]
-/// 的 `RawPluginManifest`——那会让 guest 通过自述清单伪造订阅授权。
+/// 刻意**不**把 `event_subscribe` 加进
+/// [`crate::wasm::component::convert::parse_manifest`] 的 `RawPluginManifest`
+/// ——那会让 guest 通过自述清单伪造订阅授权。
 /// 本结构只声明宿主扩展字段，serde 默认忽略其余字段；`plugin_id` / `tools`
 /// 仍由 `parse_manifest` 解析（复用超时钳制逻辑，不复制实现）。
 #[derive(Debug, serde::Deserialize)]

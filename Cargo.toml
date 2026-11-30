@@ -85,10 +85,16 @@ portable-pty = "0.9"
 
 url = "2"
 
-# wasmtime 只启用 cranelift（JIT 后端）和 runtime，关闭默认 feature 以控制编译与体积成本。
+# wasmtime 只启用 cranelift（JIT 后端）、runtime 与 component-model，
+# 关闭其余默认 feature 以控制编译与体积成本。
 # 51.x 仍是 rc 且要求更高 rust 版本，暂用 50.x。
 # 升级后需重跑 trap 分类回归测试（错误消息文本可能变化）。
-wasmtime = { version = "50", default-features = false, features = ["cranelift", "runtime"] }
+wasmtime = { version = "50", default-features = false, features = ["cranelift", "runtime", "component-model"] }
+# guest 侧组件绑定生成（wit-bindgen 0.57.1 与 wasmtime 50 配套，已在 lockfile 中）。
+wit-bindgen = "0.57.1"
+# 测试期把 wit-bindgen 产出的 core module（带 component-type custom section）
+# 封装为真正的组件二进制（wasm-tools CLI 的 Rust API 替代，仅在 dev-deps 使用）。
+wit-component = "0.261"
 blake3 = "1"
 # Ed25519 来源签名验证（已在 lockfile 中为 reqwest/rustls 的传递依赖）
 ring = "0.17"

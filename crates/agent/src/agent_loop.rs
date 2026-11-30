@@ -257,8 +257,7 @@ async fn run_loop(
   'outer: loop {
     while has_more_tool_calls || !pending.is_empty() {
       turns += 1;
-      // 每轮开始留痕：日志可直接看到「第 N / max 轮」，失败时无需
-      // 反推轮次（27 号日志曾因缺此项无法定位轮次耗尽过程）。
+      // 每轮开始留痕：日志可直接看到「第 N / max 轮」，失败时无需反推轮次。
       tracing::info!(
         session_key = %session_key,
         turn = turns,

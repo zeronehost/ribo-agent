@@ -5,16 +5,11 @@
 //!   标注工具函数 `fn(Value) -> Result<Value, String>`，生成
 //!   `__RIBO_TOOL_<NAME>` 描述符常量与调用包装；
 //! - `#[ribo_plugin(id = "...")]` 标注工具所在的模块，收集模块内全部
-//!   `__RIBO_TOOL_*` 常量，生成 ABI v0 导出（`memory` 由 rustc wasm 目标
-//!   默认导出；`alloc` / `dealloc` / `list_tools` / `execute` 在此生成）。
+//!   `__RIBO_TOOL_*` 常量，生成 WASM 组件导出——
+//!   `impl ra_plug_pdk::bindings::Guest`（`plugin-id` / `list-tools` /
+//!   `execute`）与 `export!`（由 PDK 的 `generate!` 提供）。
 //!
-//! ABI 约定（wasmtime 50 / rustc 稳定性实测校准，与宿主侧
-//! `crates/plugins/src/wasm` 对应）：
-//!
-//! - rustc 不支持 `extern "C"` 多值返回 → `list_tools` / `execute` 返回
-//!   **单 i32 打包指针**，指向 8 字节块 `{ptr: i32 LE, len: i32 LE}`；
-//! - host import（storage_get / http_proxy）只能返回单 i32 → 采用
-//!   **帧化返回** `[len: u32 LE][payload]`。
+//! 组件 ABI 为 `ribo:plugin@1.0.0`。
 
 use proc_macro::TokenStream;
 use quote::{format_ident, quote};
@@ -192,7 +187,7 @@ pub fn ribo_tool(attr: TokenStream, item: TokenStream) -> TokenStream {
   expanded.into()
 }
 
-/// 插件模块标注：收集 `__RIBO_TOOL_*` 常量并生成 ABI v0 导出。
+/// 插件模块标注：收集 `__RIBO_TOOL_*` 常量并生成 WASM 组件导出。
 #[proc_macro_attribute]
 pub fn ribo_plugin(attr: TokenStream, item: TokenStream) -> TokenStream {
   let attr2: proc_macro2::TokenStream = attr.clone().into();
@@ -256,22 +251,38 @@ pub fn ribo_plugin(attr: TokenStream, item: TokenStream) -> TokenStream {
     #[doc(hidden)]
     pub(crate) const __RIBO_TOOLS: &[::ra_plug_pdk::ToolEntry] = &[#(#const_idents),*];
 
-    // ABI v0 的 alloc / dealloc 导出由 `ra_plug_pdk::runtime` 以
-    // `#[unsafe(no_mangle)]` 提供且仅此一处——宏侧若再生成同名导出
-    // 会在链接期报 duplicate symbol（每个使用 #[ribo_plugin] 的 guest
-    // 都依赖 ra-plug-pdk，符号必然被链接进来）。
+    // WASM 组件导出：`Guest` trait 与 `export!` 宏均由 PDK 的
+    // `bindings`（wit-bindgen generate!）生成。三个方法对应 WIT
+    // `plugin-id` / `list-tools` / `execute` 导出（kebab → snake_case）。
+    // 方法体转调 PDK 的共享实现，宏不做 ABI 编解码。
+    #[doc(hidden)]
+    pub struct __RiboComponentGuest;
 
-    /// ABI v0：返回 manifest JSON（单 i32 打包指针，见 crate 文档）。
-    #[unsafe(no_mangle)]
-    pub extern "C" fn list_tools() -> i32 {
-      ::ra_plug_pdk::runtime::list_tools(__RIBO_PLUGIN_ID, __RIBO_TOOLS)
+    impl ::ra_plug_pdk::bindings::Guest for __RiboComponentGuest {
+      fn plugin_id() -> String {
+        __RIBO_PLUGIN_ID.to_string()
+      }
+
+      fn list_tools() -> Vec<::ra_plug_pdk::bindings::ToolManifest> {
+        __RIBO_TOOLS
+          .iter()
+          .map(::ra_plug_pdk::bindings::to_wit_manifest)
+          .collect()
+      }
+
+      fn execute(
+        name: String,
+        args_json: String,
+      ) -> ::ra_plug_pdk::bindings::ToolOutcome {
+        ::ra_plug_pdk::bindings::execute(__RIBO_TOOLS, &name, &args_json)
+      }
     }
 
-    /// ABI v0：执行工具（信封解包 + 派发 + 结果打包）。
-    #[unsafe(no_mangle)]
-    pub extern "C" fn execute(name_ptr: i32, name_len: i32, args_ptr: i32, args_len: i32) -> i32 {
-      ::ra_plug_pdk::runtime::execute(__RIBO_PLUGIN_ID, __RIBO_TOOLS, name_ptr, name_len, args_ptr, args_len)
-    }
+    // export! 宏的 with_types_in 指向 PDK 的 bindings 模块（跨 crate 挂载）；
+    // 该宏由 bindings 的 generate! 生成，pub_export_macro 已开启。
+    ::ra_plug_pdk::bindings::export!(
+      __RiboComponentGuest with_types_in ::ra_plug_pdk::bindings
+    );
   };
   items.push(Item::Verbatim(exports));
 

@@ -1,8 +1,9 @@
 //! `ra-plug-pdk`：Ribo Agent 插件 guest 侧 Rust SDK。
 //!
 //! 让 Rust guest 以接近原生 [`AgentTool`](https://docs.rs/ra-tools) 的写法
-//! 暴露工具，封装 ABI v0 的全部胶水：线性内存分配、args 配置信封、
-//! host import 与长度上限。用法：
+//! 暴露工具。插件以 **WASM 组件**（`ribo:plugin@1.0.0`）形式构建：
+//! args 配置信封、host import（log/storage/http/events）与长度上限由
+//! 本 SDK 封装，组件 ABI 编解码由 wit-bindgen 生成。用法：
 //!
 //! ```ignore
 //! // 编译目标为 wasm32-unknown-unknown（host 上仅用于逻辑测试）
@@ -28,42 +29,37 @@
 //! }
 //! ```
 //!
-//! # ABI 约定（wasmtime 50 / rustc 稳定性实测校准）
+//! # 组件契约（`ribo:plugin@1.0.0`）
 //!
-//! - **单 i32 打包返回**：rustc 不支持 `extern "C"` 多值返回，故
-//!   `list_tools` / `execute` 返回一个 i32，指向 8 字节块
-//!   `{ptr: i32 LE, len: i32 LE}`（块与载荷均由本 SDK 的 bump 分配器
-//!   分配；宿主读完后经 `dealloc` 释放，Stateless 模型下 no-op）；
-//! - **帧化 host 返回**：`storage_get` / `http_proxy` 的 import 只能
-//!   返回单 i32，无法同时携带长度 → 宿主写入 `[len: u32 LE][payload]`，
-//!   本 SDK 读首 4 字节取长度后读载荷；
+//! - **三个导出**：`plugin-id` / `list-tools` / `execute` 由
+//!   `#[ribo_plugin]` 宏生成 `impl Guest`；`ToolManifest` / `ToolOutcome`
+//!   是 WIT 类型，不再有打包指针与线性内存所有权表；
+//! - **类型化 host import**：`log` / `storage` / `http` / `events` 由
+//!   wit-bindgen 生成，字符串 / `Vec<u8>` / `option` / `result` 经组件
+//!   ABI 编解码；
 //! - **args 信封**：宿主在 `config = Some(cfg)` 时传入
 //!   `{"config": cfg, "args": args}`，本 SDK 透明解包——插件作者仍以
 //!   `args["url"]` 读业务参数，配置经 [`config`] 读取；
-//! - **错误信封**：工具返回 `Err(String)` 时 SDK 生成
-//!   `{"ok":false,"error":...}`，宿主据此回灌业务错误；
+//! - **错误直译**：工具返回 `Err(String)` 时生成 WIT
+//!   `tool-outcome::error(guest-error(...))`；
 //! - **长度上限**（DoS 边界）：与宿主侧同值，PDK 在发请求**前**
 //!   检查（协作），宿主兜底拒绝（防恶意 guest）。
 //!
 //! # 注意
 //!
 //! guest 只应编译到 `wasm32-unknown-unknown`；在宿主 target 上编译时
-//! 仅纯逻辑（信封解析 / 限长检查 / manifest 构建）可用，IO 封装
-//! （[`storage`] / `http_get` / `log`）需要 wasm host import。
+//! 仅纯逻辑（信封解析 / 限长检查 / manifest 构建）可用，组件绑定与
+//! IO 封装（[`storage`] / `http_get` / `log`）需要 wasm host import。
 
 pub use ra_plug_pdk_macro::{ribo_plugin, ribo_tool};
 pub use serde_json::{Value, json};
 
-/// guest 侧 ABI 运行时（线性内存分配器与 ABI v0 导出实现）。
-///
-/// 仅 `wasm32` 目标可用：`memory_size` / `memory_grow` 内联指令与
-/// `#[unsafe(no_mangle)]` 导出只在 wasm 目标上有意义；宿主 target
-/// 上本 crate 仅保留纯逻辑（信封解析 / manifest 构建 / dispatch），
-/// 供单测与宏展开检查使用。
+/// guest 侧组件绑定（wit-bindgen `generate!`）：`Guest` trait、
+/// WIT 类型与 host import 接口。仅 `wasm32` 目标可用。
 #[cfg(target_arch = "wasm32")]
-pub mod runtime;
+pub mod bindings;
 
-/// guest 侧 IO 封装（host import），仅 `wasm32` 目标可用。
+/// guest 侧 IO 封装（类型化 host import），仅 `wasm32` 目标可用。
 #[cfg(target_arch = "wasm32")]
 pub mod io;
 
@@ -137,7 +133,7 @@ pub fn config() -> Option<serde_json::Value> {
 
 /// 在 `cfg` 上下文中调用 `f`，结束后恢复原值（RAII 风格，防串味）。
 #[cfg(any(target_arch = "wasm32", test))]
-pub(crate) fn with_config<R>(
+pub fn with_config<R>(
   cfg: Option<serde_json::Value>,
   f: impl FnOnce() -> R,
 ) -> R {
@@ -153,7 +149,7 @@ pub(crate) fn with_config<R>(
 /// 解包 args 信封：顶层为 `{"config": cfg, "args": args}` 时拆出
 /// 配置与业务参数；否则原样透传（配置为 `None`）。
 #[cfg(any(target_arch = "wasm32", test))]
-pub(crate) fn unwrap_envelope(
+pub fn unwrap_envelope(
   raw: serde_json::Value,
 ) -> (Option<serde_json::Value>, serde_json::Value) {
   match &raw {
@@ -168,7 +164,7 @@ pub(crate) fn unwrap_envelope(
 
 /// 按 UTF-8 字符边界截断（与宿主侧 `truncate_error` 同语义）。
 #[cfg(any(target_arch = "wasm32", test))]
-pub(crate) fn truncate_error(s: &str, max_bytes: usize) -> String {
+pub fn truncate_error(s: &str, max_bytes: usize) -> String {
   if s.len() <= max_bytes {
     return s.to_owned();
   }
@@ -182,31 +178,9 @@ pub(crate) fn truncate_error(s: &str, max_bytes: usize) -> String {
   out
 }
 
-/// 构建插件 manifest JSON（`list_tools` 载荷，顶层格式）。
-#[cfg(any(target_arch = "wasm32", test))]
-pub(crate) fn build_manifest(
-  plugin_id: &str,
-  tools: &[ToolEntry],
-) -> serde_json::Value {
-  serde_json::json!({
-    "plugin_id": plugin_id,
-    "tools": tools
-      .iter()
-      .map(|t| serde_json::json!({
-        "name": t.meta.name,
-        "description": t.meta.description,
-        "parameters": (t.meta.parameters_fn)(),
-        "timeout_hint_ms": t.meta.timeout_hint_ms,
-        "idempotent": t.meta.idempotent,
-        "memory_limit_bytes": t.meta.memory_limit_bytes,
-      }))
-      .collect::<Vec<_>>(),
-  })
-}
-
 /// 按短名派发工具调用（信封已解包）。
 #[cfg(any(target_arch = "wasm32", test))]
-pub(crate) fn dispatch(
+pub fn dispatch(
   tools: &[ToolEntry],
   name: &str,
   cfg: Option<serde_json::Value>,
@@ -256,36 +230,6 @@ mod tests {
     let cut = truncate_error(&text, 4096);
     assert!(cut.ends_with("... [truncated]"));
     assert_eq!(truncate_error("short", 4096), "short");
-  }
-
-  /// 场景：`build_manifest` 产出顶层格式（plugin_id + tools，
-  /// 含 timeout_hint_ms / idempotent / memory_limit_bytes 字段名）。
-  #[test]
-  fn build_manifest_matches_host_contract() {
-    fn params() -> serde_json::Value {
-      json!({ "type": "object", "properties": {} })
-    }
-    fn call(_: serde_json::Value) -> Result<serde_json::Value, String> {
-      Ok(json!(null))
-    }
-    let tools = [ToolEntry {
-      meta: ToolMeta {
-        name: "echo",
-        description: "Echoes",
-        parameters_fn: params,
-        timeout_hint_ms: Some(10_000),
-        idempotent: true,
-        memory_limit_bytes: Some(16 << 20),
-      },
-      call,
-    }];
-    let m = build_manifest("demo", &tools);
-    assert_eq!(m["plugin_id"], "demo");
-    assert_eq!(m["tools"][0]["name"], "echo");
-    assert_eq!(m["tools"][0]["timeout_hint_ms"], 10_000);
-    assert_eq!(m["tools"][0]["idempotent"], true);
-    assert_eq!(m["tools"][0]["memory_limit_bytes"], 16 << 20);
-    assert_eq!(m["tools"][0]["parameters"]["type"], "object");
   }
 
   /// 场景：`dispatch` 按短名派发、未知工具报错、config 注入生效。

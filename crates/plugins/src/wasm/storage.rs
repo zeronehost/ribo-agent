@@ -8,8 +8,9 @@
 //! - **不持久化**：无落盘路径。
 //!
 //! ACL 由 [`Storage::new`] 注入（`acl.storage` 为 false 时 get/put 一律
-//! 返回 [`StorageError::Denied`]），经 host function 入口映射为
-//! `forbidden:storage` trap → `plugin.plugin_forbidden`（不计熔断）。
+//! 返回 [`StorageError::Denied`]）。组件模型下这些错误由
+//! `component/host.rs` 映射为 WIT 类型化 `result`（`StorageError::*`
+//! variant），不再经文本 trap 前缀传递。
 
 use std::collections::HashMap;
 use std::sync::{Mutex, PoisonError};
@@ -29,27 +30,25 @@ pub const MAX_KEY_LEN: usize = 256;
 /// 保证「单次写入」不会先于「总配额」把 host 内存打爆。
 pub const MAX_VALUE_LEN: usize = 256 * 1024;
 
-/// storage 内部错误（跨层契约的一部分：经 trap 前缀表映射为
-/// `storage_full` / `storage_bad_key` / `forbidden:storage` /
-/// `storage_internal:{stage}`；对外最终收敛为 `plugin.plugin_*`）。
+/// storage 内部错误（由 `component/host.rs` 一一映射为 WIT
+/// `StorageError` variant：`Full` / `BadKey` / `Denied` / `Internal`）。
 ///
 /// **不含 NotFound 变体**——「key 不存在」是正常态，由
 /// `get` 的 `Ok(None)` 承载（跨层契约）。
 #[derive(Debug)]
 pub enum StorageError {
   /// 仅 put：容量超限（单条 value 超 [`MAX_VALUE_LEN`] 或总配额用尽）
-  /// → `storage_full` trap → `plugin.plugin_exec_failed`。
+  /// → WIT `StorageError::Full`。
   Full,
   /// get/put：key 格式非法或超 [`MAX_KEY_LEN`]
-  /// → `storage_bad_key` trap → `plugin.plugin_exec_failed`。
+  /// → WIT `StorageError::BadKey`。
   BadKey(String),
-  /// get/put：ACL 未授权 → `forbidden:storage` trap → `plugin.plugin_forbidden`。
+  /// get/put：ACL 未授权 → WIT `StorageError::Denied`。
   Denied,
-  /// 表内部错 → `storage_internal:{stage}` trap → `plugin.plugin_internal`。
+  /// 表内部错 → WIT `StorageError::Internal`。
   ///
   /// 当前 [`PluginTable`] 基于 HashMap，本变体尚无真实触发路径；
-  /// 保留是为 trap 前缀契约完整，
-  /// host function 侧已实现对应匹配分支。
+  /// 保留是为 variant 契约完整，component/host.rs 已实现对应映射分支。
   #[allow(dead_code)] // 契约保留项：无触发路径属预期，见上注释
   Internal(String),
 }

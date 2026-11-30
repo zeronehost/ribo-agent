@@ -30,7 +30,7 @@ pub struct PluginRuntimeConfig {
   /// 为真时生效；耗尽触发 `Trap::OutOfFuel`，由结构化分类器归 Timeout
   /// （与 epoch 中断同语义）。
   pub fuel_limit: u64,
-  /// ModuleCache 容量上限（按 wasm 内容哈希计）。超限按 LRU 淘汰最久
+  /// 已编译组件缓存（CompiledCache）容量上限（按 wasm 内容哈希计）。超限按 LRU 淘汰最久
   /// 未使用的 Module，防止恶意插件反复换字节导致无界内存增长。
   pub module_cache_capacity: usize,
 }

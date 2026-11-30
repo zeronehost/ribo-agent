@@ -895,7 +895,7 @@ fn collect_plugin_specs(outcome: &LoadOutcome) -> RiboResult<Vec<PluginSpec>> {
 /// `SignedAuthority.manifest.event_subscribe`（宿主侧载，guest 自述不参与
 /// 订阅授权；未知 kind 已在 `AuthorityManifest::from_json` 装配期
 /// Fail-Fast）。此处做第二层**投影可达性校验**：kind 合法但当前无对应
-/// 投影 → `warn!` 而非运行时静默丢弃（设计 §4.4）。
+/// 投影 → `warn!` 而非运行时静默丢弃。
 ///
 /// # Errors
 /// - wasm 文件读取失败（`config.plugin_load_failed`）；

@@ -28,8 +28,8 @@ mod guest {
   /// 演示插件：`demo`（工具名宿主侧自动加 `demo__` 前缀）。
   ///
   /// 工具函数直接写在本模块内：`#[ribo_plugin]` 收集带 `#[ribo_tool]`
-  /// 标注的函数生成 `__RIBO_TOOLS` 与 ABI v0 导出（alloc / dealloc /
-  /// list_tools / execute）。
+  /// 标注的函数，生成 `__RIBO_TOOLS` 与 WASM 组件导出
+  /// （`plugin-id` / `list-tools` / `execute`，`impl Guest` + `export!`）。
   #[ribo_plugin(id = "demo")]
   mod plugin {
     use super::*;

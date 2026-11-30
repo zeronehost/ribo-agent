@@ -1,6 +1,6 @@
 //! 插件事件分发器：宿主 broadcast → 投影 → Manifest 白名单 → 插件 `on_event`。
 //!
-//! 设计要点（`todo/30_on_event门禁实现设计.md` §5）：
+//! 设计要点：
 //!
 //! - **独立 task**：从 `broadcast::Receiver` 拉事件，不进 Agent 主循环，
 //!   不阻塞渲染；分发失败与 `Lagged` 一律降级为日志，不反馈到回合结果；

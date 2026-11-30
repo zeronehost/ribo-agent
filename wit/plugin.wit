@@ -1,0 +1,89 @@
+// Ribo Agent 插件组件契约。
+//
+// host 能力用命名接口导入：bindgen! 对命名接口生成
+// `ribo::plugin::<iface>::Host` trait，对世界级裸 func 生成 `PluginImports`。
+
+package ribo:plugin@1.0.0;
+
+/// 工具类型（宿主侧 ToolManifest / ToolOutcome 的 WIT 对应）。
+interface tool {
+    /// 工具清单条目，与宿主侧 ToolManifest 一一对应。
+    record tool-manifest {
+        name: string,
+        description: string,
+        /// JSON Schema（字符串承载，宿主侧 serde_json::Value）
+        parameters: string,
+        /// 自述超时（毫秒）；宿主双向钳制 [100, 60000]
+        timeout-hint-ms: option<u64>,
+        idempotent: bool,
+        /// 工具级内存覆写（字节）；宿主侧合并时只收紧
+        memory-limit-bytes: option<u64>,
+    }
+
+    /// 工具执行结果（错误类型化）。
+    variant tool-outcome {
+        ok(string),
+        error(tool-error),
+    }
+
+    variant tool-error {
+        /// guest 业务失败（可回灌 LLM）
+        guest-error(string),
+        /// guest 输入形状违约
+        bad-request(string),
+    }
+}
+
+/// 日志（宿主限流：超限丢弃 + 计数）。
+interface log {
+    enum level { debug, info, warn, error }
+    log: func(level: level, message: string);
+}
+
+/// 插件级 KV storage（配额 / 键名校验在宿主）。
+interface storage {
+    enum storage-error { full, bad-key, denied, internal }
+    get: func(key: string) -> result<option<string>, storage-error>;
+    set: func(key: string, value: string) -> result<_, storage-error>;
+}
+
+/// 受 ACL 约束的 HTTP GET（UrlPolicy / DNS 守卫 / no-proxy 在宿主）。
+interface http {
+    record http-response {
+        status: u16,
+        body: list<u8>,
+    }
+    enum http-error { denied, forbidden, too-large, failed }
+    get: func(url: string) -> result<http-response, http-error>;
+}
+
+/// 事件（契约预留，宿主暂不向 guest 派发）。
+interface events {
+    /// 与 host 侧 PluginEventTag 的 6 变体一一对应。
+    variant event-tag {
+        agent-start,
+        turn-start,
+        turn-end,
+        agent-end,
+        tool-execution-start(string),
+        /// 双值载荷用 tuple 承载（tool_name / is_error）。
+        tool-execution-end(tuple<string, bool>),
+    }
+    emit-event: func(tag: event-tag);
+}
+
+/// guest 导出世界：plugin-id / list-tools / execute 均为必选导出。
+world plugin {
+    // 版本化包内部引用用短路径；写 `ribo:plugin/tool` 会被当成无版本外部包。
+    use tool.{tool-manifest, tool-outcome};
+
+    /// 插件 ID。
+    export plugin-id: func() -> string;
+    export list-tools: func() -> list<tool-manifest>;
+    export execute: func(name: string, args-json: string) -> tool-outcome;
+
+    import log;
+    import storage;
+    import http;
+    import events;
+}

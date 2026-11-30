@@ -90,7 +90,7 @@ impl AgentTool for ReadTool {
       };
       exec_failed("read", &reason)
     })?;
-    // 图片文件：本期不返回图片内容，给出明确提示（收敛决策 3）
+    // 图片文件：本期不返回图片内容，给出明确提示
     if detect_image_mime(&bytes).is_some() {
       return Err(exec_failed(
         "read",

@@ -11,7 +11,7 @@ Ribo Agent 是一个以 Rust 构建的终端 AI Agent，提供 `ribo`（命令�
 | **两档信任** | 配置信任（文档级资源，默认开启）；代码信任（可执行资源，须显式授予） |
 | **技能（Skill）** | 带 frontmatter 的 Markdown 文件，装配期扫描并注入系统提示，可按域标记来源 |
 | **AGENTS.md** | 域根下的指令文件，按 Global → Project → Plugin 顺序拼接注入 |
-| **插件（Plugin）** | WASM 模块，宿主注入能力（ACL），加载前须通过代码信任闸门 |
+| **插件（Plugin）** | WASM 组件，宿主注入能力（ACL），加载前须通过代码信任闸门 |
 
 ## 架构分层
 
@@ -22,7 +22,7 @@ Ribo Agent 是一个以 Rust 构建的终端 AI Agent，提供 `ribo`（命令�
 | `ra-agent` | 事件驱动的 Agent 主循环 |
 | `ra-tools` | 工具系统（calculator / echo / current_time + fs 六件套） |
 | `ra-harness` | 会话容器、上下文压缩、系统提示与技能注入 |
-| `ra-plugins` | WASM 插件运行时、ACL、签名校验与注册表 |
+| `ra-plugins` | WASM 组件运行时、ACL、签名校验与注册表 |
 | `ra-cli` / `ra-tui` | 命令行与全屏终端交互层 |
 
 ## 本文档的范围
