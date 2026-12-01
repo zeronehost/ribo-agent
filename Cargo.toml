@@ -7,7 +7,7 @@ members = [
 resolver = "3"
 
 [workspace.package]
-version = "0.0.5"
+version = "0.0.6"
 authors = ["jinbin <1447281971@qq.com>"]
 edition = "2024"
 publish = false
@@ -83,13 +83,14 @@ anyhow = "1"
 unicode-width = "0.2"
 portable-pty = "0.9"
 
-url = "2"
+url = "2.5.9"
 
 # wasmtime 只启用 cranelift（JIT 后端）、runtime 与 component-model，
 # 关闭其余默认 feature 以控制编译与体积成本。
-# 51.x 仍是 rc 且要求更高 rust 版本，暂用 50.x。
+# 51.x 仍是 rc 且要求更高 rust 版本，暂用 50.x；50.0.2 修复了 2026-11 的
+# 8 条安全公告（GC / trap / component stream 等），不得回退到 50.0.1。
 # 升级后需重跑 trap 分类回归测试（错误消息文本可能变化）。
-wasmtime = { version = "50", default-features = false, features = ["cranelift", "runtime", "component-model"] }
+wasmtime = { version = "50.0.2", default-features = false, features = ["cranelift", "runtime", "component-model"] }
 # guest 侧组件绑定生成（wit-bindgen 0.57.1 与 wasmtime 50 配套，已在 lockfile 中）。
 wit-bindgen = "0.57.1"
 # 测试期把 wit-bindgen 产出的 core module（带 component-type custom section）
@@ -98,8 +99,8 @@ wit-component = "0.261"
 blake3 = "1"
 # Ed25519 来源签名验证（已在 lockfile 中为 reqwest/rustls 的传递依赖）
 ring = "0.17"
-# ModuleCache LRU 容量淘汰（已在 lockfile 中，作为传递依赖存在）
-lru = "0.12"
+# 组件缓存 LRU 容量淘汰；0.18 修复 RUSTSEC-2026-0253（pop 的 use-after-free）
+lru = "0.18"
 # 测试用 WAT 解析（仅 dev-dependencies 使用）
 wat = "1"
 

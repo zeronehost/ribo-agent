@@ -20,5 +20,10 @@ jobs:
         with:
           toolchain: "1.100.0"
 
+      # unsafe-libyaml 由 serde_yaml 0.9.34+deprecated 引入（monk → serde_yaml），
+      # 上游已停止维护且无修复版本；本仓库代码不直接使用 serde_yaml，
+      # 等 monk 移除该依赖后即可去掉此忽略项。
       - name: cargo audit
-        run: cargo install cargo-audit --locked && cargo audit
+        run: |
+          cargo install cargo-audit --locked
+          cargo audit --ignore RUSTSEC-2024-0449
