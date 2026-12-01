@@ -1,4 +1,6 @@
-# 开发指南
+# 项目开发指南
+
+本篇面向开发者，介绍如何从源码构建、运行本项目，以及提交前的质量门禁。插件开发请见[插件开发入门](./plugin-dev.md)。
 
 ## 构建与运行
 
@@ -7,6 +9,14 @@ cargo build --workspace        # 构建全部 crate
 cargo run -p ra-cli            # 运行 REPL
 cargo run -p ra-tui            # 运行 TUI
 ```
+
+工具链由仓库根目录的 `rust-toolchain.toml` 固定为 **1.100.0**（edition 2024）。
+
+## Mock 模式（仅 debug 构建）
+
+未指定 `--config` 且当前目录不存在 `ribo.toml` 时，debug 构建会把整个请求链路回退为本地模拟器（`mock-model`），无需密钥即可体验交互、工具调用与会话流程；启动横幅会打印当前模式（real / mock）与降级原因。发布包为 release 构建，此降级被禁止：无 provider 或配置仍为模板占位会直接报错退出（`config.no_providers_in_release` / `config.placeholder_in_release`）。
+
+密钥一律以 `$ENV_NAME` 占位写入配置，不落盘；某 provider 的环境变量未设置时该 provider 被跳过，若因此导致 `routing.default` 悬空，debug 下整体回退 Mock，release 下报错退出。
 
 ## 四道质量门禁
 
