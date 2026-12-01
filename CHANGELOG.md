@@ -4,6 +4,16 @@
 > 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
 
+## [0.0.6] — 2026-12-01
+
+### 变更（Changed）
+
+- **文档部署拆为独立工作流并改用 main 分支**：mdBook 的构建部署从 `release.yml` 拆到 `docs.yml`，由推送 main 分支触发，与版本 tag 解耦；deploy job 使用标准 `github-pages` environment，部署记录可在环境页查看。原先随 tag 部署会因环境保护规则拒绝 tag ref 而失败。
+
+### 修复（Fixed）
+
+- **依赖安全升级**：wasmtime 升至 50.0.3、url 2.5.9、lru 0.18.5、rustls-webpki 0.103.17、webpki-root-certs 1.0.12，清除安全审计报出的 10 项漏洞。`unsafe-libyaml` 无修复版本，审计工作流中显式忽略并注明原因。
+
 ## [0.0.5] — 2026-11-30
 
 ### 新增（Added）

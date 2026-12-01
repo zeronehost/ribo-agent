@@ -1,0 +1,62 @@
+name: docs
+
+# 用户指南（mdBook）在推送到 main 分支时构建并部署到 GitHub Pages。
+#
+# 独立工作流的原因：文档构建失败不影响二进制发布、GitHub Release 与 Gitee 同步。
+# 由 main 分支触发，github-pages 环境的保护规则默认放行默认分支，
+# 因此 deploy job 保留标准 environment 声明，部署记录可在环境页查看。
+#
+# 前置条件：仓库 Settings → Pages → Build and deployment → Source 选择 "GitHub Actions"。
+
+on:
+  push:
+    branches: [main]
+
+# 同一时间只保留一次部署，避免并发覆盖
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: docs build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install mdBook
+        uses: peaceiris/actions-mdbook@v2
+        with:
+          mdbook-version: "latest"
+
+      - name: Build book
+        run: mdbook build docs
+
+      - name: Setup Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: docs/book
+
+  deploy:
+    name: docs deploy
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
+
+      - name: Show deployment URL
+        run: echo "Docs deployed to ${{ steps.deployment.outputs.page_url }}"

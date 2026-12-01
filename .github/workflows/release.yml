@@ -1,10 +1,10 @@
 name: release
 
 # 统一发布工作流：全部 job 仅由推送 tag（v*）自动触发，不设手动入口。
-# 编译 Windows / Linux / macOS 二进制 → 发布 GitHub Release → 同步 Gitee；
-# 同时构建 mdBook 文档并部署到 GitHub Pages（文档随 tag 自动发布）。
+# 编译 Windows / Linux / macOS 二进制 → 发布 GitHub Release → 同步 Gitee。
 #   preflight（校验）→ build（5 个 target）→ release（GitHub）→ sync-to-gitee
-#   docs-build（mdBook）→ docs-deploy（Pages）
+#
+# 文档部署已拆到 .github/workflows/docs.yml，由推送 main 分支触发、独立运行。
 #
 #   Windows x64       x86_64-pc-windows-msvc       （windows-latest）
 #   Linux   x64 musl  x86_64-unknown-linux-musl    （ubuntu-latest）
@@ -23,7 +23,7 @@ name: release
 #
 # Gitee 同步前置条件：仓库 Secret GITEE_TOKEN（Gitee 私人令牌，勾 projects）。
 
-# 唯一触发：推送 v* tag → 发布链 + 文档链一次性全部执行；无手动入口。
+# 唯一触发：推送 v* tag → 发布链执行；文档链见 docs.yml（main 分支触发）；无手动入口。
 on:
   push:
     tags: ["v*"]
@@ -280,49 +280,3 @@ jobs:
         run: |
           echo "Synced release $TAG_NAME to Gitee."
           echo "https://gitee.com/${{ env.GITEE_OWNER }}/${{ env.GITEE_REPO }}/releases/tag/$TAG_NAME"
-
-  # mdBook 用户指南：随 tag 发布构建并部署到 GitHub Pages，与发布链并行执行。
-  # 前置条件：仓库 Settings → Pages → Build and deployment → Source 选择 "GitHub Actions"。
-  docs-build:
-    name: docs build
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install mdBook
-        uses: peaceiris/actions-mdbook@v2
-        with:
-          mdbook-version: "latest"
-
-      - name: Build book
-        run: mdbook build docs
-
-      - name: Setup Pages
-        uses: actions/configure-pages@v5
-
-      - name: Upload pages artifact
-        uses: actions/upload-pages-artifact@v3
-        with:
-          path: docs/book
-
-  docs-deploy:
-    name: docs deploy
-    needs: docs-build
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      pages: write
-      id-token: write
-    # 同一时间只保留一次部署，避免并发覆盖（沿用原 docs.yml 的并发组）。
-    concurrency:
-      group: pages
-      cancel-in-progress: false
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
-    steps:
-      - name: Deploy to GitHub Pages
-        id: deployment
-        uses: actions/deploy-pages@v4
