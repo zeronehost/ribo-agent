@@ -251,7 +251,7 @@ mod tests {
 
     // 预写两条消息到磁盘
     let msgs = vec![user_msg("hi"), assistant_msg("hello")];
-    store.append("s1", &msgs).await.unwrap();
+    store.append("s1", "r-test", &msgs).await.unwrap();
 
     // 新建 Provider（内存为空），get_or_create 应回放
     let provider = PersistentSessionProvider::new(store);
@@ -268,7 +268,7 @@ mod tests {
     let store = Arc::new(JsonlSessionStore::new(dir));
 
     let msgs = vec![user_msg("a"), assistant_msg("b")];
-    store.append("s1", &msgs).await.unwrap();
+    store.append("s1", "r-test", &msgs).await.unwrap();
 
     let provider = Arc::new(PersistentSessionProvider::new(store));
 
@@ -302,7 +302,10 @@ mod tests {
     let dir = crate::test_util::test_dir("remove_deletes_memory_file_and_lock");
     let store = Arc::new(JsonlSessionStore::new(dir));
 
-    store.append("s1", &[user_msg("hi")]).await.unwrap();
+    store
+      .append("s1", "r-test", &[user_msg("hi")])
+      .await
+      .unwrap();
 
     let provider = PersistentSessionProvider::new(store.clone());
     // 先物化（建立内存会话 + 回放锁）
@@ -325,13 +328,16 @@ mod tests {
     let store = Arc::new(JsonlSessionStore::new(dir));
 
     // 磁盘一键（内存未物化）
-    store.append("disk-only", &[user_msg("d")]).await.unwrap();
+    store
+      .append("disk-only", "r-test", &[user_msg("d")])
+      .await
+      .unwrap();
 
     let provider = PersistentSessionProvider::new(store.clone());
     // 内存一键（也落盘）
     provider.get_or_create("mem-and-disk").await.unwrap();
     store
-      .append("mem-and-disk", &[user_msg("m")])
+      .append("mem-and-disk", "r-test", &[user_msg("m")])
       .await
       .unwrap();
 
@@ -356,7 +362,10 @@ mod tests {
   async fn get_does_not_replay() {
     let dir = crate::test_util::test_dir("get_does_not_replay");
     let store = Arc::new(JsonlSessionStore::new(dir));
-    store.append("s1", &[user_msg("hi")]).await.unwrap();
+    store
+      .append("s1", "r-test", &[user_msg("hi")])
+      .await
+      .unwrap();
 
     let provider = PersistentSessionProvider::new(store);
     // get 不触发回放，内存未命中 → None
@@ -371,7 +380,7 @@ mod tests {
       crate::test_util::test_dir("cold_start_writes_stats_from_estimator");
     let store = Arc::new(JsonlSessionStore::new(dir));
     store
-      .append("s1", &[user_msg("hi"), assistant_msg("hello")])
+      .append("s1", "r-test", &[user_msg("hi"), assistant_msg("hello")])
       .await
       .unwrap();
 

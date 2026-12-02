@@ -3,6 +3,7 @@
 //! 动画由主循环的 tick 源递增 `AppState.spinner_tick` 驱动，视图只读
 //! 帧计数——保持即时模式渲染纪律。
 
+use ra_agent::turn_state::TurnPhase;
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
@@ -15,6 +16,19 @@ use crate::state::AppState;
 /// Braille 转轮帧（8 帧，约 100ms/帧 → 0.8s 一周）。
 const FRAMES: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧"];
 
+fn phase_label(phase: TurnPhase) -> &'static str {
+  match phase {
+    TurnPhase::BuildingRequest => "构建请求…",
+    TurnPhase::StreamingResponse => "等待 LLM 响应…",
+    TurnPhase::ProcessingAssistantMessage => "处理助手消息…",
+    TurnPhase::GatheringToolCalls => "收集工具调用…",
+    TurnPhase::ExecutingTools => "执行工具中…",
+    TurnPhase::ProcessingToolResults => "处理工具结果…",
+    TurnPhase::CheckingCancellation => "检查取消…",
+    TurnPhase::FinalizingTurn => "收尾中…",
+  }
+}
+
 /// loading 行视图（固定高度 1）。
 pub struct LoadingView;
 
@@ -24,6 +38,16 @@ impl View for LoadingView {
     // 到达，瞬时状态位在即时模式渲染下不可见——气泡才是用户可见载体）
     let line = if state.status.in_flight {
       let frame = FRAMES[(state.spinner_tick as usize) % FRAMES.len()];
+      let phase = state.turn_phase.map(phase_label).unwrap_or("处理中…");
+      let progress = if state.turn_phase == Some(TurnPhase::ExecutingTools)
+        && state.turn_progress.tool_calls_total > 0
+      {
+        let done = state.turn_progress.tool_calls_completed
+          + state.turn_progress.tool_calls_failed;
+        format!(" · 已处理 {done}/{}", state.turn_progress.tool_calls_total)
+      } else {
+        String::new()
+      };
       Line::from(vec![
         Span::styled(
           format!(" {frame} "),
@@ -32,7 +56,7 @@ impl View for LoadingView {
             .add_modifier(Modifier::BOLD),
         ),
         Span::styled(
-          "处理中…（Ctrl-C 取消）",
+          format!("{phase}{progress}（Ctrl-C 取消）"),
           Style::default().fg(Color::DarkGray),
         ),
       ])
@@ -59,5 +83,22 @@ mod tests {
     let first = FRAMES[0usize % FRAMES.len()];
     let after_cycle = FRAMES[8usize % FRAMES.len()];
     assert_eq!(first, after_cycle);
+  }
+
+  #[test]
+  fn phase_label_covers_all_variants() {
+    let phases = [
+      TurnPhase::BuildingRequest,
+      TurnPhase::StreamingResponse,
+      TurnPhase::ProcessingAssistantMessage,
+      TurnPhase::GatheringToolCalls,
+      TurnPhase::ExecutingTools,
+      TurnPhase::ProcessingToolResults,
+      TurnPhase::CheckingCancellation,
+      TurnPhase::FinalizingTurn,
+    ];
+    for phase in phases {
+      assert!(!phase_label(phase).is_empty());
+    }
   }
 }

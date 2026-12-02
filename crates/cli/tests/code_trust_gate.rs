@@ -42,6 +42,7 @@ fn outcome(
       root: root.to_path_buf(),
       ..Default::default()
     },
+    memory: Default::default(),
     mode: ConfigMode::Mock,
     warnings: Vec::new(),
     origins: Default::default(),

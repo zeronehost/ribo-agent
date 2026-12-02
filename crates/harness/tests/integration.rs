@@ -5,11 +5,14 @@ use std::sync::Arc;
 use ra_agent::{
   agent::BaseAgent,
   traits::{PassthroughContextProvider, ToolProvider, user_text_message},
-  types::LoopDeps,
+  types::{CheckpointPolicy, LoopDeps},
 };
 use ra_core::{
   error::RiboResult,
-  message::{AssistantMessage, Content, StopReason, TextContent, ToolSchema},
+  message::{
+    AssistantMessage, Content, Message, StopReason, TextContent, ToolSchema,
+    UserContent,
+  },
 };
 use ra_provider::{
   adapters::mock::{MockProvider, MockStep},
@@ -23,8 +26,9 @@ use ra_tools::{
 };
 
 use ra_harness::{
-  Harness, HarnessConfig, JsonlSessionStore, PersistentSessionProvider,
-  test_util::test_dir,
+  FileMemoryStore, Harness, HarnessConfig, JsonlSessionStore, MemoryConfig,
+  MemoryQuery, MemoryScope, MemoryStore, PersistentSessionProvider,
+  ReplayDiagnosticCode, RuleExtractor, test_util::test_dir,
 };
 
 /// 最小工具边界：无工具、执行永不被调用（mock 直接 Stop）。
@@ -131,6 +135,38 @@ fn build_harness_full(
     agent = agent.with_max_iterations(limit);
   }
   (Harness::new(agent, provider.clone(), store), provider)
+}
+
+/// 自定义软阈值 checkpoint 策略的构造器（28 号 §4.3 Phase 3）。
+fn build_harness_with_checkpoint(
+  store: Arc<JsonlSessionStore>,
+  steps: Vec<MockStep>,
+  tools: Arc<dyn ToolProvider>,
+  policy: CheckpointPolicy,
+) -> (Harness, Arc<PersistentSessionProvider>) {
+  let provider = Arc::new(PersistentSessionProvider::new(store.clone()));
+  let deps = LoopDeps {
+    gateway: mock_gateway(steps),
+    model: ModelId::parse("mock-model").expect("mock 模型 ID 合法"),
+    tools,
+    context_provider: Arc::new(PassthroughContextProvider::default()),
+  };
+  let agent = BaseAgent::new(deps, provider.clone());
+  (
+    Harness::new_with_checkpoint_policy(agent, provider.clone(), store, policy),
+    provider,
+  )
+}
+
+/// 取用户消息的文本（时间戳由 now_ms 生成，断言不能直接比整条 Message）。
+fn user_text(message: &Message) -> Option<&str> {
+  match message {
+    Message::User(user) => match &user.content {
+      UserContent::Text(text) => Some(text.as_str()),
+      _ => None,
+    },
+    _ => None,
+  }
 }
 
 /// 构造 Stop 终止的纯文本助手步骤。
@@ -261,6 +297,26 @@ async fn max_iterations_output_persists_and_can_continue() {
   let replayed = harness2.session_messages("s1").await.unwrap();
   assert_eq!(replayed.len(), 3, "超限产出应在重启后回放保留");
 
+  // 错误路径补写记录携带统一 run_id（28 号 §4.2 Phase 2）：归集器
+  // 补写与本回合绑定，日志、记录可互相关联
+  let file = config.sessions_dir().join("s1.jsonl");
+  let content = std::fs::read_to_string(file).unwrap();
+  let run_ids: Vec<String> = content
+    .lines()
+    .filter(|l| l.contains("\"type\":\"message\""))
+    .map(|line| {
+      let value: serde_json::Value = serde_json::from_str(line).unwrap();
+      value
+        .get("run_id")
+        .and_then(serde_json::Value::as_str)
+        .expect("message record must carry run_id")
+        .to_string()
+    })
+    .collect();
+  assert_eq!(run_ids.len(), 3, "超限产出应以错误路径补写落盘");
+  assert_eq!(run_ids[0], run_ids[1], "同一回合的补写记录共用同一 run_id");
+  assert_eq!(run_ids[1], run_ids[2]);
+
   // 尾条为工具结果（非助手），可直接续跑
   {
     use ra_agent::traits::SessionProvider;
@@ -284,4 +340,322 @@ async fn max_iterations_output_persists_and_can_continue() {
     final_snapshot.last().expect("非空转录"),
     ra_core::message::Message::Assistant(_)
   ));
+}
+
+/// 挂起工具：执行时等待测试放行（制造「A 在途执行工具」窗口）。
+struct GatedTools(Arc<tokio::sync::Notify>);
+
+#[async_trait::async_trait]
+impl ToolProvider for GatedTools {
+  async fn get_tool_schemas(&self) -> Vec<ToolSchema> {
+    Vec::new()
+  }
+
+  async fn execute(
+    &self,
+    _call: ra_core::message::ToolCall,
+    _ctx: ToolContext,
+  ) -> RiboResult<ToolExecutionResult> {
+    self.0.notified().await;
+    Ok(ToolExecutionResult {
+      content: vec![ra_tools::types::ToolOutput::Text(TextContent {
+        content: "gated-ok".to_string(),
+        signature: None,
+      })],
+      ..Default::default()
+    })
+  }
+
+  fn execution_mode(&self, _name: &str) -> ToolExecutionMode {
+    ToolExecutionMode::Sequential
+  }
+}
+
+/// `session_busy` 错误路径短路：被重入门禁拒绝的调用不落盘（28 号 §4.2）。
+///
+/// 场景：A 在工具执行处挂起（持有运行权）→ B prompt 被 CAS 拒绝返回
+/// `agent.session_busy` → 此前 B 的差量补写会把 A 已写回内存的产出误
+/// 归属 B 并重复落盘；Phase 1 短路后零产出不落盘。放行 A 完成 → 磁盘
+/// 恰好 4 条（A 的 user + 助手 + 工具结果 + 助手），无重复、无 B 的输入。
+#[tokio::test]
+async fn session_busy_error_path_does_not_persist_concurrent_output() {
+  use ra_agent::{error::SESSION_BUSY, events::AgentEvent};
+
+  let dir =
+    test_dir("session_busy_error_path_does_not_persist_concurrent_output");
+  let config = HarnessConfig::new(dir.clone());
+  let store = Arc::new(JsonlSessionStore::new(config.sessions_dir()));
+  let gate = Arc::new(tokio::sync::Notify::new());
+
+  let (harness, _provider) = build_harness_full(
+    store.clone(),
+    vec![tool_use_step("c1"), stop_step("done")],
+    None,
+    Arc::new(GatedTools(gate.clone())),
+  );
+  let harness = Arc::new(harness);
+
+  // 订阅事件流：用于确定 A 已进入工具执行（挂起窗口确立）
+  let mut rx = harness.subscribe();
+
+  // A：prompt 后在 GatedTools::execute 处挂起
+  let run_a = tokio::spawn({
+    let harness = harness.clone();
+    async move { harness.prompt("s1", "start").await }
+  });
+  loop {
+    match rx.try_recv() {
+      Ok(AgentEvent::ToolExecutionStart { .. }) => break,
+      Ok(_) => continue,
+      Err(tokio::sync::broadcast::error::TryRecvError::Empty) => {
+        tokio::task::yield_now().await;
+      }
+      Err(other) => panic!("事件流意外关闭：{other:?}"),
+    }
+  }
+
+  // B：被重入门禁拒绝
+  let busy_err = harness.prompt("s1", "second").await.unwrap_err();
+  assert_eq!(busy_err.code(), SESSION_BUSY);
+
+  // 放行 A 完成
+  gate.notify_one();
+  let out_a = run_a.await.unwrap().unwrap();
+  // A 产出：user("start") + 助手(tool_use) + 工具结果 + 助手("done")
+  assert_eq!(out_a.len(), 4);
+
+  // 磁盘恰好 4 条消息记录：A 的产出一次落盘，B 的输入与差量补写均未发生
+  let replay = store.load("s1").await.unwrap();
+  assert_eq!(replay.messages.len(), 4, "不应出现重复落盘");
+  assert!(replay.diagnostics.is_empty());
+  let file = config.sessions_dir().join("s1.jsonl");
+  let content = std::fs::read_to_string(file).unwrap();
+  assert!(!content.contains("second"), "B 的输入不应落盘");
+  let message_records = content
+    .lines()
+    .filter(|l| l.contains("\"type\":\"message\""))
+    .count();
+  assert_eq!(message_records, 4);
+}
+
+/// 软阈值 checkpoint（28 号 §4.3 Phase 3）：极小阈值触发 `partial` 快照，
+/// 回合正常闭合后回放忽略快照、无重复。
+///
+/// 场景：max_bytes=1 → 第二轮轮首触发 persist_partial（写「截至当时的
+/// 全部产出」）→ 回合成功 append + run_end → 重启回放恰好 4 条，无重复。
+#[tokio::test]
+async fn checkpoint_partial_written_and_closed_run_replays_clean() {
+  let dir = test_dir("checkpoint_partial_written_and_closed_run_replays_clean");
+  let config = HarnessConfig::new(dir.clone());
+  let store = Arc::new(JsonlSessionStore::new(config.sessions_dir()));
+
+  let (harness, _provider) = build_harness_with_checkpoint(
+    store.clone(),
+    vec![tool_use_step("c1"), stop_step("done")],
+    Arc::new(EchoTools),
+    CheckpointPolicy {
+      max_bytes: 1,
+      max_turns: usize::MAX,
+    },
+  );
+
+  let out = harness.prompt("s1", "analyze").await.unwrap();
+  assert_eq!(
+    out.len(),
+    4,
+    "user + 助手(tool_use) + 工具结果 + 助手(done)"
+  );
+
+  // 磁盘含 partial 快照与 run_end 闭合标记
+  let file = config.sessions_dir().join("s1.jsonl");
+  let content = std::fs::read_to_string(file).unwrap();
+  assert!(content.contains("\"type\":\"partial\""), "应触发兜底快照");
+  assert!(content.contains("\"type\":\"run_end\""), "应写回合闭合标记");
+
+  // 重启回放：闭合回合忽略快照，恰好 4 条无重复、无诊断
+  drop(harness);
+  let replay = store.load("s1").await.unwrap();
+  assert_eq!(replay.messages.len(), 4, "闭合回合以 message 为权威");
+  assert!(replay.diagnostics.is_empty());
+  let (harness2, _p2) = build_harness(store.clone(), Vec::new());
+  let replayed = harness2.session_messages("s1").await.unwrap();
+  assert_eq!(replayed.len(), 4);
+}
+
+/// 中断恢复（28 号 §4.5）：回合内已写 partial、尚未落盘 message 即
+/// 「进程死亡」→ 重启以快照恢复，并记 `InterruptedRunRecovered` 诊断。
+///
+/// 场景：跑一回合触发 partial 后，手工删除文件中的 message 与 run_end
+/// 行（模拟进程在快照后、回合收尾前死亡）→ 重建回放恢复快照消息。
+#[tokio::test]
+async fn interrupted_run_partial_recovers_on_restart() {
+  let dir = test_dir("interrupted_run_partial_recovers_on_restart");
+  let config = HarnessConfig::new(dir.clone());
+  let store = Arc::new(JsonlSessionStore::new(config.sessions_dir()));
+
+  let (harness, _provider) = build_harness_with_checkpoint(
+    store.clone(),
+    vec![tool_use_step("c1"), stop_step("done")],
+    Arc::new(EchoTools),
+    CheckpointPolicy {
+      max_bytes: 1,
+      max_turns: usize::MAX,
+    },
+  );
+  harness.prompt("s1", "analyze").await.unwrap();
+
+  // 模拟中断：仅保留 meta 与 partial 行（快照含截至当时的 3 条产出：
+  // user + 助手(tool_use) + 工具结果；快照点之后的最终助手丢失，
+  // 属 checkpoint 兜底的已知边界）
+  let file = config.sessions_dir().join("s1.jsonl");
+  let content = std::fs::read_to_string(&file).unwrap();
+  let survived: String = content
+    .lines()
+    .filter(|l| {
+      !l.contains("\"type\":\"message\"") && !l.contains("\"type\":\"run_end\"")
+    })
+    .map(|l| format!("{l}\n"))
+    .collect();
+  std::fs::write(&file, survived).unwrap();
+
+  drop(harness);
+  let (harness2, _p2) = build_harness(store.clone(), Vec::new());
+  let replayed = harness2.session_messages("s1").await.unwrap();
+  assert_eq!(replayed.len(), 3, "中断回合应以兜底快照恢复快照点前的产出");
+  let replay = store.load("s1").await.unwrap();
+  assert!(
+    replay
+      .diagnostics
+      .iter()
+      .any(|d| d.code == ReplayDiagnosticCode::InterruptedRunRecovered),
+    "恢复应留痕诊断"
+  );
+}
+
+/// 从历史节点分支：内存转录、冷启动回放与历史叶回溯三处一致。
+#[tokio::test]
+async fn branch_prompt_switches_active_leaf_and_keeps_old_leaf() {
+  let dir = test_dir("branch_prompt_switches_active_leaf_and_keeps_old_leaf");
+  let config = HarnessConfig::new(dir);
+  let store = Arc::new(JsonlSessionStore::new(config.sessions_dir()));
+
+  let (harness, _provider) = build_harness(
+    store.clone(),
+    vec![stop_step("first-answer"), stop_step("branch-answer")],
+  );
+  harness.prompt("s1", "u1").await.unwrap();
+
+  let nodes = harness.session_nodes("s1").await.unwrap();
+  assert_eq!(nodes.len(), 2);
+  let branch_point = nodes[0].id.clone(); // u1 节点
+  let old_leaf = nodes[1].id.clone(); // first-answer 节点
+
+  // 从 u1 分支（而非当前叶 first-answer）重新提问
+  harness
+    .prompt_messages_from(
+      "s1",
+      Some(&branch_point),
+      vec![user_text_message("u2")],
+    )
+    .await
+    .unwrap();
+
+  let in_memory = harness.session_messages("s1").await.unwrap();
+  assert_eq!(in_memory.len(), 3, "分支后内存转录重置为 u1 + 新回合");
+
+  drop(harness);
+  let (harness2, _provider2) = build_harness(store.clone(), Vec::new());
+  let replayed = harness2.session_messages("s1").await.unwrap();
+  assert_eq!(
+    replayed.len(),
+    3,
+    "冷启动默认回放应沿新的活跃叶（分支）回溯"
+  );
+  assert_eq!(user_text(&replayed[0]), Some("u1"));
+  assert_eq!(user_text(&replayed[1]), Some("u2"));
+
+  let old_path = harness2.session_messages_at("s1", &old_leaf).await.unwrap();
+  assert_eq!(old_path.len(), 2, "旧叶路径 = u1 + 首轮助手回复");
+  assert_eq!(user_text(&old_path[0]), Some("u1"));
+  assert!(
+    serde_json::to_string(&old_path[1])
+      .unwrap()
+      .contains("first-answer"),
+    "旧叶应保留首轮助手回复"
+  );
+  assert!(
+    serde_json::to_string(&replayed[2])
+      .unwrap()
+      .contains("branch-answer"),
+    "活跃叶应为分支回合的助手回复"
+  );
+
+  let leaves = harness2.session_leaves("s1").await.unwrap();
+  assert_eq!(leaves.len(), 2, "first-answer 与 branch-answer 均为叶");
+}
+
+/// 33 号 F2：回合闭合后后台投影，规则提取的记忆可被跨会话检索。
+#[tokio::test]
+async fn run_end_triggers_background_memory_projection() {
+  let dir = test_dir("run_end_triggers_background_memory_projection");
+  let config = HarnessConfig::new(dir.clone());
+  let store = Arc::new(JsonlSessionStore::new(config.sessions_dir()));
+  let memory =
+    Arc::new(FileMemoryStore::new(dir.join("memory")).expect("memory store"));
+
+  let (harness, _) = build_harness(store, vec![stop_step("ok")]);
+  let harness = harness.with_memory_projection(
+    memory.clone(),
+    Arc::new(RuleExtractor),
+    MemoryConfig {
+      enabled: true,
+      ..MemoryConfig::default()
+    },
+  );
+
+  harness
+    .prompt("s1", "我喜欢咖啡")
+    .await
+    .expect("prompt with projection");
+
+  // 投影是分离任务：轮询等待水位推进，避免依赖调度时序。
+  for _ in 0..50 {
+    if memory.last_projected("s1").await.expect("cursor").is_some() {
+      break;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+  }
+  let cursor = memory
+    .last_projected("s1")
+    .await
+    .expect("cursor")
+    .expect("projection must have advanced cursor");
+  assert!(!cursor.run_id.is_empty());
+
+  let hits = memory
+    .search(&MemoryQuery {
+      text: "咖啡",
+      kinds: &[],
+      session_scope: MemoryScope::All,
+      limit: 10,
+      min_score: 0.0,
+    })
+    .await
+    .expect("search");
+  assert_eq!(hits.len(), 1);
+  assert_eq!(hits[0].record.content, "我喜欢咖啡");
+  assert_eq!(hits[0].record.source_run_id, cursor.run_id);
+}
+
+/// 33 号 F2：memory 未装配时回合落盘照常，且不会触发投影。
+#[tokio::test]
+async fn memory_disabled_does_not_project() {
+  let dir = test_dir("memory_disabled_does_not_project");
+  let config = HarnessConfig::new(dir.clone());
+  let store = Arc::new(JsonlSessionStore::new(config.sessions_dir()));
+  let (harness, _) = build_harness(store, vec![stop_step("ok")]);
+  harness.prompt("s1", "我喜欢咖啡").await.expect("prompt");
+
+  let memory = FileMemoryStore::new(dir.join("memory")).expect("memory store");
+  assert!(memory.last_projected("s1").await.expect("cursor").is_none());
 }

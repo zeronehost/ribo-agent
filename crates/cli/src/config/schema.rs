@@ -288,6 +288,38 @@ pub struct FsMountsSchema {
   pub mounts: std::collections::HashMap<String, PathBuf>,
 }
 
+/// memory 层：长期记忆（33 号 V3 F / F3）。
+///
+/// 默认全部关闭 / 与 `MemoryConfig::default()` 对齐——注入改变模型输入，
+/// 属高影响行为，必须显式开启。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct MemorySchema {
+  /// 是否启用长期记忆（投影 + 系统提示注入）。
+  pub enabled: bool,
+  /// 每次注入的最大记忆条数。
+  pub max_items: usize,
+  /// 注入段的最大字符数。
+  pub max_chars: usize,
+  /// 命中分数下限。
+  pub min_score: f32,
+  /// 提取器：`rule` | `llm`。`llm` 保留为扩展点——当前一律走规则版，
+  /// 配置为 `llm` 时装配层告警并降级（不引入模型调用与成本）。
+  pub extractor: String,
+}
+
+impl Default for MemorySchema {
+  fn default() -> Self {
+    Self {
+      enabled: false,
+      max_items: 5,
+      max_chars: 1024,
+      min_score: 0.3,
+      extractor: "rule".to_string(),
+    }
+  }
+}
+
 /// harness 层：存储与技能目录（不含 compaction）。
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
@@ -512,6 +544,45 @@ refs = "/opt/refs"
       mounts.mounts["datasets"],
       std::path::PathBuf::from("/mnt/datasets")
     );
+  }
+
+  /// 场景：`[memory]` 层解析与缺省关闭（33 号 F3）。
+  #[test]
+  fn memory_layer_parses_with_defaults() {
+    // 缺省：全部默认、关闭
+    let table: toml::Table = toml::from_str("").expect("valid TOML");
+    let memory: MemorySchema = if let Some(v) = table.get("memory") {
+      v.clone().try_into().expect("memory table is valid")
+    } else {
+      MemorySchema::default()
+    };
+    assert!(!memory.enabled);
+    assert_eq!(memory.max_items, 5);
+    assert_eq!(memory.max_chars, 1024);
+    assert!((memory.min_score - 0.3).abs() < f32::EPSILON);
+    assert_eq!(memory.extractor, "rule");
+
+    // 显式开启 + 自定义参数
+    let table: toml::Table = toml::from_str(
+      r#"
+[memory]
+enabled = true
+max_items = 8
+max_chars = 2048
+min_score = 0.5
+extractor = "rule"
+"#,
+    )
+    .expect("valid TOML");
+    let memory: MemorySchema = table["memory"]
+      .clone()
+      .try_into()
+      .expect("memory table is valid");
+    assert!(memory.enabled);
+    assert_eq!(memory.max_items, 8);
+    assert_eq!(memory.max_chars, 2048);
+    assert!((memory.min_score - 0.5).abs() < f32::EPSILON);
+    assert_eq!(memory.extractor, "rule");
   }
 
   /// 场景：域 id 正则 `^[a-z][a-z0-9_]{0,31}$`。

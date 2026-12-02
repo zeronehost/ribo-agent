@@ -6,6 +6,7 @@
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ra_agent::events::AgentEvent;
+use ra_agent::turn_state::TurnProgress;
 use ra_cli::commands::{Command, parse_line};
 use ra_cli::config::assemble::CliSession;
 use tokio::sync::{broadcast, mpsc};
@@ -506,6 +507,7 @@ impl App {
       }
       AgentEvent::AgentStart | AgentEvent::TurnStart => {
         self.state.status.in_flight = true;
+        self.state.turn_progress = TurnProgress::default();
       }
       AgentEvent::MessageStart { message } => match message {
         ra_core::message::Message::User(user) => {
@@ -679,8 +681,14 @@ impl App {
           }
         }
       }
+      AgentEvent::TurnStateChanged(snapshot) => {
+        self.state.turn_phase = Some(snapshot.phase);
+        self.state.turn_progress = snapshot.progress.clone();
+      }
       AgentEvent::AgentEnd { .. } => {
         self.state.turn = TurnState::Idle;
+        self.state.turn_phase = None;
+        self.state.turn_progress = TurnProgress::default();
         self.state.status.in_flight = false;
       }
     }
@@ -793,7 +801,9 @@ fn usage_totals(messages: &[ra_core::message::Message]) -> (u64, u64) {
 #[cfg(test)]
 mod tests {
   use std::sync::Arc;
+  use std::time::Instant;
 
+  use ra_agent::turn_state::{TurnPhase, TurnProgress, TurnSnapshot};
   use ra_cli::config::LoadOutcome;
   use ra_cli::config::assemble::assemble_with_steps;
   use ra_core::message::{
@@ -946,6 +956,40 @@ mod tests {
     assert_eq!(app.state.status.total_output, 5);
     // AgentEnd 复位
     assert!(matches!(app.state.turn, TurnState::Idle));
+    assert!(!app.state.status.in_flight);
+  }
+
+  // 场景：状态快照事件映射到 AppState。
+  // 预期：phase / progress 更新，TurnStart 重置进度，AgentEnd 清空阶段。
+  #[test]
+  fn turn_state_events_drive_status_line() {
+    let (mut app, _dir) = test_app();
+    let now = Instant::now();
+    app.apply_event(&AgentEvent::AgentStart);
+    app.apply_event(&AgentEvent::TurnStateChanged(TurnSnapshot {
+      turn: 1,
+      phase: TurnPhase::ExecutingTools,
+      last_phase: Some(TurnPhase::GatheringToolCalls),
+      progress: TurnProgress {
+        tool_calls_total: 2,
+        tool_calls_completed: 1,
+        tool_calls_failed: 1,
+        events_processed: 0,
+      },
+      started_at: now,
+      phase_started_at: now,
+    }));
+    assert_eq!(app.state.turn_phase, Some(TurnPhase::ExecutingTools));
+    assert_eq!(app.state.turn_progress.tool_calls_total, 2);
+    assert_eq!(app.state.turn_progress.tool_calls_failed, 1);
+
+    app.apply_event(&AgentEvent::TurnStart);
+    assert_eq!(app.state.turn_progress, TurnProgress::default());
+
+    app.apply_event(&AgentEvent::AgentEnd {
+      messages: Vec::new(),
+    });
+    assert_eq!(app.state.turn_phase, None);
     assert!(!app.state.status.in_flight);
   }
 

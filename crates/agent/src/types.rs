@@ -1,15 +1,22 @@
 //! 主循环的运行时类型：请求上下文、运行配置、结果报告与依赖集合。
 
-use std::sync::{Arc, Mutex};
+use std::sync::{
+  Arc, Mutex,
+  atomic::{AtomicU64, Ordering},
+};
 
-use ra_core::message::{Content, Message};
+use ra_core::{
+  message::{Content, Message},
+  utils::time::now_ms,
+};
 use ra_provider::{gateway::Gateway, ids::ModelId};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
   queue::PendingMessageQueue,
   session::Session,
-  traits::{ContextProvider, ToolProvider},
+  traits::{ContextProvider, RunPersister, ToolProvider},
+  turn_state::TurnFinish,
 };
 
 /// 主循环的请求上下文：每轮 LLM 请求前的完整状态。
@@ -52,6 +59,120 @@ impl AgentContext {
   }
 }
 
+/// 进程内回合序号：与时间戳一起构成 `run_id`（28 号 §4.6 约束 3，
+/// 不引入 uuid 依赖；跨重启冲突概率极低，记录层去重由 Phase 3 与
+/// `partial` / `run_end` 协同时承担）。
+static RUN_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// 生成回合唯一标识：`r{时间戳十六进制}-{进程内序号}`。
+///
+/// 由 [`RunAttribution::new`] 调用；调用方（Harness 门面）在回合入口
+/// 生成后透传给循环，与 JSONL 记录、Err 出口 tracing 共用同一 ID。
+pub fn generate_run_id() -> String {
+  let seq = RUN_SEQ.fetch_add(1, Ordering::Relaxed);
+  format!("r{:x}-{seq}", now_ms())
+}
+
+/// 回合归因上下文（28 号 §4.2 Phase 2）：一次回合的唯一标识与产出归集器。
+///
+/// 调用方（通常 `ra-harness` 的会话门面）在回合入口生成并经
+/// [`LoopConfig::with_attribution`] 传入循环：
+///
+/// - `run_id` 写入 JSONL 消息记录并进入 Err 出口 tracing，日志与落盘
+///   记录可互相关联；
+/// - `produced` 归集器由循环在**失败路径**收尾时用 `mem::take` 填充全部
+///   产出（成功路径保持为空，调用方直接消费返回值，不做常态复制）；
+///   调用方失败兜底路径据此按 `run_id` 精确补写落盘，替代「调用前后
+///   快照长度切片」——切片在重入门禁拒绝的调用上会把并发运行方的
+///   产出误归属本调用（`session_busy` 已短路，其余错误路径持运行权、
+///   切片恰为本回合产出，但该不变式是隐式的；归集器把它变成结构性保证）。
+#[derive(Clone)]
+pub struct RunAttribution {
+  /// 本次回合唯一标识。
+  pub run_id: String,
+  /// 产出归集器：失败路径由 `run_agent_loop` 填充，成功路径保持为空。
+  pub produced: Arc<Mutex<Vec<Message>>>,
+}
+
+impl RunAttribution {
+  /// 生成新的归因上下文（`run_id` 进程内唯一，归集器为空）。
+  pub fn new() -> Self {
+    Self {
+      run_id: generate_run_id(),
+      produced: Arc::new(Mutex::new(Vec::new())),
+    }
+  }
+}
+
+impl Default for RunAttribution {
+  fn default() -> Self {
+    Self::new()
+  }
+}
+
+impl core::fmt::Debug for RunAttribution {
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    // 归集器内的消息体可能很大，Debug 只输出 run_id 与条数
+    let produced_len = self.produced.lock().map(|p| p.len()).unwrap_or(0);
+    f.debug_struct("RunAttribution")
+      .field("run_id", &self.run_id)
+      .field("produced_len", &produced_len)
+      .finish()
+  }
+}
+
+/// 软阈值 checkpoint 触发策略（28 号 §4.3 Phase 3）。
+///
+/// 阈值二选一满足即触发：未落盘差量的累计字节量（含 JSON 序列化开销
+/// 的近似）或自上次快照以来的轮次。触发点位于轮次边界（上一轮
+/// `CheckingCancellation` 判定续跑之后、本轮 `BuildingRequest` 之前），
+/// 与 29 号 phase 语义对齐。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckpointPolicy {
+  /// 未落盘差量累计字节阈值（超限触发兜底快照）。
+  pub max_bytes: usize,
+  /// 自上次快照以来的轮次阈值。
+  pub max_turns: usize,
+}
+
+impl CheckpointPolicy {
+  /// 默认策略：10 MB 或 50 轮（28 号 §4.3 的经验值）。
+  ///
+  /// 可由配置 `[session]` 段覆盖（经装配层注入 [`BaseAgent`](crate::agent::BaseAgent)）。
+  pub const DEFAULT_MAX_BYTES: usize = 10 * 1024 * 1024;
+  pub const DEFAULT_MAX_TURNS: usize = 50;
+}
+
+impl Default for CheckpointPolicy {
+  fn default() -> Self {
+    Self {
+      max_bytes: Self::DEFAULT_MAX_BYTES,
+      max_turns: Self::DEFAULT_MAX_TURNS,
+    }
+  }
+}
+
+/// checkpoint 触发边界：策略 + 写盘实现（28 号 §4.3 Phase 3）。
+///
+/// 经 [`LoopConfig::with_checkpoint`] 注入循环；`LoopConfig.checkpoint`
+/// 为 `None` 时软阈值兜底关闭（默认），回合仍由门面在收尾全量落盘。
+#[derive(Clone)]
+pub struct CheckpointSink {
+  /// 触发策略。
+  pub policy: CheckpointPolicy,
+  /// 写盘实现（生产实现包装 `JsonlSessionStore`）。
+  pub persister: Arc<dyn RunPersister>,
+}
+
+impl core::fmt::Debug for CheckpointSink {
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    // trait 对象不可打印，只输出策略字段
+    f.debug_struct("CheckpointSink")
+      .field("policy", &self.policy)
+      .finish_non_exhaustive()
+  }
+}
+
 /// 主循环运行配置。
 ///
 /// 队列与取消信号按会话注入：[`LoopConfig::for_session`] 复用会话内聚的
@@ -68,6 +189,12 @@ pub struct LoopConfig {
   pub follow_up: Arc<Mutex<PendingMessageQueue>>,
   /// 取消信号（abort 树根，来自会话的取消根 `AbortHandle`）。
   pub signal: CancellationToken,
+  /// 回合归因：`run_id` 唯一标识与产出归集器（28 号 §4.2 Phase 2）。
+  /// `for_session` 生成默认值；上层门面用 [`LoopConfig::with_attribution`]
+  /// 覆盖为自己生成的实例，使日志、落盘记录与调用方共享同一 `run_id`。
+  pub attribution: RunAttribution,
+  /// 软阈值 checkpoint 兜底（28 号 §4.3 Phase 3）；`None` = 关闭（默认）。
+  pub checkpoint: Option<CheckpointSink>,
 }
 
 impl LoopConfig {
@@ -87,12 +214,32 @@ impl LoopConfig {
       steering: session.steering_queue.clone(),
       follow_up: session.follow_up_queue.clone(),
       signal: session.cancel_token(),
+      attribution: RunAttribution::new(),
+      checkpoint: None,
     }
   }
 
   /// 覆盖最大迭代轮数（builder 风格，消费并返回自身）。
   pub fn with_max_iterations(mut self, max_iterations: usize) -> Self {
     self.max_iterations = max_iterations;
+    self
+  }
+
+  /// 覆盖回合归因上下文（builder 风格，消费并返回自身）。
+  ///
+  /// 上层门面在回合入口生成 [`RunAttribution`] 后由此注入，使循环
+  /// tracing、失败补写与 JSONL 记录共用调用方的 `run_id`。
+  pub fn with_attribution(mut self, attribution: RunAttribution) -> Self {
+    self.attribution = attribution;
+    self
+  }
+
+  /// 启用软阈值 checkpoint 兜底（builder 风格，消费并返回自身）。
+  ///
+  /// 由门面在装配时注入（`BaseAgent::with_checkpoint` 透传）；不注入
+  /// 时兜底关闭，保持「回合级批量写」的默认主路径。
+  pub fn with_checkpoint(mut self, sink: CheckpointSink) -> Self {
+    self.checkpoint = Some(sink);
     self
   }
 }
@@ -116,6 +263,8 @@ pub struct LoopReport {
   pub outcome: LoopOutcome,
   /// 本次运行新增的消息（prompt + 注入 + 助手 + 工具结果），转录序。
   pub new_messages: Vec<Message>,
+  /// 回合阶段诊断（转换历史 / 运行级指标与总计）；错误路径为 `None`。
+  pub turn: Option<TurnFinish>,
 }
 
 /// 循环依赖集合：LLM 边界、工具边界与上下文构建边界。
@@ -193,6 +342,60 @@ mod tests {
     assert_eq!(config.max_iterations, 1);
   }
 
+  // 场景：with_attribution 覆盖默认归因（28 号 §4.2 Phase 2）。
+  // 预期：run_id 与归集器替换为调用方实例；for_session 默认生成的
+  // run_id 非空且进程内唯一。
+  #[test]
+  fn with_attribution_overrides_default() {
+    let session = Session::new("s1");
+    let config = LoopConfig::for_session(&session);
+    assert!(!config.attribution.run_id.is_empty());
+    assert!(
+      config
+        .attribution
+        .produced
+        .lock()
+        .expect("归集器锁有效")
+        .is_empty()
+    );
+
+    let override_attribution = RunAttribution::new();
+    let config = config.with_attribution(override_attribution.clone());
+    assert_eq!(config.attribution.run_id, override_attribution.run_id);
+    assert!(
+      Arc::ptr_eq(&config.attribution.produced, &override_attribution.produced),
+      "归集器应为调用方实例本身（同一 Arc）"
+    );
+  }
+
+  // 场景：RunAttribution::new 进程内 run_id 唯一。
+  // 预期：连续生成的 run_id 互不相同。
+  #[test]
+  fn run_attribution_generates_unique_run_ids() {
+    let a = RunAttribution::new();
+    let b = RunAttribution::new();
+    assert_ne!(a.run_id, b.run_id);
+    assert!(a.run_id.starts_with('r'));
+  }
+
+  // 场景：CheckpointPolicy 默认值与 LoopConfig 默认关闭（28 号 §4.3 Phase 3）。
+  // 预期：默认 10MB / 50 轮；for_session 无 checkpoint；with_checkpoint 后启用。
+  #[test]
+  fn checkpoint_policy_defaults_and_loop_config_wiring() {
+    let policy = CheckpointPolicy::default();
+    assert_eq!(policy.max_bytes, CheckpointPolicy::DEFAULT_MAX_BYTES);
+    assert_eq!(CheckpointPolicy::DEFAULT_MAX_BYTES, 10 * 1024 * 1024);
+    assert_eq!(policy.max_turns, CheckpointPolicy::DEFAULT_MAX_TURNS);
+    assert_eq!(CheckpointPolicy::DEFAULT_MAX_TURNS, 50);
+
+    let session = Session::new("s1");
+    let config = LoopConfig::for_session(&session);
+    assert!(
+      config.checkpoint.is_none(),
+      "默认关闭软阈值兜底，保持回合级批量写主路径"
+    );
+  }
+
   // 场景：LoopOutcome 三变体的相等性。
   // 预期：同变体相等、异变体不等（收敛判定依赖 PartialEq）。
   #[test]
@@ -229,10 +432,12 @@ mod tests {
     let report = LoopReport {
       outcome: LoopOutcome::Completed,
       new_messages: vec![crate::traits::user_text_message("hi")],
+      turn: None,
     };
     let clone = report.clone();
 
     assert_eq!(clone.outcome, LoopOutcome::Completed);
     assert_eq!(clone.new_messages, report.new_messages);
+    assert!(clone.turn.is_none());
   }
 }

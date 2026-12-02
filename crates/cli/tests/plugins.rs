@@ -27,6 +27,7 @@ fn outcome_with(root: &Path, plugins: PluginsSchema) -> LoadOutcome {
       root: root.to_path_buf(),
       ..Default::default()
     },
+    memory: Default::default(),
     mode: ConfigMode::Mock,
     warnings: Vec::new(),
     origins: Default::default(),

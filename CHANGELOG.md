@@ -4,6 +4,34 @@
 > 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
 
+## [0.0.7] — 2026-12-02
+
+### 新增（Added）
+
+- **回合阶段状态跟踪**（`ra-agent::turn_state`）：新增 `TurnPhase` / `TurnProgress` / `TurnSnapshot` / `TurnTracker` / `TurnFinish`，把回合级 `LoopOutcome` 之外的「正在做什么」拆成 8 个过程阶段（构建请求、流式响应、处理助手消息、收集工具调用、执行工具、处理工具结果、检查取消、收尾）。`TurnTracker` 为 `run_loop` 局部状态，内置合法转换表（debug 断言、release 忽略并告警），`BuildingRequest` 时轮级进度归零；`finish()` 在 `Ok` / `Err` 出口统一回传 `last_phase` 与工具计数，失败可定位到「哪个阶段、做到哪」，`max_iterations` 超限等错误路径不再丢失诊断信息。
+- **回合转换历史与运行级指标**（二期）：`TurnTracker` 记录全部合法转换为 `TurnTransition`（from / to / at / 停留时长）；`TurnFinish` 扩展 `history` / `metrics` / `totals` 三个字段——`metrics` 含 LLM 与工具阶段累计耗时、运行总耗时与 token 用量（`total_tokens` 缺省回退 `input + output`），`totals` 为运行级总计（每轮归零前求和派生），修复长运行末轮无工具时诊断日志误显 `tool_calls_total=0` 的问题。诊断经 `LoopReport` 新增的可选字段 `turn` 返回（错误路径为 `None`）；`events_processed` 接入流式消费循环，统计每轮已消费的流事件数。
+- **`AgentEvent::TurnStateChanged` 事件，Breaking**：事件流新增回合阶段快照变体，仅在 phase 变化时低频发射（计数更新不发射），`type_tag` 为 `turn_state_changed`。对 `AgentEvent` 做穷尽匹配的下游（如插件事件投影 `project_event`）需同步处理；该事件属显示层语义，投影为 `None` 不外发给插件。
+- **TUI 阶段状态显示**：loading 行由固定的「处理中…」改为显示当前阶段文案与工具进度（「已处理 n/m」，含失败计数，仅在 `total > 0` 时绘制进度条）；`TurnStart` 重置轮级进度，`AgentEnd` 清空在途态。实时进度仍以 `ToolExecutionStart` / `ToolExecutionEnd` 事件为准，阶段快照不作为 TUI 实时进度的输入。
+- **会话持久化可靠性 Phase 1（止血与自愈）**：`JsonlSessionStore::append` 写入后 `sync_all` 强同步（与 `append_compaction` 对齐），进程崩溃 / 断电时已落盘的回合产出不丢；`load` 遇 `TornTail`（末行半 JSON）时物理截断到最后合法换行处（持逐键写锁、锁内核对长度），坏行不再永久残留、后续回放与追加从合法末尾继续；`Harness` 错误路径对 `agent.session_busy` 直接短路不落盘——被重入门禁拒绝的调用零产出，此前差量补写会把并发运行方的产出误归属并重复写入。消息记录新增 `id`（进程内唯一）与 `parent_id`（Phase 1 时恒为 `null`，V3 E 已激活）预留字段，为分支拓扑铺路，回放行为不变。
+- **会话持久化可靠性 Phase 2：`run_id` 全链路精确归属**（28 号 §4.2）。回合入口（`Harness::prompt_messages` / `continue_run`）生成归因上下文 `RunAttribution`（`run_id = r{时间戳十六进制}-{进程内序号}`，不引入 uuid 依赖），经 `BaseAgent::prompt_messages` / `continue_run`（`Breaking`：新增 `attribution` 参数）与 `LoopConfig::with_attribution` 透传给主循环：
+  - **失败兜底弃用快照长度切片**：`run_agent_loop` 的 `Err` 出口把全部产出 `mem::take` 移入产出归集器（成功路径保持为空，调用方直接消费返回值，无常态复制），`Harness::append_error_path` 改读归集器按 `run_id` 精确补写——「调用前后快照差量会把并发运行方产出误归属本调用」的窄窗口竞态由结构性保证消除，不再依赖「非 `session_busy` 错误路径必持运行权」的隐式不变式。
+  - **JSONL 消息记录携带 `run_id`**：`JsonlSessionStore::append`（`Breaking`：新增 `run_id` 参数）写入的每条 `type=message` 记录新增 `run_id` 字段，同一回合的成功落盘与失败补写共用同一 ID，日志与落盘记录可互相关联；旧文件无此字段，回放行为不变。
+  - **Err 出口 tracing 合并字段清单**（28/29 交叉评审约定）：`agent run failed` 补 `run_id`，`agent run start` 补 `run_id`，`log_turn_finish` 补 `run_id`——与 29 号的 `turn` / `last_phase` / 工具计数互补，单条日志即可完整定位「哪次回合、哪个阶段、多少产出、什么错误」。
+  - 回放侧按 `run_id` 的去重与闭合校验推迟到 Phase 3 与 `partial` / `run_end` 协同时激活（28 号 §4.6 约束 4）。
+- **会话持久化可靠性 Phase 3：软阈值 checkpoint + `RunEnd` 闭合标记**（28 号 §4.3 / §4.5）。超长回合（OOM / SIGKILL / 断电）不再丢快照点前的全部产出：
+  - **循环侧兜底触发**：`ra-agent` 新增 `RunPersister` trait（存储形态无关）与 `CheckpointPolicy`（默认 10 MB 未落盘差量 / 50 轮，二选一满足）+ `CheckpointSink`，经 `LoopConfig::with_checkpoint` / `BaseAgent::with_checkpoint`（默认关闭）注入；`run_loop` 在轮次边界（上一轮 `CheckingCancellation` 判定续跑之后、本轮 `BuildingRequest` 之前，与回合阶段显示语义一致）触发 `persist_partial`，快照写「截至当时的全部回合产出」，字节按新增消息 JSON 序列化长度增量累计；写盘失败仅告警并放弃本次兜底，不中断回合。
+  - **存储层新记录**：`JsonlSessionStore` 新增 `append_partial` / `append_run_end`（逐键写锁 + `sync_all`，文件不存在时自动补 meta 首行），分别写 `type=partial` 与 `type=run_end` 记录。
+  - **门面接线**：`Harness::new` 默认启用兜底（`new_with_checkpoint_policy` 可自定义阈值）；回合收尾（成功全量落盘或错误路径补写完成）写 `run_end` 闭合标记，`session_busy` 短路与零产出路径不写。
+  - **冷启动中断恢复**：回放状态机升级为「message 记录优先」——闭合回合与已含 message 记录的未闭合回合忽略 partial（结构性消除「快照与补写重叠」的重复），仅中断回合（无任何 message 记录）以 partial 恢复，恢复项按快照行号排序合并，并记 `InterruptedRunRecovered` 诊断（`ReplayDiagnosticCode` 新变体）。旧文件（无 `partial` / `run_end`）回放行为不变。
+- **会话分支读取路径（28 号 V3 E，§5.2）**：`parent_id` 从预留字段升级为可用拓扑。`JsonlSessionStore::append_with_parent` 支持从任意历史节点分支写入（批内消息链式衔接），`append` 保持线性尾部语义；`list_nodes` / `list_leaves` / `load_leaf` 暴露节点索引、叶列表与任意节点（叶或中间节点）的祖先路径回溯，`load` 默认沿最后一条消息（活跃叶）构建转录，旧记录无 `id` 时按行号合成、无 `parent_id` 时按文件序串成线性链，回放行为不变；悬空 `parent_id` 记 `DanglingParent` 诊断并按根处理。`ra-agent::Session` 新增 `replace_messages`（分支切换前短暂持 `run_lock` 重置转录），`Harness` 新增 `prompt_messages_from` / `session_nodes` / `session_leaves` / `session_messages_at`，分支回合的成功落盘与错误补写沿用同一 `run_id` 与 `parent_id`。`load_leaf` 不追加 partial 恢复（快照属当前活跃回合，不混入历史视图）。旧分支不删除，冷启动默认跟随新活跃叶。
+- **长期记忆 Store F1 骨架（33 号 V3 F）**：`ra-harness` 新增 `memory` 模块，提供 `MemoryStore` / `MemoryExtractor` trait 与 `MemoryRecord` / `MemoryQuery` / `MemoryCursor` / `MemoryConfig` 等类型；`FileMemoryStore` 以 `data_dir/memory/records.jsonl` + `cursor.json` 落地——`upsert` 整批序列化一次 `write_all + sync_all`（失败整批不落盘、内存索引保持调用前状态），按 `blake3(session_key \0 run_id \0 ordinal)` 前 8 字节确定性 id 覆盖；`MemoryCursor { run_id, line }` 由全局 `cursor_write_lock` 保护读-修改-写（旧 `{run_id}` 格式缺省 `line = 0` 从头扫）。检索支持关键词 / 标签 / 类型 / 会话作用域过滤、时间衰减打分与稳定排序（同分按 `created_at` 降序、再按 `id`）；`memory_ordinal` 对单条消息产出 ≥ 1000 条记录返回 `ordinal_overflow`。`MemoryConfig.enabled` 默认关闭；新增 10 个单测覆盖覆盖写、失败回滚、损坏行跳过、游标往返与并发、打分排序和空 query 短路。
+- **长期记忆日志投影 F2（33 号 V3 F）**：`RuleExtractor` 按显式句式（喜欢 / 不喜欢 / 记住 / 身份）从用户消息提取记忆，宁缺毋滥，按消息切片顺序派生 `ordinal`（`created_at` 填 0 占位）。新增 `JsonlSessionStore::load_projection` 只读扫描会话 JSONL，复用 `load` 的半行 / 损坏行容错口径。`project_run` 按 `MemoryCursor.line + 1` 的物理行号续投（唯一排序键，不用 `run_id` 字典序 / `created_at`），按 `run_id` 聚合 `message` / `partial` / `run_end`，只投影已闭合回合；回填 `created_at`（`ordinal / 1000` 反查消息 `ts` 转 Unix 秒）、统一生成确定性 id，`upsert` 成功后才推进水位；`ordinal` 越界返回 `Err` 且不推进。`Harness::with_memory_projection` 装配后，`write_run_end` 成功时按 `enabled` 开关 `tokio::spawn` 后台投影（每会话串行化，失败仅告警不改变回合结果）；`write_run_end` 本身无条件调用，关闭期间仍积累可补投的闭合标记。集成测试覆盖闭合回合投影 + 时间戳回填、重启重投影幂等、会话 JSONL 半行补齐后只产一条、越界 / 提取失败水位不动、仅 partial 回合投影、后台投影命中与默认关闭不投影。
+- **长期记忆系统提示注入 F3（33 号 V3 F）**：`HarnessContext` 新增 `with_memory(store, config)`，`build` 时若启用则取最近一条 user 消息文本检索长期记忆（截断到 `MAX_QUERY_CHARS = 200` 防长文本稀释，截断后空白短路不调 `search`；`search` 失败仅告警降级），命中项格式化为 `<long-term-memory>` custom 段（每行 `[kind] content`，`content` 经 `escape_xml` 转义、按 `max_chars` 字符边界截断）注入系统提示——只进提示、不进 `ctx.messages`，注入字符计入既有 system prompt token 估算口径。`HarnessConfig` 新增 `memory: MemoryConfig`（默认关闭）与 `memory_dir()`；CLI 配置新增 `[memory]` 段（`enabled` / `max_items` / `max_chars` / `min_score` / `extractor`，缺省与 `MemoryConfig::default()` 对齐），装配层在启用时创建 `FileMemoryStore`（`harness.root/memory`，初始化失败降级禁用不阻断启动），投影（`Harness`）与注入（`HarnessContext`）共享同一 Store；`extractor` 仅接受规则版，`llm` 值保留为扩展点（配置告警降级）。单测覆盖段格式化 / 转义 / 截断、启用注入、默认关闭与空白 query 短路。
+
+### 修复（Fixed）
+
+- **长期记忆检索评分可能为负**：`FileMemoryStore` 检索打分公式的时间衰减项可独立超过关键词 / 标签 / 重要度三项之和——`importance` 低于 0.5 且无任何命中的记录，存续超过 30 天后评分为负（最低约 -0.1），违反评分非负的隐含约束，也会干扰 `min_score` 过滤语义。评分结果现钳制到 `0.0` 及以上；正常命中场景的评分与排序不受影响。
+
 ## [0.0.6] — 2026-12-01
 
 ### 变更（Changed）

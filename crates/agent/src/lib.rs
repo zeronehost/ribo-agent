@@ -9,7 +9,8 @@
 //! - [`session`]：内存会话容器（转录、串行锁、取消根、过期清理）；
 //! - [`events`] / [`emit`]：生命周期事件定义与广播 / 收集实现；
 //! - [`adapter`]：ra-tools `ToolManager` 到 [`traits::ToolProvider`] 的适配；
-//! - [`agent`]：`BaseAgent` 门面（组装依赖、重入拒绝、注入与取消入口）。
+//! - [`agent`]：`BaseAgent` 门面（组装依赖、重入拒绝、注入与取消入口）；
+//! - [`turn_state`]：回合进行中阶段、轮级进度与阶段快照。
 //!
 //! 消息模型全链路复用
 //! ra-core，LLM 边界直持 `Arc<Gateway>`，工具边界经 ra-tools
@@ -29,4 +30,5 @@ pub mod events;
 pub mod queue;
 pub mod session;
 pub mod traits;
+pub mod turn_state;
 pub mod types;

@@ -24,9 +24,18 @@ use ra_provider::options::CancelToken;
 use crate::{
   compaction::{CompactionOutcome, Compactor},
   config::{CompactionConfig, ContextConfig},
+  memory::{
+    MemoryConfig, MemoryKind, MemoryQuery, MemoryScope, MemoryStore,
+    format_memory_section, truncate_query, user_text,
+  },
   skills::Skill,
   system_prompt::SystemPromptBuilder,
 };
+
+/// 注入路径固定的记忆类型过滤（33 号 §7.2：Episodic + Semantic；
+/// `MemoryQuery.kinds` 借用 `'static` 数组，避免临时值跨 `.await`）。
+const MEMORY_INJECT_KINDS: [MemoryKind; 2] =
+  [MemoryKind::Episodic, MemoryKind::Semantic];
 
 /// Harness 上下文装配器。
 ///
@@ -42,6 +51,10 @@ pub struct HarnessContext {
   skills: Vec<Skill>,
   /// 唯一配置入口：压缩 + env 注入开关。
   config: ContextConfig,
+  /// 长期记忆 Store（33 号 F3）；默认 `None`，由 `with_memory` 装配。
+  memory: Option<Arc<dyn MemoryStore>>,
+  /// 长期记忆注入配置（与 `memory` 成对装配）。
+  memory_config: MemoryConfig,
 }
 
 impl HarnessContext {
@@ -70,6 +83,65 @@ impl HarnessContext {
       compactor,
       skills,
       config,
+      memory: None,
+      memory_config: MemoryConfig::default(),
+    }
+  }
+
+  /// 装配长期记忆注入（33 号 §7.1）。
+  ///
+  /// `enabled` 为 false 时注入路径短路，与未装配等价；Store 通常与
+  /// [`Harness::with_memory_projection`](crate::Harness::with_memory_projection)
+  /// 共享同一 `Arc`（写入侧投影 + 读取侧注入）。
+  pub fn with_memory(
+    mut self,
+    store: Arc<dyn MemoryStore>,
+    config: MemoryConfig,
+  ) -> Self {
+    self.memory = Some(store);
+    self.memory_config = config;
+    self
+  }
+
+  /// 检索长期记忆并格式化为系统提示段（33 号 §7.2）。
+  ///
+  /// 流程：未装配 / 未启用 → `None`；query 取最近一条 user 消息文本，
+  /// 截断到 [`MAX_QUERY_CHARS`]，截断后空白 → 不调 `search`；
+  /// `search` 失败只告警 + 空命中，不影响回合。空命中不产段。
+  async fn memory_section(
+    &self,
+    session_key: &str,
+    messages: &[Message],
+  ) -> Option<String> {
+    if !self.memory_config.enabled {
+      return None;
+    }
+    let Some(store) = &self.memory else {
+      return None;
+    };
+    // 最近一条 user 消息（历史 + 本轮输入合并视图的末尾即本轮输入）。
+    let raw = messages.iter().rev().find_map(user_text)?;
+    let query_text = truncate_query(&raw);
+    if query_text.trim().is_empty() {
+      return None;
+    }
+    let query = MemoryQuery {
+      text: query_text,
+      kinds: &MEMORY_INJECT_KINDS,
+      session_scope: MemoryScope::All,
+      limit: self.memory_config.max_items,
+      min_score: self.memory_config.min_score,
+    };
+    match store.search(&query).await {
+      Ok(hits) => format_memory_section(&hits, self.memory_config.max_chars),
+      Err(err) => {
+        tracing::warn!(
+          session_key = %session_key,
+          error = %err,
+          "long-term memory search failed; injecting without memory"
+        );
+        None
+      }
     }
   }
 
@@ -125,8 +197,16 @@ impl ContextProvider for HarnessContext {
       }
     };
 
+    // 长期记忆检索与注入（33 号 §7.2）：只进系统提示 custom 段，
+    // 不进 ctx.messages（记忆是提示的一部分，不伪装成对话历史）。
+    let memory_section = self.memory_section(&session.key, &messages).await;
+    let prompt = match &memory_section {
+      Some(section) => self.prompt.clone().with_custom_section(section.clone()),
+      None => self.prompt.clone(),
+    };
+
     // 系统提示组装（template + env + skills + summary + 提示段）
-    let system_prompt = self.prompt.build_compaction(
+    let system_prompt = prompt.build_compaction(
       &self.skills,
       outcome.summary.as_deref(),
       outcome.fallback_hint,
@@ -238,6 +318,7 @@ mod tests {
 
   use super::*;
   use crate::config::{CompactionConfig, ContextConfig};
+  use crate::memory::{FileMemoryStore, MemoryRecord};
   use crate::system_prompt::SystemPromptBuilder;
 
   /// 构造注册 mock 提供方的网关 + Model（可注入摘要步骤与窗口大小）。
@@ -622,5 +703,114 @@ mod tests {
     );
     // 冷启动未发起请求 → 当前使用量为 0（首次 build 后由真实视图覆写）
     assert_eq!(stats.current_tokens, 0);
+  }
+
+  /// 记忆注入上下文：无压缩、无环境段，装配指定 memory store / 配置。
+  fn memory_context(
+    store: Arc<dyn MemoryStore>,
+    config: MemoryConfig,
+  ) -> HarnessContext {
+    HarnessContext::new(
+      builder("TPL"),
+      None,
+      Vec::new(),
+      ContextConfig {
+        compaction: CompactionConfig::default(),
+        include_environment: false,
+      },
+    )
+    .with_memory(store, config)
+  }
+
+  async fn seeded_store(caller: &str) -> Arc<dyn MemoryStore> {
+    let root = crate::test_util::test_dir(caller);
+    let store = Arc::new(FileMemoryStore::new(&root).expect("store"));
+    store
+      .upsert(vec![MemoryRecord {
+        id: "t1".to_string(),
+        ordinal: 0,
+        kind: MemoryKind::Semantic,
+        session_key: "s1".to_string(),
+        content: "我喜欢咖啡".to_string(),
+        tags: vec!["偏好".to_string(), "喜欢".to_string()],
+        source_run_id: "r1".to_string(),
+        created_at: 100,
+        importance: 0.6,
+      }])
+      .await
+      .expect("seed record");
+    store
+  }
+
+  /// enabled + 命中 → 系统提示追加 `<long-term-memory>` 段，
+  /// 且只进系统提示：ctx.messages 仍是 transcript + input。
+  #[tokio::test]
+  async fn memory_enabled_injects_long_term_memory_section() {
+    let store = seeded_store("ctx_memory_inject").await;
+    let config = MemoryConfig {
+      enabled: true,
+      min_score: 0.0,
+      ..MemoryConfig::default()
+    };
+    let provider = memory_context(store, config);
+    let session = Session::new("s1");
+    let ctx = provider
+      .build(&session, vec![user_text_message("我喜欢咖啡，帮我推荐")])
+      .await
+      .unwrap();
+
+    match &ctx.system_prompt[0] {
+      Content::Text(t) => {
+        assert!(t.content.contains("<long-term-memory>"));
+        assert!(t.content.contains("[semantic] 我喜欢咖啡"));
+        assert!(t.content.contains("</long-term-memory>"));
+      }
+      _ => panic!("expected Text content"),
+    }
+    assert_eq!(ctx.messages.len(), 1, "记忆不进对话消息");
+  }
+
+  /// enabled = false（默认）→ 不注入，行为与未装配一致。
+  #[tokio::test]
+  async fn memory_disabled_injects_nothing() {
+    let store = seeded_store("ctx_memory_disabled").await;
+    let provider = memory_context(store, MemoryConfig::default());
+    let session = Session::new("s1");
+    let ctx = provider
+      .build(&session, vec![user_text_message("我喜欢咖啡")])
+      .await
+      .unwrap();
+
+    match &ctx.system_prompt[0] {
+      Content::Text(t) => {
+        assert!(!t.content.contains("<long-term-memory>"));
+      }
+      _ => panic!("expected Text content"),
+    }
+  }
+
+  /// 纯空白 query（截断后为空）→ 短路，不注入。
+  #[tokio::test]
+  async fn memory_blank_query_short_circuits() {
+    let store = seeded_store("ctx_memory_blank").await;
+    let config = MemoryConfig {
+      enabled: true,
+      min_score: 0.0,
+      ..MemoryConfig::default()
+    };
+    let provider = memory_context(store, config);
+    let session = Session::new("s1");
+    let ctx = provider
+      .build(&session, vec![user_text_message("   ")])
+      .await
+      .unwrap();
+
+    match &ctx.system_prompt[0] {
+      Content::Text(t) => {
+        assert!(!t.content.contains("<long-term-memory>"));
+        assert!(t.content.contains("TPL"));
+      }
+      _ => panic!("expected Text content"),
+    }
   }
 }

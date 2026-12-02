@@ -1233,7 +1233,7 @@ dependencies = [
 
 [[package]]
 name = "git-hook"
-version = "0.0.6"
+version = "0.0.7"
 dependencies = [
  "monk",
 ]
@@ -2374,7 +2374,7 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
 name = "plugin-demo"
-version = "0.0.6"
+version = "0.0.7"
 dependencies = [
  "ra-agent",
  "ra-cli",
@@ -2586,7 +2586,7 @@ checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
 
 [[package]]
 name = "ra-agent"
-version = "0.0.6"
+version = "0.0.7"
 dependencies = [
  "async-trait",
  "dashmap",
@@ -2601,7 +2601,7 @@ dependencies = [
 
 [[package]]
 name = "ra-cli"
-version = "0.0.6"
+version = "0.0.7"
 dependencies = [
  "blake3",
  "clap",
@@ -2632,7 +2632,7 @@ dependencies = [
 
 [[package]]
 name = "ra-core"
-version = "0.0.6"
+version = "0.0.7"
 dependencies = [
  "jiff",
  "serde",
@@ -2644,9 +2644,10 @@ dependencies = [
 
 [[package]]
 name = "ra-harness"
-version = "0.0.6"
+version = "0.0.7"
 dependencies = [
  "async-trait",
+ "blake3",
  "dashmap",
  "ra-agent",
  "ra-core",
@@ -2665,7 +2666,7 @@ dependencies = [
 
 [[package]]
 name = "ra-plug-pdk"
-version = "0.0.6"
+version = "0.0.7"
 dependencies = [
  "ra-plug-pdk-macro",
  "serde_json",
@@ -2674,7 +2675,7 @@ dependencies = [
 
 [[package]]
 name = "ra-plug-pdk-macro"
-version = "0.0.6"
+version = "0.0.7"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2683,7 +2684,7 @@ dependencies = [
 
 [[package]]
 name = "ra-plugins"
-version = "0.0.6"
+version = "0.0.7"
 dependencies = [
  "async-trait",
  "blake3",
@@ -2708,7 +2709,7 @@ dependencies = [
 
 [[package]]
 name = "ra-provider"
-version = "0.0.6"
+version = "0.0.7"
 dependencies = [
  "async-trait",
  "dashmap",
@@ -2727,7 +2728,7 @@ dependencies = [
 
 [[package]]
 name = "ra-tools"
-version = "0.0.6"
+version = "0.0.7"
 dependencies = [
  "async-trait",
  "dashmap",
@@ -2746,7 +2747,7 @@ dependencies = [
 
 [[package]]
 name = "ra-tui"
-version = "0.0.6"
+version = "0.0.7"
 dependencies = [
  "anyhow",
  "clap",

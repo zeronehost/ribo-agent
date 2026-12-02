@@ -9,15 +9,19 @@ use std::sync::Arc;
 use ra_core::message::{AssistantMessage, Message, ToolResultMessage};
 use ra_tools::types::ToolExecutionResult;
 
+use crate::turn_state::TurnSnapshot;
+
 /// 事件载荷：工具执行结果（转义自 ra-tools `ToolExecutionResult`）。
 pub type SharedToolResult = Arc<ToolExecutionResult>;
 
 /// Agent 循环生命周期事件。
 ///
 /// 发射顺序（正常完成回合）：
-/// `Compaction? → AgentStart → TurnStart → MessageStart/End(prompt) →
-/// MessageUpdate ×n → MessageEnd(assistant) → ToolExecutionStart ×n →
-/// ToolExecutionEnd ×n → MessageStart/End(tool_result) ×n → TurnEnd → AgentEnd`。
+/// `Compaction? → AgentStart → TurnStart → TurnStateChanged ×n →
+/// MessageStart/End(prompt) → MessageUpdate ×n → MessageEnd(assistant) →
+/// ToolExecutionStart ×n → ToolExecutionEnd ×n →
+/// MessageStart/End(tool_result) ×n → TurnEnd →
+/// TurnStateChanged(FinalizingTurn)? → AgentEnd`。
 ///
 /// 变体顺序即生命周期顺序（Compaction 最先且可选、AgentEnd 最后）。
 /// `Compaction` 在 `AgentStart` 前发射；提示是对话流中的持久痕迹
@@ -39,6 +43,8 @@ pub enum AgentEvent {
   AgentStart,
   /// 每轮开始（一轮 = 一次助手响应 + 其工具批）。
   TurnStart,
+  /// 回合阶段变化；仅在阶段实际切换时发射。
+  TurnStateChanged(TurnSnapshot),
   /// 任一消息（prompt / 注入 / 助手 / 工具结果）进入转录时。
   MessageStart {
     /// 进入转录的消息。
@@ -108,6 +114,7 @@ impl AgentEvent {
       Self::Compaction { .. } => "compaction",
       Self::AgentStart => "agent_start",
       Self::TurnStart => "turn_start",
+      Self::TurnStateChanged(_) => "turn_state_changed",
       Self::MessageStart { .. } => "message_start",
       Self::MessageUpdate { .. } => "message_update",
       Self::MessageEnd { .. } => "message_end",
@@ -128,12 +135,15 @@ impl AgentEvent {
 #[cfg(test)]
 mod tests {
   use std::sync::Arc;
+  use std::time::Instant;
 
   use ra_core::message::{
     AssistantMessage, Content, Message, StopReason, TextContent, ToolCall,
     ToolResultMessage, UserContent, UserMessage,
   };
   use ra_tools::types::ToolExecutionResult;
+
+  use crate::turn_state::{TurnPhase, TurnProgress, TurnSnapshot};
 
   use super::*;
 
@@ -176,13 +186,26 @@ mod tests {
     }
   }
 
-  /// 按生命周期顺序构造全部 11 个变体样本。
+  fn sample_turn_snapshot() -> TurnSnapshot {
+    let now = Instant::now();
+    TurnSnapshot {
+      turn: 1,
+      phase: TurnPhase::BuildingRequest,
+      last_phase: None,
+      progress: TurnProgress::default(),
+      started_at: now,
+      phase_started_at: now,
+    }
+  }
+
+  /// 按生命周期顺序构造全部 12 个变体样本。
   fn all_variants() -> Vec<AgentEvent> {
     let user_message = sample_user_message();
     vec![
       AgentEvent::Compaction { failed: false },
       AgentEvent::AgentStart,
       AgentEvent::TurnStart,
+      AgentEvent::TurnStateChanged(sample_turn_snapshot()),
       AgentEvent::MessageStart {
         message: user_message.clone(),
       },
@@ -219,7 +242,7 @@ mod tests {
     ]
   }
 
-  // 场景：type_tag 覆盖全部 11 个变体。
+  // 场景：type_tag 覆盖全部 12 个变体。
   // 预期：每个变体的标签与生命周期 snake_case 命名一一对应。
   #[test]
   fn type_tag_covers_all_variants() {
@@ -227,6 +250,7 @@ mod tests {
       "compaction",
       "agent_start",
       "turn_start",
+      "turn_state_changed",
       "message_start",
       "message_update",
       "message_end",
@@ -245,7 +269,7 @@ mod tests {
   }
 
   // 场景：is_terminal 仅对 AgentEnd 为真。
-  // 预期：其余 9 个事件均非终态（一次运行恰好一次 AgentEnd）。
+  // 预期：其余 11 个事件均非终态（一次运行恰好一次 AgentEnd）。
   #[test]
   fn is_terminal_only_for_agent_end() {
     for event in all_variants() {

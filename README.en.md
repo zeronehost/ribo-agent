@@ -272,11 +272,11 @@ cargo test --workspace
 
 Ribo Agent was not designed from scratch; the projects below are the primary **blueprints** and **reference material** used during architecture.
 
-### Target Architecture Blueprint
+### Architecture Reference Blueprint
 
-- **`pi-rust`** (pi-ai / pi-agent / pi-harness / pi-tools / pi-cli / pi-tui / rpi-extensions, etc.): the **target architecture blueprint**. This workspace's crate layering (core / provider / tools / agent / harness / cli / tui) and core patterns — the event-driven agent loop, session container, and gateway fallback / circuit-break / admission — were all ported from it.
+- **`pi-rust`** (pi-ai / pi-agent / pi-harness / pi-tools / pi-cli / pi-tui / rpi-extensions, etc.): an **early-stage reference** for this project. During the initial design phase, its crate layering (core / provider / tools / agent / harness / cli / tui) and core patterns — the event-driven agent loop, session container, and gateway fallback / circuit-break / admission — guided the initial design of the core parts: core, provider, agent, tool, and harness.
 
-> Usage principle: for any given capability, prefer aligning with the `pi-rust` blueprint form; historical repos fill gaps the blueprint does not cover (Windows adaptation, audit / throttling, config layering, etc.), and are refactored — not copied wholesale — per the rename/refactor plan.
+> Usage principle: when making design trade-offs for a given capability, refer to the `pi-rust` blueprint form first; subsequent evolution beyond that (e.g. the WIT component-model plugin system, turn-state tracking, session persistence hardening) is designed in this repository.
 
 ---
 

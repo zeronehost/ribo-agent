@@ -11,7 +11,7 @@
 //! - [`project_event`]：payload 离开宿主边界的**唯一出口**——投影收敛在
 //!   宿主一处，插件侧不得自行投影。
 //!
-//! 投影原则：**白名单**。[`project_event`] 用穷尽匹配——5 个不可投影变体
+//! 投影原则：**白名单**。[`project_event`] 用穷尽匹配——6 个不可投影变体
 //! 显式 `None` 并注明理由；新增 [`AgentEvent`] 变体时编译失败，强制显式
 //! 决策（保持不可见或新增映射），避免「定义方改了、引用方没跟全」的漂移。
 
@@ -162,6 +162,8 @@ pub fn project_event(event: &AgentEvent) -> Option<PluginEventTag> {
       is_error: *is_error,
     }),
     // —— 永不外发（含 payload 或语义属显示层）——
+    // TurnStateChanged 仅供 TUI 显示与诊断，不进入插件事件白名单
+    AgentEvent::TurnStateChanged(_) => None,
     // Compaction 的 failed 标记属显示层语义，暂不授权
     AgentEvent::Compaction { .. } => None,
     // MessageStart / MessageEnd 携带完整消息（正文）
@@ -176,7 +178,9 @@ pub fn project_event(event: &AgentEvent) -> Option<PluginEventTag> {
 #[cfg(test)]
 mod tests {
   use std::sync::Arc;
+  use std::time::Instant;
 
+  use ra_agent::turn_state::{TurnPhase, TurnProgress, TurnSnapshot};
   use ra_core::message::{
     AssistantMessage, Content, Message, StopReason, TextContent, ToolCall,
     ToolResultMessage, UserContent, UserMessage,
@@ -224,13 +228,26 @@ mod tests {
     }
   }
 
-  /// 按生命周期顺序构造全部 11 个变体样本（与 ra-agent 事件测试同款）。
+  fn sample_turn_snapshot() -> TurnSnapshot {
+    let now = Instant::now();
+    TurnSnapshot {
+      turn: 1,
+      phase: TurnPhase::BuildingRequest,
+      last_phase: None,
+      progress: TurnProgress::default(),
+      started_at: now,
+      phase_started_at: now,
+    }
+  }
+
+  /// 按生命周期顺序构造全部 12 个变体样本（与 ra-agent 事件测试同款）。
   fn all_variants() -> Vec<AgentEvent> {
     let user_message = sample_user_message();
     vec![
       AgentEvent::Compaction { failed: false },
       AgentEvent::AgentStart,
       AgentEvent::TurnStart,
+      AgentEvent::TurnStateChanged(sample_turn_snapshot()),
       AgentEvent::MessageStart {
         message: user_message.clone(),
       },
@@ -267,14 +284,15 @@ mod tests {
     ]
   }
 
-  /// 场景：project_event 穷尽覆盖 11 个变体。
-  /// 预期：6 个白名单变体投影成功且标签一致；5 个 payload 变体返回 None。
+  /// 场景：project_event 穷尽覆盖 12 个变体。
+  /// 预期：6 个白名单变体投影成功且标签一致；6 个 payload / 显示层变体返回 None。
   #[test]
   fn project_event_covers_all_variants() {
-    let expected: [Option<&str>; 11] = [
+    let expected: [Option<&str>; 12] = [
       None,                         // Compaction（failed 属显示层）
       Some("agent_start"),          // AgentStart
       Some("turn_start"),           // TurnStart
+      None,                         // TurnStateChanged（显示层快照）
       None,                         // MessageStart（含正文）
       None,                         // MessageUpdate（含正文快照）
       None,                         // MessageEnd（含正文）
@@ -286,7 +304,7 @@ mod tests {
     ];
     let events = all_variants();
 
-    assert_eq!(events.len(), expected.len(), "样本应覆盖全部 11 个变体");
+    assert_eq!(events.len(), expected.len(), "样本应覆盖全部 12 个变体");
     for (event, expected) in events.iter().zip(expected) {
       let projected = project_event(event);
       match (expected, projected) {
