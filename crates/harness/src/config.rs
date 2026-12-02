@@ -5,6 +5,8 @@ use std::path::PathBuf;
 use ra_provider::ids::ModelId;
 use serde::{Deserialize, Serialize};
 
+use crate::memory::MemoryConfig;
+
 /// 会话容器总配置。
 #[derive(Debug, Clone, PartialEq)]
 pub struct HarnessConfig {
@@ -16,6 +18,8 @@ pub struct HarnessConfig {
   pub context: ContextConfig,
   /// 技能扫描根目录（可多个，按顺序加载）。
   pub skills_roots: Vec<PathBuf>,
+  /// 长期记忆参数（33 号 F3）；默认关闭。
+  pub memory: MemoryConfig,
 }
 
 impl HarnessConfig {
@@ -26,6 +30,7 @@ impl HarnessConfig {
       compaction: CompactionConfig::default(),
       context: ContextConfig::default(),
       skills_roots: Vec::new(),
+      memory: MemoryConfig::default(),
     }
   }
 
@@ -35,6 +40,14 @@ impl HarnessConfig {
   /// 的入参；`JsonlSessionStore` 不再自行拼接 `sessions` 后缀。
   pub fn sessions_dir(&self) -> PathBuf {
     self.data_dir.join("sessions")
+  }
+
+  /// 长期记忆目录（`data_dir/memory`）。
+  ///
+  /// 该值即 [`FileMemoryStore::new`](crate::memory::FileMemoryStore::new)
+  /// 的入参；CLI 装配层以 `harness.root/memory` 使用同一语义。
+  pub fn memory_dir(&self) -> PathBuf {
+    self.data_dir.join("memory")
   }
 }
 
@@ -144,5 +157,7 @@ mod tests {
     );
     assert!(!config.compaction.enabled);
     assert!(config.skills_roots.is_empty());
+    assert!(!config.memory.enabled);
+    assert_eq!(config.memory_dir(), PathBuf::from("/tmp/ribo-data/memory"));
   }
 }

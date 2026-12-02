@@ -241,4 +241,4 @@ note = "reviewed by reading plugins/*.wasm"
 
 - 配置文件选择与降级语义：[配置详解](./configuration.md)
 - 信任模型：[两级信任域与两档信任](./trust.md)
-- 插件与签名：[插件系统](./plugins.md)
+- 插件与签名：[插件配置](./plugins.md)、[插件装配、签名与发布](./plugin-release.md)

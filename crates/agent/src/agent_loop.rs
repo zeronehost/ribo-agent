@@ -40,6 +40,7 @@ use crate::{
   events::AgentEvent,
   session::Session,
   traits::{AgentEmitter, ToolProvider},
+  turn_state::{TurnFinish, TurnPhase, TurnTracker},
   types::{AgentContext, LoopConfig, LoopDeps, LoopOutcome, LoopReport},
 };
 
@@ -160,7 +161,12 @@ pub async fn run_agent_loop(
     emitter.emit(AgentEvent::Compaction { failed: true }).await;
   }
 
-  tracing::info!(session_key = %session.key, turns_limit = config.max_iterations, "agent run start");
+  tracing::info!(
+    session_key = %session.key,
+    run_id = %config.attribution.run_id,
+    turns_limit = config.max_iterations,
+    "agent run start"
+  );
   emitter.emit(AgentEvent::AgentStart).await;
   emitter.emit(AgentEvent::TurnStart).await;
   let mut msgs: Vec<Message> = Vec::with_capacity(input.len() + 8);
@@ -200,17 +206,40 @@ pub async fn run_agent_loop(
   session.touch();
 
   match outcome {
-    Ok(outcome) => {
+    Ok((outcome, turn_finish)) => {
       tracing::info!(session_key = %session.key, outcome = ?outcome, "agent run finish");
       Ok(LoopReport {
         outcome,
         new_messages: msgs,
+        turn: Some(turn_finish),
       })
     }
     Err(err) => {
+      // 失败路径填充产出归集器（28 号 §4.2 Phase 2）：调用方据此按
+      // run_id 精确补写落盘，替代「调用前后快照长度切片」。mem::take
+      // 移动全部产出，无复制；成功路径归集器保持为空，调用方直接
+      // 消费返回值。锁中毒仅告警——调用方读锁时同样中毒并跳过补写，
+      // 产出仍已写回内存转录，不丢消息。
+      match config.attribution.produced.lock() {
+        Ok(mut produced) => *produced = std::mem::take(&mut msgs),
+        Err(_) => tracing::warn!(
+          session_key = %session.key,
+          run_id = %config.attribution.run_id,
+          "produced sink poisoned; error-path append will be skipped"
+        ),
+      }
       // 带 error 文本：max_iterations 等错误在 message 中携带「N > M」
       // 轮次，失败日志单条即可读到耗尽点，无需逐行回数 turn start。
-      tracing::warn!(session_key = %session.key, error_code = %err.code(), error = %err, "agent run failed");
+      // 字段清单与 29 号合并设计（28 号 §4.2）：run_id / error_code /
+      // error 在此，turn / last_phase / 工具计数 / elapsed 由
+      // log_turn_finish 的同回合告警补齐。
+      tracing::warn!(
+        session_key = %session.key,
+        run_id = %config.attribution.run_id,
+        error_code = %err.code(),
+        error = %err,
+        "agent run failed"
+      );
       Err(err)
     }
   }
@@ -238,6 +267,9 @@ pub async fn run_agent_loop_continue(
 /// - 否则 `Completed`。
 ///
 /// `messages` / `context` 就地追加（入口收尾统一写回会话转录）。
+///
+/// 返回 `(收敛结果, 回合诊断)`；诊断在 `Ok` / `Err` 出口统一产出，
+/// 日志已就地记录，`Err` 时调用方无需再消费。
 async fn run_loop(
   session_key: &str,
   context: &mut AgentContext,
@@ -245,18 +277,73 @@ async fn run_loop(
   deps: &LoopDeps,
   config: &LoopConfig,
   emitter: &Arc<dyn AgentEmitter>,
-) -> RiboResult<LoopOutcome> {
+) -> RiboResult<(LoopOutcome, TurnFinish)> {
   // 初始化：首次进入前先排水一次 steering（用户可能在等待期输入）
   let mut pending: Vec<Message> = drain_steering(config);
 
   let mut has_more_tool_calls = true;
   let mut turns: usize = 0;
+  let mut tracker = TurnTracker::new(turns);
+
+  // 软阈值 checkpoint 统计（28 号 §4.3 Phase 3）：自上次快照以来的
+  // 轮次与未落盘差量字节（含 JSON 序列化开销的近似）。轮首触发后清零。
+  let mut checkpoint_turns = 0usize;
+  let mut checkpoint_bytes = 0usize;
 
   // 外层 follow-up 循环
   // 内层条件：仍有工具调用待续（模型继续请求工具）或尚有排队注入
   'outer: loop {
     while has_more_tool_calls || !pending.is_empty() {
+      // 软阈值 checkpoint 兜底：触发点位于上一轮 CheckingCancellation
+      // 判定续跑之后、本轮 BuildingRequest 之前——写盘的几毫秒 IO 与
+      // 「准备下一轮」的阶段语义一致（29 号 phase 无需改动）。快照写
+      // 「截至当前的全部回合产出」（28 号 §4.6 约束 4），回放侧以
+      // message 记录为权威、仅在回合中断无任何 message 记录时以
+      // partial 恢复，因此多次快照不会造成重复。checkpoint 是尽力
+      // 而为的兜底（回合收尾仍全量落盘），写失败仅告警并放弃本次
+      // 兜底，不中断回合。
+      if let Some(sink) = &config.checkpoint {
+        let threshold_reached = checkpoint_turns >= sink.policy.max_turns
+          || checkpoint_bytes >= sink.policy.max_bytes;
+        if threshold_reached && !new_messages.is_empty() {
+          match sink
+            .persister
+            .persist_partial(
+              session_key,
+              &config.attribution.run_id,
+              new_messages,
+            )
+            .await
+          {
+            Ok(()) => {
+              tracing::info!(
+                session_key = %session_key,
+                run_id = %config.attribution.run_id,
+                messages = new_messages.len(),
+                turns = checkpoint_turns,
+                bytes = checkpoint_bytes,
+                "run checkpoint partial written"
+              );
+            }
+            Err(err) => {
+              tracing::warn!(
+                session_key = %session_key,
+                run_id = %config.attribution.run_id,
+                error_code = %err.code(),
+                error = %err,
+                "run checkpoint partial write failed; fallback dropped"
+              );
+            }
+          }
+          // 成败都清零：成功进入下一统计窗；失败放弃本次兜底
+          //（避免磁盘异常时每轮重试刷日志，收尾全量落盘仍兜底）
+          checkpoint_turns = 0;
+          checkpoint_bytes = 0;
+        }
+      }
+
       turns += 1;
+      enter_and_emit(&mut tracker, TurnPhase::BuildingRequest, turns, emitter);
       // 每轮开始留痕：日志可直接看到「第 N / max 轮」，失败时无需反推轮次。
       tracing::info!(
         session_key = %session_key,
@@ -266,6 +353,7 @@ async fn run_loop(
       );
       // 轮计数超限：已产出消息保留在转录（由入口收尾统一写回）
       if turns > config.max_iterations {
+        enter_and_emit(&mut tracker, TurnPhase::FinalizingTurn, turns, emitter);
         // 补发终态事件：这是 run_loop 唯一不经 AgentEnd 收敛的错误路径，
         // 缺失会让 TUI 的 turn 永久停留在 InFlight（app.rs 靠 AgentEnd 复位 Idle）。
         emitter
@@ -273,6 +361,12 @@ async fn run_loop(
             messages: new_messages.clone(),
           })
           .await;
+        log_turn_finish(
+          &tracker.finish(),
+          session_key,
+          &config.attribution.run_id,
+          None,
+        );
         return Err(max_iterations(turns, config.max_iterations));
       }
 
@@ -292,15 +386,34 @@ async fn run_loop(
             message: message.clone(),
           })
           .await;
+        checkpoint_bytes += estimate_message_bytes(&message);
         context.messages.push(message.clone());
         new_messages.push(message.clone());
       }
 
-      let assistant =
+      enter_and_emit(
+        &mut tracker,
+        TurnPhase::StreamingResponse,
+        turns,
+        emitter,
+      );
+      let (assistant, stream_events) =
         stream_assistant_response(context, deps, config, emitter).await;
+      // 细粒度计数与 token 用量：只写 tracker，不发射事件
+      tracker.note_progress(|progress| {
+        progress.events_processed += stream_events;
+      });
+      tracker.note_usage(&assistant.usage);
       let assistant_message = Message::from(assistant.clone());
+      checkpoint_bytes += estimate_message_bytes(&assistant_message);
       context.messages.push(assistant_message.clone());
       new_messages.push(assistant_message.clone());
+      enter_and_emit(
+        &mut tracker,
+        TurnPhase::ProcessingAssistantMessage,
+        turns,
+        emitter,
+      );
 
       // 终止判定 A：错误 / 取消立即收敛（不再执行工具）
       match assistant.stop_reason {
@@ -311,12 +424,25 @@ async fn run_loop(
               tool_results: Vec::new(),
             })
             .await;
+          enter_and_emit(
+            &mut tracker,
+            TurnPhase::FinalizingTurn,
+            turns,
+            emitter,
+          );
           emitter
             .emit(AgentEvent::AgentEnd {
               messages: new_messages.clone(),
             })
             .await;
-          return Ok(LoopOutcome::Failed);
+          let finish = tracker.finish();
+          log_turn_finish(
+            &finish,
+            session_key,
+            &config.attribution.run_id,
+            Some(LoopOutcome::Failed),
+          );
+          return Ok((LoopOutcome::Failed, finish));
         }
         StopReason::Aborted => {
           emitter
@@ -325,22 +451,62 @@ async fn run_loop(
               tool_results: Vec::new(),
             })
             .await;
+          enter_and_emit(
+            &mut tracker,
+            TurnPhase::FinalizingTurn,
+            turns,
+            emitter,
+          );
           emitter
             .emit(AgentEvent::AgentEnd {
               messages: new_messages.clone(),
             })
             .await;
-          return Ok(LoopOutcome::Aborted);
+          let finish = tracker.finish();
+          log_turn_finish(
+            &finish,
+            session_key,
+            &config.attribution.run_id,
+            Some(LoopOutcome::Aborted),
+          );
+          return Ok((LoopOutcome::Aborted, finish));
         }
         _ => {}
       }
 
       // 工具批：Length 截断原位失败，否则按执行模式分派
       let calls = collect_tool_calls(&assistant);
+      enter_and_emit(
+        &mut tracker,
+        TurnPhase::GatheringToolCalls,
+        turns,
+        emitter,
+      );
       let truncated =
         assistant.stop_reason == StopReason::Length && !calls.is_empty();
+      enter_and_emit(&mut tracker, TurnPhase::ExecutingTools, turns, emitter);
       let batch =
         execute_tool_batch(deps, &calls, truncated, config, emitter).await;
+
+      let tool_calls_total = calls.len();
+      let tool_calls_failed = batch
+        .messages
+        .iter()
+        .filter(|result| result.is_error)
+        .count();
+      let tool_calls_completed =
+        tool_calls_total.saturating_sub(tool_calls_failed);
+      tracker.note_progress(|progress| {
+        progress.tool_calls_total += tool_calls_total;
+        progress.tool_calls_completed += tool_calls_completed;
+        progress.tool_calls_failed += tool_calls_failed;
+      });
+      enter_and_emit(
+        &mut tracker,
+        TurnPhase::ProcessingToolResults,
+        turns,
+        emitter,
+      );
 
       for result_message in &batch.messages {
         let message = Message::from(result_message.clone());
@@ -354,6 +520,10 @@ async fn run_loop(
 
       let result_messages: Vec<Message> =
         batch.messages.iter().cloned().map(Message::from).collect();
+      checkpoint_bytes += result_messages
+        .iter()
+        .map(estimate_message_bytes)
+        .sum::<usize>();
       context.messages.extend(result_messages.iter().cloned());
       new_messages.extend(result_messages);
       emitter
@@ -371,16 +541,31 @@ async fn run_loop(
       // 终止判定 B：先排水 steering 再查取消
       // 保证阻塞工具执行期间排队的消息进入本次转录，而非滞留队列；
       // 下一次流调用观察到取消信号后产出 Aborted 终端消息（pi-rust 同序）
+      enter_and_emit(
+        &mut tracker,
+        TurnPhase::CheckingCancellation,
+        turns,
+        emitter,
+      );
       let steering_pending = drain_steering(config);
       if config.signal.is_cancelled() && steering_pending.is_empty() {
+        enter_and_emit(&mut tracker, TurnPhase::FinalizingTurn, turns, emitter);
         emitter
           .emit(AgentEvent::AgentEnd {
             messages: new_messages.clone(),
           })
           .await;
-        return Ok(LoopOutcome::Aborted);
+        let finish = tracker.finish();
+        log_turn_finish(
+          &finish,
+          session_key,
+          &config.attribution.run_id,
+          Some(LoopOutcome::Aborted),
+        );
+        return Ok((LoopOutcome::Aborted, finish));
       }
       pending = steering_pending;
+      checkpoint_turns += 1;
     }
 
     // 内层自然停止：follow-up 非空则续跑新一轮，否则正常完成
@@ -393,12 +578,20 @@ async fn run_loop(
     has_more_tool_calls = true;
   }
 
+  enter_and_emit(&mut tracker, TurnPhase::FinalizingTurn, turns, emitter);
   emitter
     .emit(AgentEvent::AgentEnd {
       messages: new_messages.clone(),
     })
     .await;
-  Ok(LoopOutcome::Completed)
+  let finish = tracker.finish();
+  log_turn_finish(
+    &finish,
+    session_key,
+    &config.attribution.run_id,
+    Some(LoopOutcome::Completed),
+  );
+  Ok((LoopOutcome::Completed, finish))
 }
 
 /// 排空 steering 队列（锁中毒语义与会话注入接口一致）。
@@ -410,6 +603,16 @@ fn drain_steering(config: &LoopConfig) -> Vec<Message> {
     .try_drain()
 }
 
+/// 估算单条消息的落盘字节量（JSON 序列化长度，与 JSONL 记录口径一致）。
+///
+/// 序列化失败按 0 计（不影响触发判定；单条序列化成本与消息本身成正比，
+/// 全回合总成本等于一次完整落盘的序列化开销，可忽略）。
+fn estimate_message_bytes(message: &Message) -> usize {
+  serde_json::to_string(message)
+    .map(|serialized| serialized.len())
+    .unwrap_or(0)
+}
+
 /// 排空 follow-up 队列。
 fn drain_follow_up(config: &LoopConfig) -> Vec<Message> {
   config
@@ -417,6 +620,71 @@ fn drain_follow_up(config: &LoopConfig) -> Vec<Message> {
     .lock()
     .expect("follow-up queue lock poisoned")
     .try_drain()
+}
+
+/// 进入阶段并发布快照；阶段未变化时静默返回。
+fn enter_and_emit(
+  tracker: &mut TurnTracker,
+  phase: TurnPhase,
+  turns: usize,
+  emitter: &Arc<dyn AgentEmitter>,
+) {
+  if let Some(snapshot) = tracker.enter(phase, turns) {
+    emitter.try_emit(AgentEvent::TurnStateChanged(snapshot));
+  }
+}
+
+/// 记录阶段诊断；`outcome` 为 `None` 表示错误出口。
+///
+/// 工具计数取运行级总计 `totals`（跨轮求和），避免长运行末轮无工具
+/// 时被误读为「整次运行没有工具」；轮级计数不再进日志。
+/// `run_id` 为本次回合唯一标识（28 号 §4.2 Phase 2 合并字段清单）：
+/// 与 JSONL 消息记录、Harness 补写日志共用同一 ID，单条日志即可
+/// 关联「哪次回合、哪个阶段、多少产出」。
+fn log_turn_finish(
+  finish: &TurnFinish,
+  session_key: &str,
+  run_id: &str,
+  outcome: Option<LoopOutcome>,
+) {
+  let turn = finish.turn;
+  let last_phase = finish.last_phase;
+  let totals = &finish.totals;
+  let metrics = &finish.metrics;
+  let elapsed_ms = finish.elapsed.as_millis();
+  match outcome {
+    Some(outcome) => tracing::info!(
+      session_key = %session_key,
+      run_id = %run_id,
+      outcome = ?outcome,
+      turn = turn,
+      last_phase = ?last_phase,
+      elapsed_ms = elapsed_ms,
+      llm_ms = metrics.llm_response_time.as_millis(),
+      tool_ms = metrics.tool_execution_time.as_millis(),
+      tokens_processed = metrics.tokens_processed,
+      tool_calls_total = totals.tool_calls_total,
+      tool_calls_completed = totals.tool_calls_completed,
+      tool_calls_failed = totals.tool_calls_failed,
+      events_processed = totals.events_processed,
+      "agent turn state finish"
+    ),
+    None => tracing::warn!(
+      session_key = %session_key,
+      run_id = %run_id,
+      turn = turn,
+      last_phase = ?last_phase,
+      elapsed_ms = elapsed_ms,
+      llm_ms = metrics.llm_response_time.as_millis(),
+      tool_ms = metrics.tool_execution_time.as_millis(),
+      tokens_processed = metrics.tokens_processed,
+      tool_calls_total = totals.tool_calls_total,
+      tool_calls_completed = totals.tool_calls_completed,
+      tool_calls_failed = totals.tool_calls_failed,
+      events_processed = totals.events_processed,
+      "agent turn state finish with error"
+    ),
+  }
 }
 
 /// 从助手消息按源顺序收集全部工具调用。
@@ -437,12 +705,15 @@ fn collect_tool_calls(assistant: &AssistantMessage) -> Vec<ToolCall> {
 /// `Start` 发射 `MessageStart`；内容事件转发 `MessageUpdate { partial }`；
 /// `Done` / `Error` 发射 `MessageEnd` 并返回最终消息；流早夭（无终结
 /// 事件即 `None`）折叠为终端错误消息。
+///
+/// 返回 `(最终消息, 已消费的流事件数)`；事件数供 `events_processed` 计数，
+/// 建流失败路径为 0（未消费任何流事件）。
 async fn stream_assistant_response(
   context: &AgentContext,
   deps: &LoopDeps,
   config: &LoopConfig,
   emitter: &Arc<dyn AgentEmitter>,
-) -> AssistantMessage {
+) -> (AssistantMessage, usize) {
   // 组装请求：转录直通 + 当前工具声明 + 子令牌取消
   let tools = deps.tools.get_tool_schemas().await;
   let request = ra_provider::context::Context {
@@ -484,7 +755,7 @@ async fn stream_assistant_response(
             message: Message::from(terminal.clone()),
           })
           .await;
-        return terminal;
+        return (terminal, 0);
       }
       Err(err) => {
         tracing::warn!(
@@ -500,12 +771,14 @@ async fn stream_assistant_response(
             message: Message::from(terminal.clone()),
           })
           .await;
-        return terminal;
+        return (terminal, 0);
       }
     };
 
   // 消费流：内容事件转发增量快照，终结事件返回最终消息
+  let mut events_processed = 0usize;
   while let Some(event) = stream.next().await {
+    events_processed += 1;
     match event {
       ProviderEvent::Done { message, .. } => {
         emitter
@@ -513,7 +786,7 @@ async fn stream_assistant_response(
             message: Message::from(message.clone()),
           })
           .await;
-        return message;
+        return (message, events_processed);
       }
       ProviderEvent::Error {
         mut message, code, ..
@@ -530,7 +803,7 @@ async fn stream_assistant_response(
             message: Message::from(message.clone()),
           })
           .await;
-        return message;
+        return (message, events_processed);
       }
       ProviderEvent::Start { partial } => {
         emitter
@@ -562,7 +835,7 @@ async fn stream_assistant_response(
       message: Message::from(terminal.clone()),
     })
     .await;
-  terminal
+  (terminal, events_processed)
 }
 
 /// 构造终端助手消息（provider 记为 "gateway"，错误文本入 `error_message`）。
@@ -886,9 +1159,68 @@ mod tests {
     emit::CollectorEmitter,
     error::{CONTEXT_BUILD_ERROR, MAX_ITERATIONS, SESSION_BUSY},
     test_support::*,
-    traits::{ContextProvider, PassthroughContextProvider, user_text_message},
+    traits::{
+      ContextProvider, PassthroughContextProvider, RunPersister,
+      user_text_message,
+    },
+    turn_state::TurnProgress,
+    types::{CheckpointPolicy, CheckpointSink},
   };
   use ra_tools::manager::ToolManager;
+
+  /// checkpoint 桩：记录 persist_partial 调用（run_id + 快照条数），
+  /// 可注入失败（28 号 §4.3 Phase 3 触发语义测试）。
+  #[derive(Default)]
+  struct RecordingPersister {
+    calls: std::sync::Mutex<Vec<PartialCall>>,
+    fail: bool,
+  }
+
+  struct PartialCall {
+    run_id: String,
+    message_count: usize,
+  }
+
+  impl Clone for PartialCall {
+    fn clone(&self) -> Self {
+      Self {
+        run_id: self.run_id.clone(),
+        message_count: self.message_count,
+      }
+    }
+  }
+
+  impl RecordingPersister {
+    fn failing() -> Self {
+      Self {
+        calls: std::sync::Mutex::new(Vec::new()),
+        fail: true,
+      }
+    }
+
+    fn snapshot(&self) -> Vec<PartialCall> {
+      self.calls.lock().expect("桩锁有效").clone()
+    }
+  }
+
+  #[async_trait::async_trait]
+  impl RunPersister for RecordingPersister {
+    async fn persist_partial(
+      &self,
+      _session_key: &str,
+      run_id: &str,
+      messages: &[Message],
+    ) -> RiboResult<()> {
+      if self.fail {
+        return Err(context_build_error("s1", "injected checkpoint failure"));
+      }
+      self.calls.lock().expect("桩锁有效").push(PartialCall {
+        run_id: run_id.to_string(),
+        message_count: messages.len(),
+      });
+      Ok(())
+    }
+  }
 
   /// 一次循环测试的运行环境。
   struct TestRun {
@@ -1153,10 +1485,21 @@ mod tests {
     assert_eq!(report.new_messages.len(), 2);
     assert_eq!(run.session.snapshot(), report.new_messages);
     assert!(!run.session.is_running());
+    assert!(
+      run
+        .config
+        .attribution
+        .produced
+        .lock()
+        .expect("归集器锁有效")
+        .is_empty(),
+      "成功路径不填充产出归集器（调用方直接消费返回值）"
+    );
 
-    // 事件序：Complete 步骤只有 Start+Done，无 MessageUpdate
+    // 事件序：Complete 步骤只有 Start+Done，无 MessageUpdate。
+    // 状态事件与生命周期事件同流共存，此处只断言生命周期序。
     assert_eq!(
-      run.collector.tags(),
+      run.collector.lifecycle_tags(),
       vec![
         "agent_start",
         "turn_start",
@@ -1206,6 +1549,19 @@ mod tests {
     let result = tool_result_at(&snapshot, 2);
     assert_eq!(result.tool_call_id, "c1");
     assert!(!result.is_error);
+
+    // 失败路径填充产出归集器（28 号 §4.2 Phase 2）：调用方据此补写
+    assert_eq!(
+      run
+        .config
+        .attribution
+        .produced
+        .lock()
+        .expect("归集器锁有效")
+        .len(),
+      3,
+      "失败路径应把全部产出移入归集器"
+    );
 
     // 错误路径仍补发 agent_end：恰好一个终态事件，且为末事件
     let tags = run.collector.tags();
@@ -1279,8 +1635,9 @@ mod tests {
     assert_eq!(result.tool_call_id, "c1");
     assert!(!result.is_error);
 
+    // 状态事件与生命周期事件同流共存，此处只断言生命周期序。
     assert_eq!(
-      run.collector.tags(),
+      run.collector.lifecycle_tags(),
       vec![
         "agent_start",
         "turn_start",
@@ -2179,5 +2536,330 @@ mod tests {
       6,
       "5 次真实失败 + 1 次熔断拒绝，共 6 个错误结束事件"
     );
+  }
+
+  fn state_events(run: &TestRun) -> Vec<AgentEvent> {
+    run
+      .collector
+      .snapshot()
+      .into_iter()
+      .filter(|event| matches!(event, AgentEvent::TurnStateChanged(_)))
+      .collect()
+  }
+
+  fn phase_of(event: &AgentEvent) -> TurnPhase {
+    match event {
+      AgentEvent::TurnStateChanged(snapshot) => snapshot.phase,
+      other => panic!("应为状态事件，实际 {other:?}"),
+    }
+  }
+
+  // 场景：纯文本回答的完整回合。
+  // 预期：按合法顺序发射全部 8 个阶段，AgentEnd 为最后事件。
+  #[tokio::test]
+  async fn turn_state_events_follow_legal_path() {
+    let run = test_run(
+      vec![complete_step(StopReason::Stop, text_assistant("done"))],
+      ToolBehavior::Ok,
+    );
+    let report = drive(&run, input()).await.expect("text turn succeeds");
+    assert_eq!(report.outcome, LoopOutcome::Completed);
+
+    let phases: Vec<TurnPhase> =
+      state_events(&run).iter().map(phase_of).collect();
+    assert_eq!(
+      phases,
+      vec![
+        TurnPhase::BuildingRequest,
+        TurnPhase::StreamingResponse,
+        TurnPhase::ProcessingAssistantMessage,
+        TurnPhase::GatheringToolCalls,
+        TurnPhase::ExecutingTools,
+        TurnPhase::ProcessingToolResults,
+        TurnPhase::CheckingCancellation,
+        TurnPhase::FinalizingTurn,
+      ]
+    );
+    assert!(matches!(
+      run.collector.snapshot().last(),
+      Some(AgentEvent::AgentEnd { .. })
+    ));
+  }
+
+  // 场景：工具调用后进入下一轮。
+  // 预期：工具进度写入快照，下一轮 BuildingRequest 归零。
+  #[tokio::test]
+  async fn turn_snapshot_progress_is_per_turn() {
+    let run = test_run(
+      vec![
+        tool_use_step("c1"),
+        complete_step(StopReason::Stop, text_assistant("done")),
+      ],
+      ToolBehavior::Ok,
+    );
+    drive(&run, input()).await.expect("tool turn succeeds");
+
+    let events = state_events(&run);
+    let first_tool_phase = events
+      .iter()
+      .find_map(|event| match event {
+        AgentEvent::TurnStateChanged(snapshot)
+          if snapshot.turn == 1
+            && snapshot.phase == TurnPhase::ProcessingToolResults =>
+        {
+          Some(snapshot)
+        }
+        _ => None,
+      })
+      .expect("first turn tool result snapshot");
+    assert_eq!(first_tool_phase.progress.tool_calls_total, 1);
+    assert_eq!(first_tool_phase.progress.tool_calls_completed, 1);
+    assert_eq!(first_tool_phase.progress.tool_calls_failed, 0);
+
+    let second_start = events
+      .iter()
+      .find_map(|event| match event {
+        AgentEvent::TurnStateChanged(snapshot)
+          if snapshot.turn == 2
+            && snapshot.phase == TurnPhase::BuildingRequest =>
+        {
+          Some(snapshot)
+        }
+        _ => None,
+      })
+      .expect("second turn start snapshot");
+    assert_eq!(second_start.progress, TurnProgress::default());
+  }
+
+  // 场景：LLM 返回 Error 终止。
+  // 预期：最后快照为 FinalizingTurn，last_phase 指向 ProcessingAssistantMessage。
+  #[tokio::test]
+  async fn turn_snapshot_records_failure_phase() {
+    let run = test_run(
+      vec![complete_step(
+        StopReason::Error,
+        terminal_assistant(StopReason::Error, "boom"),
+      )],
+      ToolBehavior::Ok,
+    );
+    let report = drive(&run, input()).await.expect("error outcome is Ok");
+    assert_eq!(report.outcome, LoopOutcome::Failed);
+
+    let events = run.collector.snapshot();
+    let finalizing_index = events
+      .iter()
+      .position(|event| {
+        matches!(event, AgentEvent::TurnStateChanged(snapshot)
+          if snapshot.phase == TurnPhase::FinalizingTurn)
+      })
+      .expect("finalizing snapshot");
+    let turn_end_index = events
+      .iter()
+      .position(|event| matches!(event, AgentEvent::TurnEnd { .. }))
+      .expect("turn end event");
+    assert!(
+      turn_end_index < finalizing_index,
+      "TurnEnd should precede FinalizingTurn"
+    );
+
+    let AgentEvent::TurnStateChanged(snapshot) = &events[finalizing_index]
+    else {
+      panic!("finalizing event should be state snapshot");
+    };
+    assert_eq!(
+      snapshot.last_phase,
+      Some(TurnPhase::ProcessingAssistantMessage)
+    );
+  }
+
+  // 场景：二期诊断随 LoopReport 返回（工具轮，2 次 LLM 调用）。
+  // 预期：turn 为 Some；totals 为运行级总计（工具 1 次、流事件 2×2），
+  // history 首条 from=None，metrics 含正的 LLM 耗时且 total 与 elapsed 一致。
+  #[tokio::test]
+  async fn turn_finish_reports_totals_metrics_and_history() {
+    let run = test_run(
+      vec![
+        tool_use_step("c1"),
+        complete_step(StopReason::Stop, text_assistant("done")),
+      ],
+      ToolBehavior::Ok,
+    );
+    let report = drive(&run, input()).await.expect("tool run succeeds");
+    assert_eq!(report.outcome, LoopOutcome::Completed);
+
+    let finish = report.turn.expect("Ok 路径应携带回合诊断");
+    // 运行级总计：跨轮求和（一期日志中末轮无工具显示 0 的问题在此闭合）
+    assert_eq!(finish.totals.tool_calls_total, 1);
+    assert_eq!(finish.totals.tool_calls_completed, 1);
+    assert_eq!(finish.totals.tool_calls_failed, 0);
+    // 每次流调用 Start+Done 两个事件，2 次 LLM 调用共 4 个
+    assert_eq!(finish.totals.events_processed, 4);
+
+    assert!(!finish.history.is_empty(), "转换历史应非空");
+    assert_eq!(finish.history[0].from, None);
+    assert_eq!(
+      finish.history[0].to,
+      TurnPhase::BuildingRequest,
+      "首条记录应为首轮进入构建阶段"
+    );
+    assert!(
+      finish.history.iter().any(|transition| {
+        transition.from == Some(TurnPhase::ExecutingTools)
+      }),
+      "工具停留时长应有对应转换记录"
+    );
+    assert!(
+      finish.metrics.total_run_time >= finish.metrics.llm_response_time
+        && finish.metrics.total_run_time >= finish.metrics.tool_execution_time,
+      "运行级总耗时应不小于任一阶段累计耗时"
+    );
+    assert!(
+      finish.metrics.llm_response_time.as_nanos() > 0,
+      "LLM 耗时应为正（mock 流至少被完整消费一次）"
+    );
+  }
+
+  // 场景：Err 出口（max_iterations）日志诊断不丢运行级总计。
+  // 预期：finish 仍可产出——由 run_loop 内部完成（日志），此处验证
+  // 转换历史含 FinalizingTurn 且 totals 已含第一轮工具计数。
+  #[tokio::test]
+  async fn turn_finish_history_covers_finalizing_on_error_path() {
+    let run = test_run_tuned(
+      vec![tool_use_step("c1")],
+      |session| MockTools::new(ToolBehavior::Ok).with_session(session),
+      |config| config.with_max_iterations(1),
+    );
+    let err = drive(&run, input()).await.expect_err("max iterations");
+    assert_eq!(err.code(), MAX_ITERATIONS);
+
+    // Err 路径 finish 只进日志，不进 LoopReport；此处以事件流交叉验证
+    let finalizing = state_events(&run)
+      .iter()
+      .any(|event| phase_of(event) == TurnPhase::FinalizingTurn);
+    assert!(finalizing, "错误出口也应进入收尾阶段");
+  }
+
+  // 场景：max_iterations 超限走 Err 出口。
+  // 预期：错误分支也发射 FinalizingTurn 与 AgentEnd，last_phase 为 BuildingRequest。
+  #[tokio::test]
+  async fn max_iterations_emits_finalizing_state() {
+    let run = test_run_tuned(
+      vec![
+        tool_use_step("c1"),
+        complete_step(StopReason::Stop, text_assistant("done")),
+      ],
+      |session| MockTools::new(ToolBehavior::Ok).with_session(session),
+      |config| config.with_max_iterations(1),
+    );
+    let err = drive(&run, input()).await.expect_err("max iterations");
+    assert_eq!(err.code(), MAX_ITERATIONS);
+
+    let events = run.collector.snapshot();
+    let last_snapshot = events
+      .iter()
+      .rev()
+      .find_map(|event| match event {
+        AgentEvent::TurnStateChanged(snapshot) => Some(snapshot),
+        _ => None,
+      })
+      .expect("state snapshot");
+    assert_eq!(last_snapshot.phase, TurnPhase::FinalizingTurn);
+    assert_eq!(last_snapshot.last_phase, Some(TurnPhase::BuildingRequest));
+    assert!(matches!(events.last(), Some(AgentEvent::AgentEnd { .. })));
+  }
+
+  // 场景：软阈值 checkpoint——字节阈值触发（28 号 §4.3 Phase 3）。
+  // 预期：第一轮产出超过 1 字节 → 第二轮轮首触发一次 persist_partial，
+  // 快照为「截至当时的全部回合产出」且 run_id 归属本回合；触发后计数
+  // 清零，本回合不再重复触发；回合最终正常收敛。
+  #[tokio::test]
+  async fn checkpoint_partial_triggered_by_byte_threshold() {
+    let persister = Arc::new(RecordingPersister::default());
+    let sink = CheckpointSink {
+      policy: CheckpointPolicy {
+        max_bytes: 1,
+        max_turns: usize::MAX,
+      },
+      persister: persister.clone(),
+    };
+    let run = test_run_tuned(
+      vec![
+        tool_use_step("c1"),
+        complete_step(StopReason::Stop, text_assistant("done")),
+      ],
+      |session| MockTools::new(ToolBehavior::Ok).with_session(session),
+      move |config| config.with_checkpoint(sink),
+    );
+
+    let report = drive(&run, input()).await.expect("正常收敛");
+
+    assert_eq!(report.outcome, LoopOutcome::Completed);
+    let calls = persister.snapshot();
+    assert_eq!(
+      calls.len(),
+      1,
+      "第二轮轮首触发一次（首轮无产出不触发，末轮后循环收敛不再检查）"
+    );
+    assert_eq!(calls[0].run_id, run.config.attribution.run_id);
+    assert_eq!(
+      calls[0].message_count, 3,
+      "快照应含截至当时的全部产出：输入 + 助手 + 工具结果"
+    );
+  }
+
+  // 场景：软阈值 checkpoint——轮次阈值触发（28 号 §4.3 Phase 3）。
+  // 预期：max_turns=1 时第二轮轮首触发一次；回合完成。
+  #[tokio::test]
+  async fn checkpoint_partial_triggered_by_turn_threshold() {
+    let persister = Arc::new(RecordingPersister::default());
+    let sink = CheckpointSink {
+      policy: CheckpointPolicy {
+        max_bytes: usize::MAX,
+        max_turns: 1,
+      },
+      persister: persister.clone(),
+    };
+    let run = test_run_tuned(
+      vec![
+        tool_use_step("c1"),
+        complete_step(StopReason::Stop, text_assistant("done")),
+      ],
+      |session| MockTools::new(ToolBehavior::Ok).with_session(session),
+      move |config| config.with_checkpoint(sink),
+    );
+
+    let report = drive(&run, input()).await.expect("正常收敛");
+
+    assert_eq!(report.outcome, LoopOutcome::Completed);
+    assert_eq!(persister.snapshot().len(), 1);
+  }
+
+  // 场景：checkpoint 写盘失败仅告警，不中断回合（尽力而为兜底）。
+  // 预期：persister 返回 Err 时回合仍 Completed，产出完整；触发后
+  // 计数清零，不因失败每轮重试。
+  #[tokio::test]
+  async fn checkpoint_write_failure_does_not_break_run() {
+    let persister = Arc::new(RecordingPersister::failing());
+    let sink = CheckpointSink {
+      policy: CheckpointPolicy {
+        max_bytes: 1,
+        max_turns: usize::MAX,
+      },
+      persister: persister.clone(),
+    };
+    let run = test_run_tuned(
+      vec![
+        tool_use_step("c1"),
+        complete_step(StopReason::Stop, text_assistant("done")),
+      ],
+      |session| MockTools::new(ToolBehavior::Ok).with_session(session),
+      move |config| config.with_checkpoint(sink),
+    );
+
+    let report = drive(&run, input()).await.expect("失败兜底不中断回合");
+
+    assert_eq!(report.outcome, LoopOutcome::Completed);
+    assert_eq!(report.new_messages.len(), 4, "产出完整不丢失");
+    assert!(persister.snapshot().is_empty(), "失败不产生成功调用记录");
   }
 }

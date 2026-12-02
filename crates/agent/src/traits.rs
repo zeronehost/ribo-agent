@@ -119,6 +119,29 @@ pub trait AgentEmitter: Send + Sync {
   fn try_emit(&self, _event: AgentEvent) {}
 }
 
+/// 回合持久化边界（28 号 §4.3 Phase 3）：软阈值 checkpoint 的写盘出口。
+///
+/// 循环在轮次边界触发超阈值兜底快照（`type=partial`），但不感知存储形态；
+/// 生产实现为 `ra-harness` 的 `JsonlSessionStore` 适配层。`ra-agent`
+/// 只定义接口，保持「主循环对持久化无感知」的分层约束。
+#[async_trait::async_trait]
+pub trait RunPersister: Send + Sync {
+  /// 写入截至当前回合产出的兜底快照（本回合全部 `new_messages`）。
+  ///
+  /// 失败由循环侧告警并跳过（checkpoint 是尽力而为的兜底，回合收尾
+  /// 仍会全量落盘），实现方不应 panic。
+  ///
+  /// # Errors
+  ///
+  /// 写盘失败返回 `agent.*` 域错误；循环侧只记日志，不中断回合。
+  async fn persist_partial(
+    &self,
+    session_key: &str,
+    run_id: &str,
+    messages: &[Message],
+  ) -> RiboResult<()>;
+}
+
 /// 直通上下文实现：转录 + 输入原样透传。
 ///
 /// 接入压缩、system prompt 模板与检索前的默认实现；

@@ -1,5 +1,7 @@
 # 目录
 
+# 指南
+
 - [引言](./introduction.md)
 - [快速开始](./quickstart.md)
 - [命令行参数与子命令](./cli.md)
@@ -8,8 +10,22 @@
 - [两级信任域与两档信任](./trust.md)
 - [技能与 AGENTS.md](./skills.md)
 - [内置工具与文件系统沙箱](./tools.md)
-- [插件系统](./plugins.md)
-- [插件开发指南](./plugin-dev.md)
+- [插件配置](./plugins.md)
 - [REPL 交互命令](./repl.md)
-- [开发指南](./development.md)
-- [附录：完整配置示例](./appendix.md)
+
+---
+
+# 高级
+
+- [插件开发入门](./plugin-dev.md)
+- [宿主 API 与组件契约](./plugin-api.md)
+- [插件装配、签名与发布](./plugin-release.md)
+- [插件安全模型](./plugin-security.md)
+- [性能与资源限额](./plugin-performance.md)
+- [项目开发指南](./development.md)
+
+---
+
+# 附录
+
+- [完整配置示例](./appendix.md)

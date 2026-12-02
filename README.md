@@ -277,11 +277,11 @@ cargo test --workspace
 
 Ribo Agent 并非从零设计，下列项目是架构与实现过程中的主要**蓝本**。
 
-### 目标架构蓝本
+### 架构参考蓝本
 
-- **`pi-rust`**（pi-ai / pi-agent / pi-harness / pi-tools / pi-cli / pi-tui / rpi-extensions 等）：**目标架构蓝本**。本工作空间的 crate 分层（core / provider / tools / agent / harness / cli / tui）与核心模式——事件驱动的 agent loop、会话容器、网关降级 / 熔断 / 准入——均照此移植。
+- **`pi-rust`**（pi-ai / pi-agent / pi-harness / pi-tools / pi-cli / pi-tui / rpi-extensions 等）：**项目前期参考**。设计起步阶段参照其 crate 分层思路（core / provider / tools / agent / harness / cli / tui）与核心模式——事件驱动的 agent loop、会话容器、网关降级 / 熔断 / 准入——完成了 core、provider、agent、tool、harness 等核心部分的初期设计。
 
-> 使用原则：同一能力优先对齐 `pi-rust` 蓝本形态。
+> 使用原则：同一能力在设计取舍时优先对照 `pi-rust` 蓝本形态作为参照；项目在此基础上的后续演进（如 WIT 组件模型插件体系、回合状态拆分、会话持久化可靠性等）由本仓库自主设计。
 
 ---
 

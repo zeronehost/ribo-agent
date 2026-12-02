@@ -9,6 +9,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::time::Duration;
 
+use ra_agent::turn_state::{TurnPhase, TurnProgress};
 use ra_cli::config::ConfigMode;
 use ra_cli::config::assemble::TurnHandle;
 use ratatui_textarea::TextArea;
@@ -27,6 +28,10 @@ pub struct AppState {
   pub overlay_text: Option<String>,
   /// 回合在途状态。
   pub turn: TurnState,
+  /// 当前进行中阶段（`None` 表示空闲）。
+  pub turn_phase: Option<TurnPhase>,
+  /// 本轮工具进度（轮级累计）。
+  pub turn_progress: TurnProgress,
   /// loading 动画帧计数（主循环 tick 驱动；空闲时不递增）。
   pub spinner_tick: u64,
   /// 对话区有效宽度（终端宽 - 侧栏宽；行数缓存/滚动上限共用）。
@@ -68,6 +73,8 @@ impl AppState {
       help_open: false,
       overlay_text: None,
       turn: TurnState::Idle,
+      turn_phase: None,
+      turn_progress: TurnProgress::default(),
       spinner_tick: 0,
       dialog_width: crate::render_helpers::FALLBACK_WIDTH,
       scroll: ChatScrollState::default(),

@@ -81,6 +81,23 @@ impl CollectorEmitter {
     self.snapshot().iter().map(AgentEvent::type_tag).collect()
   }
 
+  /// 取生命周期事件的类型标签序列（过滤显示层 [`AgentEvent::TurnStateChanged`]）。
+  ///
+  /// 状态事件与生命周期事件同流共存但不属于生命周期序；生命周期序断言
+  /// 用本方法，状态事件序列由 `turn_state` 与 `run_loop` 的专门测试覆盖。
+  ///
+  /// # Panics
+  ///
+  /// 内部锁中毒时 panic（持有方 panic 时才会发生）。
+  pub fn lifecycle_tags(&self) -> Vec<&'static str> {
+    self
+      .snapshot()
+      .iter()
+      .filter(|event| !matches!(event, AgentEvent::TurnStateChanged(_)))
+      .map(AgentEvent::type_tag)
+      .collect()
+  }
+
   /// 清空已收集事件（长测试分段断言用）。
   ///
   /// # Panics

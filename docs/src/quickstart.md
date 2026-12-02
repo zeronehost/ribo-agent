@@ -1,53 +1,57 @@
 # 快速开始
 
-## 环境要求
+## 获取程序
 
-- Rust 工具链 **1.100.0**（由仓库根目录 `rust-toolchain.toml` 固定，edition 2024）
-- Windows / macOS / Linux 均可
+从 [GitHub Releases](https://github.com/zeronehost/ribo-agent/releases) 下载对应平台的压缩包，解压后将 `ribo` / `ribo-tui` 放入 `PATH` 即可。
 
-## 构建
+- Windows：x64
+- macOS：arm64
+- Linux：x64 / arm64。通用包为 `musl`（静态链接，无系统库依赖，适用于 Alpine 及任意 glibc 版本）；另提供 `aarch64-unknown-linux-gnu` 包，专用于树莓派 3 / 4 / 5 / Zero 2 W 及后续 64 位系统。
 
-在仓库根目录执行：
+32 位树莓派（Zero / 1 / 2）暂无预编译包。若需从源码构建，见[项目开发指南](./development.md)的构建说明（在高级部分）。
 
-```bash
-cargo build --workspace
-```
+## 准备配置
 
-构建产物为 `target/debug/ribo` 与 `target/debug/ribo-tui`。
-
-## 零配置启动（Mock 模式）
+复制配置模板到工作目录：
 
 ```bash
-cargo run -p ra-cli
+cp ribo_example.toml ribo.toml
 ```
 
-未指定 `--config` 且当前目录不存在 `ribo.toml` 时，整个请求链路回退为本地模拟器（`mock-model`），无需任何密钥即可体验交互、工具调用与会话流程。启动横幅会显式打印当前模式（real / mock）与降级原因。此降级仅限 debug 构建；release 构建下无 provider 会直接报错退出（`config.no_providers_in_release`）。
+填写 `[routing].default` 二元组、`[[providers]]` 的 `base_url` 与 `[[providers.models]]` 的模型 `id`，并把 `api_key` 写成环境变量占位：
 
-TUI 版本：
+```toml
+[routing]
+default = { provider = "chat-primary", model = "your-model-name" }
+
+[[providers]]
+provider_id = "chat-primary"
+adapter     = "openai-chat"
+base_url    = "https://your-endpoint.example.com"
+api_key     = "$OPENAI_API_KEY"
+
+  [[providers.models]]
+  id = "your-model-name"
+```
+
+密钥一律以 `$ENV_NAME` 占位，**不落盘**。设置环境变量后启动：
 
 ```bash
-cargo run -p ra-tui
+export OPENAI_API_KEY="sk-..."
 ```
-
-## 接入真实模型
-
-1. 复制配置模板：`cp ribo_example.toml ribo.toml`
-2. 填写 `[routing].default` 二元组、`[[providers]]` 的 `base_url` 与 `[[providers.models]]` 的模型 `id`，并把 `api_key` 写成环境变量占位：
-
-   ```toml
-   api_key = "$OPENAI_API_KEY"
-   ```
-
-3. 设置环境变量后启动：
-
-   ```bash
-   export OPENAI_API_KEY="sk-..."
-   cargo run -p ra-cli
-   ```
-
-密钥一律以 `$ENV_NAME` 占位，**不落盘**。若某 provider 的密钥环境变量未设置，该 provider 被跳过；若因此导致 `default` 二元组悬空，debug 构建下整体回退 Mock 模式，release 构建下报错退出（`config.no_providers_in_release`）。
 
 > 说明：`ribo auth login` 管理的凭证存在于全局域的 `auth.toml`，用于凭证的查看与增删；provider 实际读取的密钥仍来自 `ribo.toml` 中的 `$ENV` 占位。
+
+预编译包为 release 构建：无 provider、或配置仍停留在模板占位状态时，会直接报错退出（`config.no_providers_in_release` / `config.placeholder_in_release`），必须提供真实配置。debug 构建下才有零配置的 Mock 模式，见[项目开发指南](./development.md)。
+
+## 启动
+
+```bash
+ribo        # 命令行 REPL
+ribo-tui    # 全屏终端 TUI
+```
+
+未指定 `--config` 时自动探测当前目录的 `ribo.toml`；也可用 `-c/--config <PATH>` 显式指定。直接运行 `ribo --help` 查看全部参数，见[命令行参数与子命令](./cli.md)。
 
 ## 第一次进入一个含插件的项目
 
@@ -67,4 +71,4 @@ ribo trust add /path/to/proj
 
 再次启动即可加载插件。TUI 会在启动时弹出 y/n 确认框，按 `y` 等效于执行 `trust add`，按 `n` 则跳过插件继续启动。
 
-详见[两级信任域与两档信任](./trust.md)。
+插件的扫描目录、ACL 与签名校验如何配置，见[插件配置](./plugins.md)；信任模型见[两级信任域与两档信任](./trust.md)。

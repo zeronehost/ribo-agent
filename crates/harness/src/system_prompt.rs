@@ -21,6 +21,9 @@ prefer minimal, verifiable changes and report what you did.";
 /// 系统提示组装器。
 ///
 /// 段落顺序：模板 → 环境 → 技能清单 → 自定义段 → 会话摘要。
+/// `Clone` 供 [`HarnessContext`](crate::context::HarnessContext) 在
+/// build 阶段临时追加运行期段（长期记忆）而不改装配期状态。
+#[derive(Clone)]
 pub struct SystemPromptBuilder {
   template: String,
   include_env: bool,

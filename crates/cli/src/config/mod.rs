@@ -19,9 +19,9 @@ pub use origin::{ConfigOrigin, ConfigOrigins};
 use schema::ProviderWithOrigin;
 pub use schema::{
   CompressionSchema, FsMountsSchema, GlobalSchema, HarnessLayerSchema,
-  PluginAclSchema, PluginEntrySchema, PluginVerifySchema, PluginsSchema,
-  ProviderEntry, ProviderSchema, RetrySchema, RoutingSchema, SessionSchema,
-  ToolsSchema,
+  MemorySchema, PluginAclSchema, PluginEntrySchema, PluginVerifySchema,
+  PluginsSchema, ProviderEntry, ProviderSchema, RetrySchema, RoutingSchema,
+  SessionSchema, ToolsSchema,
 };
 
 use self::credentials::AuthConfig;
@@ -149,6 +149,8 @@ pub struct LoadOutcome {
   pub tools: ToolsSchema,
   pub plugins: PluginsSchema,
   pub harness: HarnessLayerSchema,
+  /// memory 层：长期记忆（33 号 F3；默认关闭）。
+  pub memory: MemorySchema,
   /// 运行模式。
   pub mode: ConfigMode,
   /// 局部降级与回退原因（启动横幅逐条展示）。
@@ -675,6 +677,8 @@ impl LoadOutcome {
 
     let mut harness: HarnessLayerSchema =
       load_layer(table.as_ref(), "harness", &mut warnings);
+    let memory: MemorySchema =
+      load_layer(table.as_ref(), "memory", &mut warnings);
     if let Some(dir) = cli_root {
       harness.root = dir.to_path_buf(); // CLI 参数覆盖
       origins.set("harness.root", ConfigOrigin::Cli);
@@ -700,6 +704,7 @@ impl LoadOutcome {
       tools,
       plugins,
       harness,
+      memory,
       mode: ConfigMode::Real,
       warnings,
       origins,

@@ -15,7 +15,7 @@ use crate::{
   error::session_not_found,
   events::AgentEvent,
   traits::{Agent, AgentEmitter, SessionProvider, user_text_message},
-  types::{LoopConfig, LoopDeps},
+  types::{CheckpointSink, LoopConfig, LoopDeps, RunAttribution},
 };
 
 /// 默认 Agent 实现：组装 Gateway + ToolProvider + ContextProvider +
@@ -26,6 +26,9 @@ pub struct BaseAgent {
   emitter: BroadcastEmitter,
   /// 单回合最大迭代轮数（由配置注入，默认取 LoopConfig::DEFAULT_MAX_ITERATIONS）。
   max_iterations: usize,
+  /// 软阈值 checkpoint 兜底（28 号 §4.3 Phase 3）；由装配层注入，
+  /// `None` = 关闭（默认）。
+  checkpoint: Option<CheckpointSink>,
 }
 
 impl BaseAgent {
@@ -37,6 +40,7 @@ impl BaseAgent {
       sessions,
       emitter,
       max_iterations: LoopConfig::DEFAULT_MAX_ITERATIONS,
+      checkpoint: None,
     }
   }
 
@@ -48,7 +52,20 @@ impl BaseAgent {
     self
   }
 
+  /// 启用软阈值 checkpoint 兜底（builder 风格，消费并返回自身）。
+  ///
+  /// 由装配层（通常 `Harness::new`）注入 `JsonlSessionStore` 适配的
+  /// 写盘实现与策略；未调用时兜底关闭，保持回合级批量写主路径。
+  pub fn with_checkpoint(mut self, sink: CheckpointSink) -> Self {
+    self.checkpoint = Some(sink);
+    self
+  }
+
   /// 提交一批消息并驱动循环跑完，返回本次新增消息。
+  ///
+  /// `attribution` 由调用方生成（28 号 §4.2 Phase 2）：`run_id` 进入
+  /// 循环 tracing 与 JSONL 记录；失败路径循环把产出移入归集器，调用方
+  /// 据此精确补写落盘。
   ///
   /// # Errors
   ///
@@ -58,11 +75,17 @@ impl BaseAgent {
     &self,
     session_key: &str,
     msgs: Vec<Message>,
+    attribution: RunAttribution,
   ) -> RiboResult<Vec<Message>> {
     let session = self.sessions.get_or_create(session_key).await?;
 
     let config = LoopConfig::for_session(&session)
+      .with_attribution(attribution)
       .with_max_iterations(self.max_iterations);
+    let config = match self.checkpoint.clone() {
+      Some(sink) => config.with_checkpoint(sink),
+      None => config,
+    };
 
     let emitter: Arc<dyn AgentEmitter> = Arc::new(self.emitter.clone());
     let report =
@@ -72,12 +95,15 @@ impl BaseAgent {
 
   /// 续跑入口（无新 prompt）：会话不存在时返回 `agent.session_not_found`。
   ///
+  /// 归因语义同 [`BaseAgent::prompt_messages`]。
+  ///
   /// # Errors
   ///
   /// 同 [`BaseAgent::prompt_messages`]；另加会话不存在错误。
   pub async fn continue_run(
     &self,
     session_key: &str,
+    attribution: RunAttribution,
   ) -> RiboResult<Vec<Message>> {
     let session = self
       .sessions
@@ -85,7 +111,12 @@ impl BaseAgent {
       .await
       .ok_or_else(|| session_not_found(session_key))?;
     let config = LoopConfig::for_session(&session)
+      .with_attribution(attribution)
       .with_max_iterations(self.max_iterations);
+    let config = match self.checkpoint.clone() {
+      Some(sink) => config.with_checkpoint(sink),
+      None => config,
+    };
     let emitter: Arc<dyn AgentEmitter> = Arc::new(self.emitter.clone());
     let report =
       run_agent_loop_continue(&self.deps, &session, &config, emitter).await?;
@@ -156,8 +187,13 @@ impl Agent for BaseAgent {
     session_key: &str,
     text: &str,
   ) -> RiboResult<Vec<Message>> {
+    // trait 入口无外部归因：就地生成默认归因（run_id 仍进日志与记录）
     self
-      .prompt_messages(session_key, vec![user_text_message(text)])
+      .prompt_messages(
+        session_key,
+        vec![user_text_message(text)],
+        RunAttribution::new(),
+      )
       .await
   }
 
@@ -226,7 +262,8 @@ mod tests {
   }
 
   // 场景：subscribe 订阅生命周期事件。
-  // 预期：一次运行收到 agent_start..agent_end 全序列，恰好一个终态事件。
+  // 预期：一次运行收到 agent_start..agent_end 全序列（过滤状态事件），
+  // 恰好一个终态事件。
   #[tokio::test]
   async fn subscribe_receives_lifecycle_events() {
     let (agent, _sessions) = test_agent(
@@ -242,7 +279,10 @@ mod tests {
       match rx.try_recv() {
         Ok(event) => {
           let terminal = event.is_terminal();
-          tags.push(event.type_tag());
+          // 状态事件与生命周期事件同流共存，此处只收集生命周期序。
+          if !matches!(event, AgentEvent::TurnStateChanged(_)) {
+            tags.push(event.type_tag());
+          }
           if terminal {
             break;
           }
@@ -274,7 +314,7 @@ mod tests {
       test_agent(Vec::new(), MockTools::new(ToolBehavior::Ok));
 
     let err = agent
-      .continue_run("ghost")
+      .continue_run("ghost", RunAttribution::new())
       .await
       .expect_err("会话不存在应报错");
 
@@ -290,7 +330,10 @@ mod tests {
       test_agent(Vec::new(), MockTools::new(ToolBehavior::Ok));
     let session = sessions.get_or_create("s1").await.expect("预建会话");
 
-    let err = agent.continue_run("s1").await.expect_err("空转录不可续跑");
+    let err = agent
+      .continue_run("s1", RunAttribution::new())
+      .await
+      .expect_err("空转录不可续跑");
 
     assert_eq!(err.code(), CONTEXT_BUILD_ERROR);
     assert!(!session.is_running());
@@ -306,7 +349,7 @@ mod tests {
     session.append_messages(&[Message::from(text_assistant("done"))]);
 
     let err = agent
-      .continue_run("s1")
+      .continue_run("s1", RunAttribution::new())
       .await
       .expect_err("尾条为助手消息不可续跑");
 
@@ -378,7 +421,10 @@ mod tests {
     let session = sessions.get_or_create("s1").await.expect("会话就绪");
     session.append_messages(&[user_text_message("earlier")]);
 
-    let messages = agent.continue_run("s1").await.expect("续跑应正常完成");
+    let messages = agent
+      .continue_run("s1", RunAttribution::new())
+      .await
+      .expect("续跑应正常完成");
 
     assert_eq!(messages.len(), 1);
     let Message::Assistant(assistant) = &messages[0] else {

@@ -158,6 +158,23 @@ impl Session {
     self.touch();
   }
 
+  /// 整体替换转录（分支切换用，28 号 §5.2）。
+  ///
+  /// 调用方必须保证会话当前无活动运行：典型流程是先 `try_lock` 住
+  /// `run_lock` 再替换，随后释放锁交还主循环。运行期间调用会直接
+  /// 改写循环正在使用的上下文，属未定义用法。
+  ///
+  /// # Panics
+  ///
+  /// 转录读写锁中毒时 panic（持有方 panic 时才会发生）。
+  pub fn replace_messages(&self, msgs: Vec<Message>) {
+    *self
+      .messages
+      .write()
+      .expect("session transcript lock poisoned") = msgs;
+    self.touch();
+  }
+
   /// 取转录快照（全量克隆；大转录场景由调用方承担拷贝成本）。
   ///
   /// # Panics
@@ -397,6 +414,26 @@ mod tests {
     session.append_messages(&messages);
 
     assert_eq!(session.snapshot(), messages);
+  }
+
+  // 场景：replace_messages 整体替换转录（分支切换）。
+  // 预期：旧消息清空、新消息按序生效；后续 append 在新转录上继续。
+  #[test]
+  fn replace_messages_resets_transcript() {
+    let session = Session::new("s1");
+    session.append_messages(&[
+      fixed_user_message("old-a"),
+      fixed_user_message("old-b"),
+    ]);
+
+    session.replace_messages(vec![fixed_user_message("new-a")]);
+    assert_eq!(session.snapshot(), vec![fixed_user_message("new-a")]);
+
+    session.append_messages(&[fixed_user_message("new-b")]);
+    assert_eq!(
+      session.snapshot(),
+      vec![fixed_user_message("new-a"), fixed_user_message("new-b")]
+    );
   }
 
   // 场景：message_count 只读长度、不克隆消息体。

@@ -16,8 +16,9 @@ use ra_core::{
   path::{is_lexically_safe, is_within},
 };
 use ra_harness::{
-  CompactionConfig, Compactor, ContextConfig, Harness, HarnessContext,
-  InstructionRoot, JsonlSessionStore, PersistentSessionProvider, SkillRoot,
+  CompactionConfig, Compactor, ContextConfig, FileMemoryStore, Harness,
+  HarnessContext, InstructionRoot, JsonlSessionStore, MemoryConfig,
+  MemoryStore, PersistentSessionProvider, RuleExtractor, SkillRoot,
   SkillsLoader, SystemPromptBuilder, load_instructions,
 };
 use ra_plugins::acl::{PluginAcl, UrlPolicy};
@@ -1228,18 +1229,54 @@ fn assemble_impl(
     },
     include_environment: outcome.harness.include_environment,
   };
+  // 长期记忆（33 号 F3 / F2）：Store 在注入（HarnessContext）与
+  // 写后投影（Harness）之间共享同一 Arc；默认关闭（`[memory] enabled`）。
+  // Store 初始化失败只降级为禁用，不阻断启动。
+  let memory_config = MemoryConfig {
+    enabled: outcome.memory.enabled,
+    max_items: outcome.memory.max_items,
+    max_chars: outcome.memory.max_chars,
+    min_score: outcome.memory.min_score,
+  };
+  let memory_store: Option<Arc<dyn MemoryStore>> = if memory_config.enabled {
+    match FileMemoryStore::new(outcome.harness.root.join("memory")) {
+      Ok(store) => {
+        if outcome.memory.extractor != "rule" {
+          tracing::warn!(
+            extractor = %outcome.memory.extractor,
+            "memory.extractor value is reserved for future LLM extraction; \
+             falling back to rule extractor"
+          );
+        }
+        Some(Arc::new(store) as Arc<dyn MemoryStore>)
+      }
+      Err(err) => {
+        tracing::warn!(
+          error = %err,
+          "memory store init failed; long-term memory disabled"
+        );
+        None
+      }
+    }
+  } else {
+    None
+  };
   // 绑定 store，启用摘要记录写入与重启恢复（与 provider 共享同一 Arc）
   let compactor = Arc::new(
     Compactor::new(gateway.clone(), model.clone()).with_store(store.clone()),
   );
-  let context = Arc::new(HarnessContext::new(
+  let mut context = HarnessContext::new(
     SystemPromptBuilder::new()
       .with_template(DEFAULT_CLI_TEMPLATE)
       .with_instructions(instructions),
     Some(compactor),
     skills,
     ctx_cfg,
-  ));
+  );
+  if let Some(memory) = &memory_store {
+    context = context.with_memory(memory.clone(), memory_config.clone());
+  }
+  let context = Arc::new(context);
   // 冷启动统计估算器：provider 回放后按当前转录估算压缩三态（不压缩），
   // 使首次对话前 TUI 侧栏 / CLI `/status` 也有上下文数值。
   let provider = Arc::new(
@@ -1319,7 +1356,16 @@ fn assemble_impl(
   };
   let agent = BaseAgent::new(deps, provider.clone())
     .with_max_iterations(outcome.session.max_iterations);
-  let harness = Arc::new(Harness::new(agent, provider, store));
+  let mut harness = Harness::new(agent, provider, store);
+  // 写后投影与注入共享同一 Store；extractor 本期固定规则版（§8）。
+  if let Some(memory) = &memory_store {
+    harness = harness.with_memory_projection(
+      memory.clone(),
+      Arc::new(RuleExtractor),
+      memory_config,
+    );
+  }
+  let harness = Arc::new(harness);
   let events = harness.subscribe(); // 透传
 
   // 插件事件分发器（装配只构造、不 spawn；spawn 由入口负责）。
