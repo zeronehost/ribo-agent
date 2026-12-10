@@ -1439,8 +1439,8 @@ adapter = "openai-chat"
 base_url = "https://real"
 api_key = "sk-1"
 
-  [[providers.models]]
-  id = "m"
+[[providers.models]]
+id = "m"
 
 [compression]
 enabled = true
@@ -1544,9 +1544,9 @@ adapter = "openai-chat"
 base_url = "https://real"
 api_key = "sk-1"
 
-  [[providers.models]]
-  id = "m"
-  context_window = 131072
+[[providers.models]]
+id = "m"
+context_window = 131072
 "#,
     )
     .expect("write");

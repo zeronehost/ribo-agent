@@ -18,9 +18,9 @@ adapter = "openai-chat"
 base_url = "https://your-endpoint.example.com"
 api_key = "$OPENAI_API_KEY"
 
-  [[providers.models]]
-  id = "your-model-name"
-  context_window = 131072       # 可选，默认 8192；按模型供应商文档填写
+[[providers.models]]
+id = "your-model-name"
+context_window = 131072       # 可选，默认 8192；按模型供应商文档填写
                                 # 用途：状态行 ctx 占比分母 + 压缩触发预算
 
 [[providers]]
@@ -29,8 +29,8 @@ adapter = "anthropic"
 base_url = "https://your-anthropic-endpoint.example.com"
 api_key = "$ANTHROPIC_API_KEY"
 
-  [[providers.models]]
-  id = "your-model-name"
+[[providers.models]]
+id = "your-model-name"
 
 # ── routing 层（默认入口 + 降级规则）─────────────────────────
 # default 为显式二元组：引用上面某通道 models 中的模型。
@@ -178,9 +178,9 @@ adapter = "openai-chat"
 base_url = "https://your-endpoint.example.com"
 api_key = "$OPENAI_API_KEY"      # 留空时从 auth.toml 补充（Global 来源）
 
-  [[providers.models]]
-  id             = "your-model-name"
-  context_window = 131072        # 可选，默认 8192；ctx 占比与压缩预算共用
+[[providers.models]]
+id             = "your-model-name"
+context_window = 131072        # 可选，默认 8192；ctx 占比与压缩预算共用
 
 [retry]
 max_retries = 3

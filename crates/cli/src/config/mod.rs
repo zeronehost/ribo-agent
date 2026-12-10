@@ -986,8 +986,8 @@ adapter = "openai-chat"
 base_url = "https://real"
 api_key = "sk-1"
 
-  [[providers.models]]
-  id = "glm-4.5-flash"
+[[providers.models]]
+id = "glm-4.5-flash"
 
 [harness]
 root = "custom-data"
@@ -1025,9 +1025,9 @@ adapter = "openai-chat"
 base_url = "https://real"
 api_key = "sk-1"
 
-  [[providers.models]]
-  id = "m"
-  context_window = 131072
+[[providers.models]]
+id = "m"
+context_window = 131072
 "#,
     )
     .expect("write");
@@ -1052,8 +1052,8 @@ adapter = "openai-chat"
 base_url = "https://real"
 api_key = "sk-1"
 
-  [[providers.models]]
-  id = "glm-4.5-flash"
+[[providers.models]]
+id = "glm-4.5-flash"
 "#,
     )
     .expect("write");
@@ -1087,8 +1087,8 @@ adapter = "openai-chat"
 base_url = "https://api.example.com"
 api_key = "k"
 
-  [[providers.models]]
-  id = "m"
+[[providers.models]]
+id = "m"
 "#,
     )
     .expect("write");
@@ -1110,8 +1110,8 @@ adapter = "openai-chat"
 base_url = "https://real"
 api_key = "$RIBO_CLI_MISSING_KEY"
 
-  [[providers.models]]
-  id = "m"
+[[providers.models]]
+id = "m"
 "#,
     )
     .expect("write");
@@ -1143,8 +1143,8 @@ adapter = "openai-chat"
 base_url = "https://real"
 api_key = "$RIBO_CLI_CFG_KEY"
 
-  [[providers.models]]
-  id = "m"
+[[providers.models]]
+id = "m"
 "#,
     )
     .expect("write");
@@ -1423,8 +1423,8 @@ adapter = "openai-chat"
 base_url = "https://ok.invalid"
 api_key = "sk-real"
 
-  [[providers.models]]
-  id = "m"
+[[providers.models]]
+id = "m"
 "#,
     )
     .expect("write");
