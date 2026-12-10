@@ -71,11 +71,22 @@ incremental_rebuild_every = 8  # 默认 8，每 N 次增量强制全量重建（
 [session]
 default_key = "default"        # 默认 "default"，REPL 启动会话键（/sessions <名称> 切换）
 history_lines = 10             # 默认 10；/history 缺省条数当前固定为 10，不读取此配置（字段保留备用，TUI 无 /history 命令）
+max_iterations = 150           # 默认 150；单回合最大迭代轮数，超限返回 agent.max_iterations
+checkpoint_max_bytes = 10485760 # 默认 10 MB；未落盘字节阈值，0 禁用该维度
+checkpoint_max_turns = 50      # 默认 50；自上次快照以来的轮次阈值，0 禁用该维度
 
 # ── tools 层 ────────────────────────────────────────────────
 # fs 沙箱 = harness.root（v3：无独立 fs_root 配置；项目外数据走挂载点）。
 [tools]
 builtin_enabled = true         # 默认 true，注册全部内置工具
+
+# 输出统一截断（进入模型上下文前；默认与内置 fs 工具上限对齐）
+[tools.output]
+max_lines = 1000               # 默认 1000；0 = 不按行限制
+max_bytes = 262144             # 默认 256 KiB；0 = 不按字节限制
+strategy = "head"              # 默认 head；tail = 保留结尾
+
+# [tools.output.per_tool.<工具名>] 可对单个工具精确覆盖 max_lines/max_bytes/strategy
 
 # ── harness 层 ──────────────────────────────────────────────
 [harness]

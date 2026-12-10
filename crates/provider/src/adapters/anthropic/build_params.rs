@@ -39,6 +39,24 @@ pub fn build(
     body["system"] = serde_json::Value::String(system);
   }
 
+  // 结构化输出软约束
+  // Anthropic 无原生 json_schema 线格式字段：把格式要求与 schema 追加到
+  // 系统提示，强校验靠本地校验与修复重试（见 `structured` 模块），不靠
+  // 服务端约束；`ResponseFormat::strict` 在此 adapter 无对应能力，忽略。
+  if let Some(format) = options.response_format.as_ref() {
+    let constraint = format!(
+      "You must respond with a single JSON object that conforms to the \
+       following JSON Schema. Do not include any text outside the JSON \
+       object.\nJSON Schema:\n{}",
+      format.schema
+    );
+    let system = match body.get("system").and_then(|v| v.as_str()) {
+      Some(existing) => format!("{existing}\n\n{constraint}"),
+      None => constraint,
+    };
+    body["system"] = serde_json::Value::String(system);
+  }
+
   // tools / tool_choice
   // Anthropic 不支持 "none" 工具策略——
   // tool_choice == None 时跳过 tools 字段（等效禁用工具）。
@@ -254,7 +272,9 @@ mod tests {
   use crate::ids::{ModelId, ProviderId};
   use crate::model::Model;
   use crate::test_support::init;
-  use ra_core::message::{Message, UserContent, UserMessage};
+  use ra_core::message::{
+    Content, Message, TextContent, UserContent, UserMessage,
+  };
 
   fn model() -> Model {
     Model::new(
@@ -350,5 +370,49 @@ mod tests {
     let body = build(&model(), &ctx, &StreamOptions::default());
     let tc = body["tool_choice"].as_object().expect("object");
     assert_eq!(tc["type"], "any");
+  }
+
+  /// 场景：显式声明响应 schema 时以软约束追加到 system；未声明时不写。
+  #[test]
+  fn build_appends_schema_soft_constraint_when_requested() {
+    init();
+    let schema = serde_json::json!({"type": "object"});
+
+    let with_format = StreamOptions {
+      response_format: Some(crate::options::ResponseFormat {
+        schema,
+        strict: true,
+      }),
+      ..StreamOptions::default()
+    };
+    let body = build(&model(), &context_with_user("hi"), &with_format);
+    let system = body["system"].as_str().expect("system 应为字符串");
+    assert!(
+      system.contains("JSON Schema"),
+      "应包含格式要求说明: {system}"
+    );
+    assert!(
+      system.contains(r#""type":"object""#),
+      "应包含 schema 本身: {system}"
+    );
+    // strict 无原生字段，不产出任何 strict 键
+    assert!(body.get("response_format").is_none());
+
+    // 已有系统提示时追加而非覆盖
+    let mut ctx = context_with_user("hi");
+    ctx.system_prompt = vec![Content::Text(TextContent {
+      content: "base prompt".to_string(),
+      signature: None,
+    })];
+    let body = build(&model(), &ctx, &with_format);
+    let system = body["system"].as_str().expect("system 应为字符串");
+    assert!(system.starts_with("base prompt"), "追加而非覆盖: {system}");
+
+    let body = build(
+      &model(),
+      &context_with_user("hi"),
+      &StreamOptions::default(),
+    );
+    assert!(body.get("system").is_none());
   }
 }

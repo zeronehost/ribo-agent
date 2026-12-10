@@ -15,6 +15,7 @@ use ra_core::{
 use crate::{
   context::ToolContext,
   error::{CANCELLED, already_registered, cancelled, not_found, rate_limited},
+  output_limit::{ToolOutputLimit, limit_for, truncate_outputs, truncate_text},
   registry::ToolRegistry,
   schema::{self, CompiledValidator},
   traits::AgentTool,
@@ -38,6 +39,10 @@ pub struct ToolManagerConfig {
   /// `plugin.plugin_forbidden`——插件超时属系统级、越权属配置/权限类
   /// 错误，连续出现不应拖累内置工具的可用性。
   pub non_counting_codes: Vec<&'static str>,
+  /// 工具输出进入模型上下文前的默认截断上限（防失控兜底）。
+  pub default_output_limit: ToolOutputLimit,
+  /// 按工具名精确覆盖的上限；未命中的工具用 `default_output_limit`。
+  pub per_tool_limits: HashMap<String, ToolOutputLimit>,
 }
 
 impl Default for ToolManagerConfig {
@@ -50,6 +55,8 @@ impl Default for ToolManagerConfig {
       failure_threshold: 5,
       cooldown: Duration::from_secs(30),
       non_counting_codes: vec!["tool.cancelled", "tool.invalid_arguments"],
+      default_output_limit: ToolOutputLimit::default(),
+      per_tool_limits: HashMap::new(),
     }
   }
 }
@@ -74,6 +81,9 @@ pub struct ToolManager {
   validators: RwLock<HashMap<String, CompiledValidator>>,
   /// 不计入熔断记账的错误码白名单（来自 [`ToolManagerConfig`]）。
   non_counting_codes: Vec<&'static str>,
+  /// 输出截断默认上限与按工具覆盖（来自 [`ToolManagerConfig`]）。
+  default_output_limit: ToolOutputLimit,
+  per_tool_limits: HashMap<String, ToolOutputLimit>,
 }
 
 impl Default for ToolManager {
@@ -103,6 +113,8 @@ impl ToolManager {
       )),
       validators: RwLock::new(HashMap::new()),
       non_counting_codes: config.non_counting_codes,
+      default_output_limit: config.default_output_limit,
+      per_tool_limits: config.per_tool_limits,
     }
   }
 
@@ -252,6 +264,40 @@ impl ToolManager {
     self.registry.schemas()
   }
 
+  /// 读取指定工具生效的输出上限：精确匹配优先，未命中用默认。
+  pub fn output_limit_for(&self, tool: &str) -> &ToolOutputLimit {
+    limit_for(tool, &self.default_output_limit, &self.per_tool_limits)
+  }
+
+  /// 对成功结果回灌模型的文本块执行统一截断；`details` 不进上下文，不动。
+  fn truncate_success(&self, result: &mut ToolExecutionResult, tool: &str) {
+    let limit = self.output_limit_for(tool).clone();
+    truncate_outputs(&mut result.content, &limit, tool);
+  }
+
+  /// 截断错误的 message 回灌文本；保留 domain / code / severity / context，
+  /// `source` 不拷贝——工具错误不携带 source，且 tracing 已在截断前记录全文。
+  fn truncate_error(
+    &self,
+    err: &ra_core::error::RiboError,
+    tool: &str,
+  ) -> ra_core::error::RiboError {
+    let limit = self.output_limit_for(tool).clone();
+    let truncated = truncate_text(err.message(), &limit, tool);
+    if !truncated.changed {
+      return err.clone();
+    }
+    let mut rebuilt =
+      ra_core::error::RiboError::new(err.domain(), err.code(), truncated.text)
+        .with_severity(err.severity().clone());
+    if let Some(context) = err.context() {
+      for (k, v) in context {
+        rebuilt = rebuilt.with_context(k, v);
+      }
+    }
+    rebuilt
+  }
+
   /// 执行一次工具调用：准入 → 取工具 → 预处理 → 校验 → 执行 → 记账。
   ///
   /// 处理流程：
@@ -342,9 +388,10 @@ impl ToolManager {
 
     // 终结记账
     match outcome {
-      Some(Ok(result)) => {
+      Some(Ok(mut result)) => {
         self.circuit.record_success();
         tracing::info!(tool = %name, call_id = %call.id, "tool executed");
+        self.truncate_success(&mut result, name);
         Ok(result)
       }
       Some(Err(e)) if e.code() == CANCELLED => {
@@ -367,11 +414,13 @@ impl ToolManager {
             tool = %name, call_id = %call.id, code = %e.code(), error = %e.message(),
             "tool execution failed (non-counting code)"
           );
-          return Err(e);
+          // 日志已记录全文；回灌模型的错误文本截断，保留错误码与上下文。
+          return Err(self.truncate_error(&e, name));
         }
         self.circuit.record_failure();
         tracing::error!(tool = %name, call_id = %call.id, code = %e.code(), error = %e.message(), "tool execution failed");
-        Err(e) // 错误原样透传：上层转为 is_error 结果回灌
+        // 日志已记录全文；回灌模型的错误文本截断，保留错误码与上下文。
+        Err(self.truncate_error(&e, name))
       }
       None => {
         // select 中取消先到：归还探测资格并合成取消错误。
@@ -413,6 +462,10 @@ mod tests {
     Fail,
     /// execute 返回指定错误码的自定义域失败（用于白名单语义测试）。
     FailWithCode(&'static str),
+    /// execute 返回指定字节数的超长成功文本（截断层测试）。
+    LongText(usize),
+    /// execute 返回指定字节数的超长错误文本（截断层测试）。
+    FailLongMessage(usize),
   }
 
   /// 可控测试工具：入参声明必填字符串字段 `x`，execute 按注入的
@@ -513,6 +566,16 @@ mod tests {
           )
           .with_context("tool_name", self.schema.name.as_str()),
         ),
+        Behavior::LongText(bytes) => Ok(ToolExecutionResult {
+          content: vec![ToolOutput::Text(TextContent {
+            content: "x".repeat(bytes),
+            signature: None,
+          })],
+          ..Default::default()
+        }),
+        Behavior::FailLongMessage(bytes) => {
+          Err(exec_failed(self.schema.name.as_str(), "E".repeat(bytes)))
+        }
       }
     }
   }
@@ -1040,5 +1103,73 @@ mod tests {
     let cfg = ToolManagerConfig::default();
     assert!(cfg.non_counting_codes.contains(&"tool.cancelled"));
     assert!(cfg.non_counting_codes.contains(&"tool.invalid_arguments"));
+  }
+
+  /// 场景：超长成功输出在 execute 出口被截断，`details` 不参与截断。
+  #[tokio::test]
+  async fn manager_truncates_execution_result() {
+    let cfg = ToolManagerConfig {
+      default_output_limit: crate::output_limit::ToolOutputLimit {
+        max_lines: 1000,
+        max_bytes: 64,
+        strategy: crate::output_limit::TruncateStrategy::Head,
+      },
+      ..ToolManagerConfig::default()
+    };
+    let manager = ToolManager::with_config(cfg);
+    manager
+      .register(TestTool::boxed("verbose", Behavior::LongText(4096), false))
+      .expect("register");
+    let result = manager
+      .execute(
+        &call("verbose", json!({ "x": "y" })),
+        &ToolContext::new(
+          tokio_util::sync::CancellationToken::new(),
+          Arc::new(|_| {}),
+        ),
+      )
+      .await
+      .expect("execute");
+    let text = first_text(&result);
+    assert!(text.len() < 4096, "output must be truncated");
+    assert!(text.contains("[... truncated:"));
+    assert!(result.details.is_none());
+  }
+
+  /// 场景：超长错误文本回灌前被截断，错误码与 context 保留。
+  #[tokio::test]
+  async fn error_result_is_truncated_too() {
+    let cfg = ToolManagerConfig {
+      default_output_limit: crate::output_limit::ToolOutputLimit {
+        max_lines: 1000,
+        max_bytes: 64,
+        strategy: crate::output_limit::TruncateStrategy::Head,
+      },
+      ..ToolManagerConfig::default()
+    };
+    let manager = ToolManager::with_config(cfg);
+    manager
+      .register(TestTool::boxed(
+        "badtool",
+        Behavior::FailLongMessage(4096),
+        false,
+      ))
+      .expect("register");
+    let err = manager
+      .execute(
+        &call("badtool", json!({ "x": "y" })),
+        &ToolContext::new(
+          tokio_util::sync::CancellationToken::new(),
+          Arc::new(|_| {}),
+        ),
+      )
+      .await
+      .expect_err("must fail");
+    assert_eq!(err.code(), "tool.exec_failed");
+    assert!(
+      err.message().len() < 4096,
+      "error message must be truncated"
+    );
+    assert!(err.context().is_some(), "context must be preserved");
   }
 }

@@ -65,6 +65,18 @@ pub(super) fn build(
     body["max_tokens"] = serde_json::json!(max_tokens);
   }
 
+  // 结构化输出约束（仅在显式声明 schema 时下发）
+  if let Some(format) = options.response_format.as_ref() {
+    body["response_format"] = serde_json::json!({
+      "type": "json_schema",
+      "json_schema": {
+        "name": "response",
+        "schema": format.schema,
+        "strict": format.strict
+      }
+    });
+  }
+
   // 工具声明
   // 只有调用方提供了工具时才写入 `tools` 与 `tool_choice`，
   // 避免向不支持工具调用的模型发送多余字段。
@@ -403,6 +415,36 @@ mod tests {
     assert_eq!(messages.len(), 1);
     assert_eq!(messages[0]["content"], "plain");
     assert!(messages[0].get("tool_calls").is_none());
+  }
+
+  /// 场景：显式声明响应 schema 时下发 `response_format`；未声明时不写。
+  #[test]
+  fn build_writes_response_format_only_when_requested() {
+    let model = test_model();
+    let context = Context::default();
+
+    let with_format = StreamOptions {
+      response_format: Some(crate::options::ResponseFormat {
+        schema: serde_json::json!({"type": "object"}),
+        strict: true,
+      }),
+      ..StreamOptions::default()
+    };
+    let body = build(&model, &context, &with_format);
+    assert_eq!(
+      body["response_format"],
+      serde_json::json!({
+        "type": "json_schema",
+        "json_schema": {
+          "name": "response",
+          "schema": {"type": "object"},
+          "strict": true
+        }
+      })
+    );
+
+    let body = build(&model, &context, &StreamOptions::default());
+    assert!(body.get("response_format").is_none());
   }
 
   /// 场景：三种简写工具选择策略的线格式映射。

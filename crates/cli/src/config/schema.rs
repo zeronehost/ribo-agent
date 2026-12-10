@@ -1,7 +1,7 @@
 //! 分层配置 schema：每层独立、层间零交叉，聚合层负责拼接与校验
 //! 默认模型为 `[routing].default` 二元组。
 
-use std::path::PathBuf;
+use std::{collections::HashMap, path::PathBuf};
 
 use serde::Deserialize;
 
@@ -249,6 +249,12 @@ pub struct SessionSchema {
   /// 超限返回 `agent.max_iterations`；已产出消息保留在转录供续跑。
   /// 默认 150，与 `LoopConfig::DEFAULT_MAX_ITERATIONS` 对齐。
   pub max_iterations: usize,
+  /// checkpoint 兜底写盘的未落盘字节阈值；0 表示禁用该维度。
+  /// 默认与 `CheckpointPolicy::DEFAULT_MAX_BYTES` 对齐，避免两处常量漂移。
+  pub checkpoint_max_bytes: usize,
+  /// checkpoint 兜底写盘的轮次阈值；0 表示禁用该维度。
+  /// 默认与 `CheckpointPolicy::DEFAULT_MAX_TURNS` 对齐。
+  pub checkpoint_max_turns: usize,
 }
 
 impl Default for SessionSchema {
@@ -257,6 +263,10 @@ impl Default for SessionSchema {
       default_key: "default".to_string(),
       history_lines: 10,
       max_iterations: ra_agent::types::LoopConfig::DEFAULT_MAX_ITERATIONS,
+      checkpoint_max_bytes:
+        ra_agent::types::CheckpointPolicy::DEFAULT_MAX_BYTES,
+      checkpoint_max_turns:
+        ra_agent::types::CheckpointPolicy::DEFAULT_MAX_TURNS,
     }
   }
 }
@@ -267,12 +277,59 @@ impl Default for SessionSchema {
 pub struct ToolsSchema {
   /// 是否注册内置工具（calculator/echo/time + fs 六件）。
   pub builtin_enabled: bool,
+  /// 工具输出进入模型上下文前的统一截断配置（`[tools.output]`）。
+  pub output: ToolOutputLimitsSchema,
+}
+
+/// `[tools.output]`：工具输出统一截断层的配置。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct ToolOutputLimitsSchema {
+  /// 单个文本块最多保留的行数，0 = 不按行限制。
+  pub max_lines: usize,
+  /// 单个文本块最多保留的字节数，0 = 不按字节限制。
+  pub max_bytes: usize,
+  /// 截断方向：`head`（保留开头）或 `tail`（保留结尾）。
+  pub strategy: String,
+  /// 按工具名精确覆盖的上限；未命中的工具用上面三个字段。
+  pub per_tool: HashMap<String, ToolOutputSchema>,
+}
+
+/// `[tools.output.per_tool.<name>]`：单个工具的截断配置。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct ToolOutputSchema {
+  pub max_lines: usize,
+  pub max_bytes: usize,
+  pub strategy: String,
+}
+
+impl Default for ToolOutputLimitsSchema {
+  fn default() -> Self {
+    Self {
+      max_lines: 1000,
+      max_bytes: 256 * 1024,
+      strategy: "head".to_string(),
+      per_tool: HashMap::new(),
+    }
+  }
+}
+
+impl Default for ToolOutputSchema {
+  fn default() -> Self {
+    Self {
+      max_lines: 1000,
+      max_bytes: 256 * 1024,
+      strategy: "head".to_string(),
+    }
+  }
 }
 
 impl Default for ToolsSchema {
   fn default() -> Self {
     Self {
       builtin_enabled: true,
+      output: ToolOutputLimitsSchema::default(),
     }
   }
 }
@@ -680,5 +737,99 @@ id = "m"
     unsafe {
       std::env::remove_var("RIBO_CLI_TEST_KEY");
     }
+  }
+
+  /// 场景：`SessionSchema` 的两个 checkpoint 阈值默认与 `CheckpointPolicy`
+  /// 常量一致，防止两处数字漂移导致缺省行为与未接线前不同。
+  #[test]
+  fn default_session_schema_matches_checkpoint_policy() {
+    let session = SessionSchema::default();
+    assert_eq!(
+      session.checkpoint_max_bytes,
+      ra_agent::types::CheckpointPolicy::DEFAULT_MAX_BYTES
+    );
+    assert_eq!(
+      session.checkpoint_max_turns,
+      ra_agent::types::CheckpointPolicy::DEFAULT_MAX_TURNS
+    );
+  }
+
+  /// 场景：只含旧三个字段的 `[session]` 配置仍能解析，两个新字段取默认值。
+  #[test]
+  fn legacy_config_gains_checkpoint_defaults() {
+    let session: SessionSchema = toml::from_str(
+      r#"
+default_key = "default"
+history_lines = 10
+max_iterations = 150
+"#,
+    )
+    .expect("legacy session config is valid");
+    assert_eq!(session.max_iterations, 150);
+    assert_eq!(
+      session.checkpoint_max_bytes,
+      ra_agent::types::CheckpointPolicy::DEFAULT_MAX_BYTES
+    );
+    assert_eq!(
+      session.checkpoint_max_turns,
+      ra_agent::types::CheckpointPolicy::DEFAULT_MAX_TURNS
+    );
+  }
+
+  /// 场景：旧 `[tools]` 配置缺 output 子段时，截断配置取默认值。
+  #[test]
+  fn legacy_tools_config_gains_output_defaults() {
+    let tools: ToolsSchema =
+      toml::from_str("builtin_enabled = true\n").expect("legacy tools config");
+    assert!(tools.builtin_enabled);
+    assert_eq!(tools.output.max_lines, 1000);
+    assert_eq!(tools.output.max_bytes, 256 * 1024);
+    assert_eq!(tools.output.strategy, "head");
+    assert!(tools.output.per_tool.is_empty());
+  }
+
+  /// 场景：`[tools.output]` 与 per_tool 显式配置原样加载。
+  #[test]
+  fn tools_output_config_is_loaded() {
+    let tools: ToolsSchema = toml::from_str(
+      r#"
+builtin_enabled = true
+[output]
+max_lines = 50
+max_bytes = 1024
+strategy = "tail"
+[output.per_tool.verbose]
+max_lines = 10
+max_bytes = 512
+strategy = "head"
+"#,
+    )
+    .expect("tools output config");
+    assert_eq!(tools.output.max_lines, 50);
+    assert_eq!(tools.output.max_bytes, 1024);
+    assert_eq!(tools.output.strategy, "tail");
+    let verbose = tools
+      .output
+      .per_tool
+      .get("verbose")
+      .expect("per-tool entry");
+    assert_eq!(verbose.max_lines, 10);
+    assert_eq!(verbose.strategy, "head");
+  }
+
+  /// 场景：显式阈值（含 0）在 schema 层原样保留，0→usize::MAX 的映射只在装配层做。
+  #[test]
+  fn explicit_thresholds_are_loaded() {
+    let session: SessionSchema = toml::from_str(
+      r#"
+max_iterations = 200
+checkpoint_max_bytes = 0
+checkpoint_max_turns = 7
+"#,
+    )
+    .expect("explicit thresholds are valid");
+    assert_eq!(session.max_iterations, 200);
+    assert_eq!(session.checkpoint_max_bytes, 0);
+    assert_eq!(session.checkpoint_max_turns, 7);
   }
 }

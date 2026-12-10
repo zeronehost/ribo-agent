@@ -42,7 +42,7 @@ ra-plug-pdk = { path = "/path/to/ribo-agent/crates/pdk" }
 
 ## 第一个插件
 
-完整示例（可对照 `examples/plugin-demo/src/lib.rs`）：
+完整示例（可对照 `examples/plugin-demo/src/lib.rs`，构建与测试命令见[示例导览](./examples.md)）：
 
 ```rust
 use ra_plug_pdk::{Value, json, ribo, ribo_plugin, ribo_tool};

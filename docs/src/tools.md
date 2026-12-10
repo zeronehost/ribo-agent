@@ -54,3 +54,38 @@ read("datasets://train/img001.jpg")
 [fs.mounts]
 datasets = "/mnt/company-data"
 ```
+
+## 输出截断（统一防线）
+
+所有工具（内置与插件）的文本输出在回灌模型前经过一道统一截断层，防止单条超长结果撑爆上下文窗口。fs 工具内部已有的预览上限（grep / ls / read 等各自的行数与字节上限）与本层是两件事：前者服务本地预览体验，后者是所有工具结果的兜底，两者叠加生效。
+
+配置位于 `[tools.output]`：
+
+- `max_lines`：单个文本块最多保留的行数，默认 `1000`，`0` = 不按行限制；
+- `max_bytes`：单个文本块最多保留的字节数，默认 `262144`（256 KiB），`0` = 不按字节限制；
+- `strategy`：`head`（默认，保留开头）或 `tail`（保留结尾，适合错误栈这类结论在后的输出）；
+- 两个上限都为 `0` 时该工具跳过截断，保持原行为。
+
+用 `[tools.output.per_tool.<工具名>]` 可对单个工具精确覆盖，未命中的工具用上面的默认值（无通配、无前缀匹配）：
+
+```toml
+[tools.output]
+max_lines = 1000
+max_bytes = 262144
+strategy = "head"
+
+[tools.output.per_tool.verbose_plugin]
+max_lines = 200
+max_bytes = 65536
+strategy = "tail"
+```
+
+截断发生时，文本末尾追加一行对模型可见的提示，例如：
+
+```text
+[... truncated: lines=1000, bytes=262144, tool=verbose_plugin]
+```
+
+模型据此知道结果不完整，可换更窄的查询重试。截断按 UTF-8 字符边界切分，中文与 emoji 不会被切坏。错误结果（回灌的 `is_error` 文本）走同一截断层，但错误码与上下文键值保留、原始错误全文仍在日志中。图片输出块不参与截断。
+
+`max_bytes` 是字节数，与上下文 token 数没有精确换算；它只负责挡住失控输出，不做按 token 的精细预算。默认阈值刻意与内置 fs 工具上限对齐，常规行为不变。
