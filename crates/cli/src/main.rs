@@ -173,6 +173,8 @@ mod tests {
       ),
       (vec!["ribo", "config", "--explain"], "config explain"),
       (vec!["ribo", "plugins", "list"], "plugins list"),
+      (vec!["ribo", "doctor"], "doctor"),
+      (vec!["ribo", "doctor", "--live"], "doctor --live"),
     ];
     for (argv, label) in cases {
       let args = CliArgs::try_parse_from(argv)
