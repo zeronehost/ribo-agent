@@ -30,8 +30,8 @@ adapter     = "openai-chat"
 base_url    = "https://your-endpoint.example.com"
 api_key     = "$OPENAI_API_KEY"
 
-  [[providers.models]]
-  id = "your-model-name"
+[[providers.models]]
+id = "your-model-name"
 ```
 
 密钥一律以 `$ENV_NAME` 占位，**不落盘**。设置环境变量后启动：

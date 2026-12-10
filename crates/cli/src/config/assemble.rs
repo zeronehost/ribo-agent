@@ -4,7 +4,7 @@ use std::{
   collections::HashSet,
   path::{Path, PathBuf},
   sync::Arc,
-  time::Duration,
+  time::{Duration, Instant},
 };
 
 use ra_agent::{
@@ -108,6 +108,74 @@ pub struct CliSession {
 /// 解析示例用模型 ID。
 fn mid(raw: &str) -> ModelId {
   ModelId::parse(raw).expect("valid model id")
+}
+
+/// 按装配期同一套解析规则构造技能扫描根（Project → Global）。
+///
+/// `ribo doctor` 与装配路径共用本函数，避免命令侧另写一份路径拼接
+/// 导致诊断结果与真实加载不一致。Global 域未启用时只有项目根。
+pub(crate) fn doctor_skill_roots(outcome: &LoadOutcome) -> Vec<SkillRoot> {
+  let mut roots = vec![SkillRoot::new(
+    outcome.harness.root.join(".ribo/skills"),
+    "project",
+  )];
+  if let Some(groot) = outcome
+    .code_trust
+    .as_ref()
+    .and_then(|ctx| ctx.global_root())
+  {
+    roots.push(SkillRoot::new(groot.join("skills"), "global"));
+  }
+  roots
+}
+
+/// 最小连通探测结果：只含可达性与耗时，不含响应正文或请求头。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ConnectivityProbe {
+  /// 建流成功（HTTP 层拿到 2xx 响应头）即为可达。
+  pub reachable: bool,
+  /// 探测耗时（毫秒）。
+  pub elapsed_ms: u128,
+}
+
+/// 对 `[routing].default` 指向的模型发一次最小请求，只判断可达性。
+///
+/// 复用装配期的 gateway 构造路径，不另起 HTTP 客户端。超时固定 5 秒、
+/// 关闭重试，避免诊断命令被退避策略放大。错误只映射为 `reachable=false`，
+/// 不回传消息文本，防止响应片段或端点信息进入输出。
+pub(crate) async fn probe_default_model(
+  outcome: &LoadOutcome,
+) -> RiboResult<ConnectivityProbe> {
+  let (gateway, model) = build_real_gateway(outcome)?;
+  use ra_core::message::{Message, ToolChoice, UserContent, UserMessage};
+  use ra_provider::{
+    context::Context,
+    options::{RetryOptions, StreamOptions},
+  };
+  let context = Context {
+    system_prompt: Vec::new(),
+    message: vec![Message::User(UserMessage {
+      content: UserContent::Text("ping".to_string()),
+      timestamp: ra_core::utils::time::now_ms(),
+    })],
+    tools: Vec::new(),
+    tool_choice: ToolChoice::None,
+  };
+  let options = StreamOptions {
+    timeout: Some(Duration::from_secs(5)),
+    max_tokens: Some(1),
+    retry: RetryOptions {
+      max_retries: Some(0),
+      ..RetryOptions::default()
+    },
+    ..StreamOptions::default()
+  };
+  let started = Instant::now();
+  let reachable = gateway.stream(&model.id, &context, options).await.is_ok();
+  Ok(ConnectivityProbe {
+    reachable,
+    elapsed_ms: started.elapsed().as_millis(),
+  })
 }
 
 /// 会话持久化目录（硬切换——只写/只读 `.ribo/sessions/`，
@@ -1153,20 +1221,12 @@ fn assemble_impl(
   // provider 延后创建（需绑定上下文统计估算器，冷启动回放后写三态）
   // 两域技能汇总（Project > Global）：SkillsLoader 按 roots 顺序
   // 首个胜出，故此处按优先级排列。无插件域技能并入。
-  let mut skill_roots: Vec<SkillRoot> = Vec::new();
-  // 项目技能根固定 <harness.root>/.ribo/skills/（有且仅有一个）
-  skill_roots.push(SkillRoot::new(
-    outcome.harness.root.join(".ribo/skills"),
-    "project",
-  ));
+  let skill_roots = doctor_skill_roots(outcome);
   let global_root = outcome
     .code_trust
     .as_ref()
     .and_then(|ctx| ctx.global_root())
     .map(Path::to_path_buf);
-  if let Some(groot) = &global_root {
-    skill_roots.push(SkillRoot::new(groot.join("skills"), "global"));
-  }
   let (skills, diagnostics) = SkillsLoader::with_origins(skill_roots).load();
   for d in &diagnostics {
     tracing::warn!(code = ?d.code, path = ?d.location, "skill diagnostic");
@@ -1439,8 +1499,8 @@ adapter = "openai-chat"
 base_url = "https://real"
 api_key = "sk-1"
 
-  [[providers.models]]
-  id = "m"
+[[providers.models]]
+id = "m"
 
 [compression]
 enabled = true
@@ -1544,9 +1604,9 @@ adapter = "openai-chat"
 base_url = "https://real"
 api_key = "sk-1"
 
-  [[providers.models]]
-  id = "m"
-  context_window = 131072
+[[providers.models]]
+id = "m"
+context_window = 131072
 "#,
     )
     .expect("write");

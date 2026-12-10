@@ -17,8 +17,8 @@ adapter     = "openai-chat"
 base_url    = "https://api.openai.com/v1"
 api_key     = "sk-..."
 
-  [[providers.models]]
-  id = "gpt-4o-mini"
+[[providers.models]]
+id = "gpt-4o-mini"
 
 [[providers]]
 provider_id  = "responses-primary"
@@ -26,8 +26,8 @@ adapter     = "openai-responses"
 base_url    = "https://api.openai.com/v1"
 api_key     = "sk-..."
 
-  [[providers.models]]
-  id = "gpt-4o-mini"
+[[providers.models]]
+id = "gpt-4o-mini"
 
 [[providers]]
 provider_id  = "anthropic-primary"
@@ -35,8 +35,8 @@ adapter     = "anthropic"
 base_url    = "https://api.anthropic.com"
 api_key     = "sk-ant-..."
 
-  [[providers.models]]
-  id = "claude-3-5-haiku-20241022"
+[[providers.models]]
+id = "claude-3-5-haiku-20241022"
 
 # === 降级规则 ===
 [[routing.fallback]]

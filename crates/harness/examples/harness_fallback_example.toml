@@ -21,8 +21,8 @@ adapter = "openai-chat"
 base_url = "https://your-endpoint.example.com"
 api_key = "your-api-key"
 
-  [[providers.models]]
-  id = "your-model-name"
+[[providers.models]]
+id = "your-model-name"
 
 [[providers]]
 provider_id = "anthropic-backup"
@@ -30,8 +30,8 @@ adapter = "anthropic"
 base_url = "https://your-anthropic-endpoint.example.com"
 api_key = "your-api-key"
 
-  [[providers.models]]
-  id = "your-model-name"
+[[providers.models]]
+id = "your-model-name"
 
 [[routing.fallback]]
 match = { provider = "chat-primary" }

@@ -42,8 +42,8 @@
 //! base_url    = "https://open.bigmodel.cn/api/paas/v4"
 //! api_key     = "sk-..."
 //!
-//!   [[providers.models]]
-//!   id = "glm-4.5-flash"
+//! [[providers.models]]
+//! id = "glm-4.5-flash"
 //!
 //! [[routing.fallback]]
 //! match = { provider = "chat-primary" }

@@ -19,7 +19,7 @@ fn provider_toml(entries: &[(&str, &str, &str)]) -> String {
     // key_expr（api_key 行）必须在 [[providers.models]] 子表之前——
     // 子表后的键值对属于 models，不属于通道条目
     s.push_str(&format!(
-      "\n[[providers]]\nprovider_id = \"{id}\"\nadapter = \"openai-chat\"\nbase_url = \"https://api.test.invalid\"\n{key_expr}\n\n  [[providers.models]]\n  id = \"m\"\n"
+      "\n[[providers]]\nprovider_id = \"{id}\"\nadapter = \"openai-chat\"\nbase_url = \"https://api.test.invalid\"\n{key_expr}\n\n[[providers.models]]\nid = \"m\"\n"
     ));
   }
   s
@@ -151,7 +151,7 @@ fn t5_same_id_project_wins_whole_entry() {
   // global 声明同名 provider，不同 base_url + auth 有 key
   std::fs::write(
     global.join("settings.toml"),
-    "[routing]\ndefault = { provider = \"same\", model = \"m\" }\n\n[[providers]]\nprovider_id = \"same\"\nadapter = \"openai-chat\"\nbase_url = \"https://global.test.invalid\"\n\n  [[providers.models]]\n  id = \"m\"\n",
+    "[routing]\ndefault = { provider = \"same\", model = \"m\" }\n\n[[providers]]\nprovider_id = \"same\"\nadapter = \"openai-chat\"\nbase_url = \"https://global.test.invalid\"\n\n[[providers.models]]\nid = \"m\"\n",
   )
   .expect("write global");
   std::fs::write(
@@ -210,7 +210,7 @@ fn t9_disabled_global_skips_its_providers() {
   let project = dir.path().join("ribo.toml");
   std::fs::write(
     &project,
-    "[global]\nenabled = false\n\n[routing]\ndefault = { provider = \"p1\", model = \"m\" }\n\n[[providers]]\nprovider_id = \"p1\"\nadapter = \"openai-chat\"\nbase_url = \"https://api.test.invalid\"\n\n  [[providers.models]]\n  id = \"m\"\n",
+    "[global]\nenabled = false\n\n[routing]\ndefault = { provider = \"p1\", model = \"m\" }\n\n[[providers]]\nprovider_id = \"p1\"\nadapter = \"openai-chat\"\nbase_url = \"https://api.test.invalid\"\n\n[[providers.models]]\nid = \"m\"\n",
   )
   .expect("write project");
   std::fs::write(

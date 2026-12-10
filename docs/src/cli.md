@@ -80,6 +80,39 @@ Read-only mounts:
   - company         /opt/company/plugins              [global, plugins]
 ```
 
+### 健康自检 `doctor`
+
+```bash
+ribo doctor [--live]
+```
+
+把启动前能静态判断的健康状况集中报告出来，遇到「跑了没反应」「插件没加载」「技能找不到」时先跑它定位。默认只做本地检查，不访问网络、不要求密钥，因此无凭证环境也能完整跑完。
+
+输出分配置、凭证、工作区三段，每项带 `[OK]` / `[WARN]` / `[FAIL]` / `[SKIP]` 前缀，末尾汇总「N 项通过 / M 项告警 / K 项失败」。检查覆盖配置解析与来源、模型与路由声明、凭证是否配置、fs 只读挂载、插件路径与代码信任、技能目录与 frontmatter、工作区可写性。报告只显示 provider id 与路径的工作区相对形式，不打印任何 API key 或 token。
+
+示例：
+
+```text
+配置
+  [OK] 配置解析：ribo.toml
+  [OK] 配置来源：harness.root=Project
+  [SKIP] 模型连通：加 --live 检查
+
+凭证
+  [WARN] 凭证：未设置任何 provider（ribo auth login <provider>）
+
+工作区
+  [OK] 插件：无显式声明
+  [OK] 技能目录：0 个技能解析通过
+  [OK] 工作区：.ribo/sessions 可创建
+
+1 项通过 / 1 项告警 / 0 项失败
+```
+
+`--live` 默认关闭。开启后用 `[routing].default` 指向的模型发一次最小请求（5 秒超时、不重试），只报告可达与耗时，不输出响应正文或请求头。mock 模式下无真实 provider，连通项标 `[SKIP]`。
+
+doctor 是给人看的报告，有 `[FAIL]` 时仍以退出码 0 结束，保证一次看全所有问题；它不能当 CI 门禁使用，也不自动修复任何问题。
+
 ## 退出码
 
 成功为 0；参数解析失败、装配失败或子命令执行失败为非 0（通常为 1 或 2），错误信息打印到 stderr。

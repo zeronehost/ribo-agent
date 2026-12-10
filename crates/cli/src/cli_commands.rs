@@ -11,10 +11,11 @@ use std::path::{Path, PathBuf};
 use clap::Subcommand;
 
 use ra_core::error::{RiboError, RiboResult, Severity};
+use ra_harness::{SkillDiagnosticCode, SkillsLoader};
 
 use crate::config::credentials::AuthConfig;
 use crate::config::trust::TrustedProjects;
-use crate::config::{ConfigOrigin, LoadOutcome};
+use crate::config::{ConfigMode, ConfigOrigin, LoadOutcome};
 
 const DOMAIN: &str = "config";
 
@@ -48,6 +49,12 @@ pub enum SubCommand {
   Plugins {
     #[command(subcommand)]
     action: PluginsAction,
+  },
+  /// 健康自检：静态检查配置 / 凭证 / 技能 / 插件 / 工作区；`--live` 加连通探测
+  Doctor {
+    /// 开启真实模型连通探测（默认关闭，不访问网络、不要求密钥）
+    #[arg(long)]
+    live: bool,
   },
 }
 
@@ -152,6 +159,11 @@ pub fn execute(
     ),
     SubCommand::Plugins { action } => {
       execute_plugins(action, config_path, cli_root, global_dir)
+    }
+    SubCommand::Doctor { live } => {
+      let outcome =
+        LoadOutcome::load_with_global(config_path, cli_root, global_dir);
+      Ok(execute_doctor(&outcome, *live, config_path, global_dir))
     }
   }
 }
@@ -328,6 +340,495 @@ fn execute_plugins(
   }
 }
 
+/// 自检条目的状态标记。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CheckStatus {
+  Ok,
+  Warn,
+  Fail,
+  Skip,
+}
+
+impl CheckStatus {
+  fn label(self) -> &'static str {
+    match self {
+      Self::Ok => "OK",
+      Self::Warn => "WARN",
+      Self::Fail => "FAIL",
+      Self::Skip => "SKIP",
+    }
+  }
+}
+
+/// 自检报告：三段输出 + 状态计数。
+#[derive(Debug, Default)]
+struct DoctorReport {
+  config: Vec<String>,
+  credentials: Vec<String>,
+  workspace: Vec<String>,
+  ok: usize,
+  warn: usize,
+  fail: usize,
+}
+
+impl DoctorReport {
+  fn add(&mut self, section: DoctorSection, status: CheckStatus, text: String) {
+    match status {
+      CheckStatus::Ok => self.ok += 1,
+      CheckStatus::Warn => self.warn += 1,
+      CheckStatus::Fail => self.fail += 1,
+      // SKIP 项只展示，不计入通过 / 告警 / 失败汇总。
+      CheckStatus::Skip => {}
+    }
+    let line = format!("  [{}] {text}", status.label());
+    match section {
+      DoctorSection::Config => self.config.push(line),
+      DoctorSection::Credentials => self.credentials.push(line),
+      DoctorSection::Workspace => self.workspace.push(line),
+    }
+  }
+
+  fn render(&self) -> String {
+    let mut out = String::from("配置\n");
+    out.push_str(&self.config.join("\n"));
+    out.push_str("\n\n凭证\n");
+    out.push_str(&self.credentials.join("\n"));
+    out.push_str("\n\n工作区\n");
+    out.push_str(&self.workspace.join("\n"));
+    out.push_str(&format!(
+      "\n\n{} 项通过 / {} 项告警 / {} 项失败",
+      self.ok, self.warn, self.fail
+    ));
+    out
+  }
+}
+
+/// 自检输出的三个分组。
+#[derive(Debug, Clone, Copy)]
+enum DoctorSection {
+  Config,
+  Credentials,
+  Workspace,
+}
+
+/// 把绝对路径收敛为相对工作区的展示形式，避免终端打印用户主目录。
+fn relative_to_root(path: &Path, root: &Path) -> String {
+  path
+    .strip_prefix(root)
+    .map(|p| {
+      let s = p.to_string_lossy();
+      if s.is_empty() {
+        ".".to_string()
+      } else {
+        s.into_owned()
+      }
+    })
+    .unwrap_or_else(|_| path.to_string_lossy().into_owned())
+}
+
+/// 静态检查 1：配置解析结果（fatal_error / warnings）。
+fn check_config_parse(
+  report: &mut DoctorReport,
+  outcome: &LoadOutcome,
+  config_path: Option<&Path>,
+) {
+  if let Some(err) = &outcome.fatal_error {
+    // 错误 message 含具体文件路径，报告里只泄露错误码，路径由用户从配置自查。
+    report.add(
+      DoctorSection::Config,
+      CheckStatus::Fail,
+      format!("配置解析：{}（见 ribo config --explain）", err.code()),
+    );
+  } else {
+    let name = config_path
+      .map(|p| relative_to_root(p, &outcome.harness.root))
+      .unwrap_or_else(|| "默认配置".to_string());
+    report.add(
+      DoctorSection::Config,
+      CheckStatus::Ok,
+      format!("配置解析：{name}"),
+    );
+  }
+  for warning in &outcome.warnings {
+    report.add(
+      DoctorSection::Config,
+      CheckStatus::Warn,
+      format!("配置告警：{warning}"),
+    );
+  }
+}
+
+/// 静态检查 2：配置来源表（无失败态，仅展示）。
+fn check_config_origin(report: &mut DoctorReport, outcome: &LoadOutcome) {
+  let mut entries: Vec<(String, ConfigOrigin)> = outcome
+    .origins
+    .iter()
+    .map(|(k, v)| (k.to_string(), v))
+    .collect();
+  entries.sort_by(|a, b| a.0.cmp(&b.0));
+  if entries.is_empty() {
+    report.add(
+      DoctorSection::Config,
+      CheckStatus::Ok,
+      "配置来源：全部为默认值".to_string(),
+    );
+    return;
+  }
+  let rendered = entries
+    .iter()
+    .map(|(field, origin)| format!("{field}={origin:?}"))
+    .collect::<Vec<_>>()
+    .join(", ");
+  report.add(
+    DoctorSection::Config,
+    CheckStatus::Ok,
+    format!("配置来源：{rendered}"),
+  );
+}
+
+/// 静态检查 3：provider 声明与 `[routing].default` 二元组。
+fn check_model_routing(report: &mut DoctorReport, outcome: &LoadOutcome) {
+  let routing = &outcome.provider.routing.default;
+  if outcome.provider.providers.is_empty() {
+    report.add(
+      DoctorSection::Config,
+      CheckStatus::Fail,
+      "模型声明：无 [[providers.models]]（ribo config --explain）".to_string(),
+    );
+    return;
+  }
+  let registered = outcome.provider.providers.iter().any(|p| {
+    p.provider_id == routing.provider
+      && p.models.iter().any(|m| m.id == routing.model)
+  });
+  if registered {
+    let count: usize = outcome
+      .provider
+      .providers
+      .iter()
+      .map(|p| p.models.len())
+      .sum();
+    report.add(
+      DoctorSection::Config,
+      CheckStatus::Ok,
+      format!(
+        "模型与路由：{} 个模型，default = {}/{}",
+        count, routing.provider, routing.model
+      ),
+    );
+  } else {
+    report.add(
+      DoctorSection::Config,
+      CheckStatus::Fail,
+      format!(
+        "模型与路由：[routing].default 指向未注册的 {}/{}",
+        routing.provider, routing.model
+      ),
+    );
+  }
+}
+
+/// 静态检查 4：凭证存在性。只读 auth.toml 的 id 列表，不读取任何密钥值。
+///
+/// 装配期因 key 缺失被跳过的 provider 会留 `provider entry incomplete: <id>`
+/// 告警，这里按 id 点名提示，避免笼统一句「未配置」让人猜是哪个通道。
+fn check_credentials(
+  report: &mut DoctorReport,
+  outcome: &LoadOutcome,
+  global_dir: Option<&Path>,
+  config_path: Option<&Path>,
+) {
+  let mut path = global_dir.map(Path::to_path_buf);
+  if path.is_none()
+    && let Some(table) = config_path
+      .and_then(|p| std::fs::read_to_string(p).ok())
+      .and_then(|text| text.parse::<toml::Table>().ok())
+  {
+    path = crate::config::resolve_global_dir(None, Some(&table));
+  }
+  let ids = match path {
+    Some(root) => match AuthConfig::load(&root.join("auth.toml")) {
+      Ok(cfg) => cfg.provider_ids(),
+      Err(err) => {
+        report.add(
+          DoctorSection::Credentials,
+          CheckStatus::Fail,
+          format!("凭证文件：读取失败（{}）", err.code()),
+        );
+        return;
+      }
+    },
+    None => Vec::new(),
+  };
+  // 配置声明了但装配期因 key 缺失被跳过的 provider（warning 携带 id）。
+  let mut skipped: Vec<String> = outcome
+    .warnings
+    .iter()
+    .filter_map(|w| w.strip_prefix("provider entry incomplete: "))
+    .map(str::to_string)
+    .collect();
+  skipped.sort();
+  skipped.dedup();
+  for id in &skipped {
+    report.add(
+      DoctorSection::Credentials,
+      CheckStatus::Warn,
+      format!("凭证：{id} 未设置 API key（ribo auth login {id}）"),
+    );
+  }
+  if ids.is_empty() {
+    report.add(
+      DoctorSection::Credentials,
+      CheckStatus::Warn,
+      "凭证：未设置任何 provider（ribo auth login <provider>）".to_string(),
+    );
+  } else {
+    report.add(
+      DoctorSection::Credentials,
+      CheckStatus::Ok,
+      format!("凭证：已配置 {} 个 provider（未显示密钥）", ids.len()),
+    );
+  }
+}
+
+/// 静态检查 5：fs 只读挂载（直接复用装配期校验，不重复实现）。
+fn check_fs_mounts(report: &mut DoctorReport, outcome: &LoadOutcome) {
+  match crate::config::assemble::validate_fs_mounts(outcome) {
+    Ok(mounts) => report.add(
+      DoctorSection::Workspace,
+      CheckStatus::Ok,
+      format!("fs 只读挂载：{} 个合法挂载", mounts.len()),
+    ),
+    Err(err) => report.add(
+      DoctorSection::Workspace,
+      CheckStatus::Fail,
+      format!("fs 只读挂载：{}", err.message()),
+    ),
+  }
+}
+
+/// 静态检查 6：插件声明路径与代码信任。
+fn check_plugins(report: &mut DoctorReport, outcome: &LoadOutcome) {
+  if outcome.plugins.entries.is_empty() {
+    report.add(
+      DoctorSection::Workspace,
+      CheckStatus::Ok,
+      "插件：无显式声明".to_string(),
+    );
+    return;
+  }
+  let mut bad = Vec::new();
+  for entry in &outcome.plugins.entries {
+    let full = outcome.harness.root.join(&entry.path);
+    if !full.is_file() {
+      bad.push(relative_to_root(&full, &outcome.harness.root));
+    }
+  }
+  if bad.is_empty() {
+    report.add(
+      DoctorSection::Workspace,
+      CheckStatus::Ok,
+      format!(
+        "插件：{} 个声明的 wasm 文件存在",
+        outcome.plugins.entries.len()
+      ),
+    );
+  } else {
+    report.add(
+      DoctorSection::Workspace,
+      CheckStatus::Fail,
+      format!("插件：wasm 文件缺失 {}", bad.join(", ")),
+    );
+  }
+  // 项目声明了插件但没有代码信任记录 → 装配期会跳过加载，给出修复建议。
+  let has_trust = outcome
+    .code_trust
+    .as_ref()
+    .is_some_and(|ctx| ctx.is_project_code_trusted(&outcome.harness.root));
+  if !has_trust {
+    report.add(
+      DoctorSection::Workspace,
+      CheckStatus::Warn,
+      format!(
+        "插件信任：项目未授予代码信任（ribo trust add {}）",
+        relative_to_root(&outcome.harness.root, &outcome.harness.root)
+      ),
+    );
+  }
+}
+
+/// 静态检查 7：技能目录存在性与 frontmatter 可解析性。
+fn check_skills(report: &mut DoctorReport, outcome: &LoadOutcome) {
+  let roots = crate::config::assemble::doctor_skill_roots(outcome);
+  let (skills, diagnostics) = SkillsLoader::with_origins(roots).load();
+  let mut listing_failed = 0usize;
+  let mut bad_files = Vec::new();
+  for diag in diagnostics {
+    match diag.code {
+      SkillDiagnosticCode::ListFailed => listing_failed += 1,
+      other => {
+        let name = diag
+          .location
+          .as_deref()
+          .map(|p| relative_to_root(p, &outcome.harness.root))
+          .unwrap_or_else(|| "<root>".to_string());
+        bad_files.push(format!("{name}({other:?})"));
+      }
+    }
+  }
+  if !bad_files.is_empty() {
+    report.add(
+      DoctorSection::Workspace,
+      CheckStatus::Fail,
+      format!(
+        "技能内容：{} 个坏文件 {}",
+        bad_files.len(),
+        bad_files.join(", ")
+      ),
+    );
+  } else {
+    report.add(
+      DoctorSection::Workspace,
+      CheckStatus::Ok,
+      format!("技能目录：{} 个技能解析通过", skills.len()),
+    );
+  }
+  if listing_failed > 0 {
+    report.add(
+      DoctorSection::Workspace,
+      CheckStatus::Warn,
+      format!("技能目录：{listing_failed} 个扫描目录不存在或不可读"),
+    );
+  }
+}
+
+/// 静态检查 8：工作区可写与会话目录可创建。
+///
+/// doctor 只读，不真正创建目录：逐层向上找第一个已存在的祖先，
+/// 用 `readonly` 标志判定可写性，推断 `.ribo/sessions` 能否创建。
+fn check_workspace(report: &mut DoctorReport, outcome: &LoadOutcome) {
+  let root = &outcome.harness.root;
+  if !root.is_dir() {
+    report.add(
+      DoctorSection::Workspace,
+      CheckStatus::Fail,
+      "工作区：harness.root 不是目录".to_string(),
+    );
+    return;
+  }
+  let sessions = crate::config::assemble::sessions_dir(root);
+  let ancestor = std::iter::successors(Some(sessions.as_path()), |p| {
+    p.parent().filter(|parent| !parent.as_os_str().is_empty())
+  })
+  .find(|p| p.exists());
+  let writable = ancestor
+    .and_then(|p| std::fs::metadata(p).ok())
+    .is_some_and(|m| !m.permissions().readonly());
+  if writable {
+    report.add(
+      DoctorSection::Workspace,
+      CheckStatus::Ok,
+      "工作区：.ribo/sessions 可创建".to_string(),
+    );
+  } else {
+    report.add(
+      DoctorSection::Workspace,
+      CheckStatus::Fail,
+      "工作区：.ribo/sessions 不可写（readonly 或祖先缺失）".to_string(),
+    );
+  }
+}
+
+/// 连通段：在 `--live` 下用默认模型发一次最小请求。
+///
+/// 子命令在 async main 中同步执行，这里起一个 current-thread runtime
+/// 承载异步探测，避免与外层 runtime 冲突；结果只取可达性与耗时。
+fn check_live(report: &mut DoctorReport, outcome: &LoadOutcome, live: bool) {
+  if !live {
+    report.add(
+      DoctorSection::Config,
+      CheckStatus::Skip,
+      "模型连通：加 --live 检查".to_string(),
+    );
+    return;
+  }
+  // mock 模式无真实 provider，装配探测会在定位 default 时失败；按 SKIP 报告，
+  // 不伪造一次网络调用。
+  if outcome.mode == ConfigMode::Mock {
+    report.add(
+      DoctorSection::Config,
+      CheckStatus::Skip,
+      "模型连通：mock 模式无真实 provider".to_string(),
+    );
+    return;
+  }
+  let probe: Option<crate::config::assemble::ConnectivityProbe> =
+    std::thread::scope(|scope| {
+      scope
+        .spawn(|| {
+          let runtime = match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+          {
+            Ok(rt) => rt,
+            Err(_) => return None,
+          };
+          runtime
+            .block_on(crate::config::assemble::probe_default_model(outcome))
+            .ok()
+        })
+        .join()
+    })
+    .unwrap_or_default();
+  match probe {
+    Some(p) if p.reachable => report.add(
+      DoctorSection::Config,
+      CheckStatus::Ok,
+      format!("模型连通：可达（{} ms）", p.elapsed_ms),
+    ),
+    Some(p) => report.add(
+      DoctorSection::Config,
+      CheckStatus::Warn,
+      format!("模型连通：不可达（{} ms）", p.elapsed_ms),
+    ),
+    None => report.add(
+      DoctorSection::Config,
+      CheckStatus::Fail,
+      "模型连通：探测失败（装配错误，见 config --explain）".to_string(),
+    ),
+  }
+}
+
+/// doctor 子命令：拼装静态段与可选连通段的报告。
+///
+/// 有 FAIL 项时仍返回 `Ok(String)`，保证一次看全所有检查项；只有
+/// 命令自身无法执行才走 `execute` 的 `Err` 契约。
+fn execute_doctor(
+  outcome: &LoadOutcome,
+  live: bool,
+  config_path: Option<&Path>,
+  global_dir: Option<&Path>,
+) -> String {
+  let mut report = DoctorReport::default();
+  check_config_parse(&mut report, outcome, config_path);
+  check_config_origin(&mut report, outcome);
+  check_model_routing(&mut report, outcome);
+  check_credentials(&mut report, outcome, global_dir, config_path);
+  check_fs_mounts(&mut report, outcome);
+  check_plugins(&mut report, outcome);
+  check_skills(&mut report, outcome);
+  check_workspace(&mut report, outcome);
+  check_live(&mut report, outcome, live);
+  // 关键检查项名称与状态留痕；子命令阶段文件日志未初始化，仅进程内可见。
+  tracing::debug!(
+    passed = report.ok,
+    warned = report.warn,
+    failed = report.fail,
+    "doctor checks completed"
+  );
+  report.render()
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
@@ -403,5 +904,172 @@ mod tests {
     assert!(reloaded.is_code_trusted("/proj"));
     reloaded.revoke_project("/proj");
     assert!(!reloaded.is_code_trusted("/proj"));
+  }
+
+  /// 场景：零配置 doctor 跑完三段且汇总存在，不 panic。
+  #[test]
+  fn doctor_on_zero_config_reports_all_sections() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let missing = dir.path().join("no-config.toml");
+    let out = execute(
+      &SubCommand::Doctor { live: false },
+      Some(&missing),
+      Some(dir.path()),
+      Some(dir.path()),
+    )
+    .expect("doctor succeeds on zero config");
+    for section in ["配置\n", "凭证\n", "工作区\n"] {
+      assert!(out.contains(section), "缺少分组 {section}: {out}");
+    }
+    assert!(out.contains("项通过 /"), "缺少汇总行: {out}");
+  }
+
+  /// 场景：配置与 auth.toml 都带 api_key，报告不得泄露任何密钥片段。
+  #[test]
+  fn doctor_without_key_never_prints_secret() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let cfg = dir.path().join("ribo.toml");
+    std::fs::write(
+      &cfg,
+      r#"
+[routing]
+default = { provider = "p", model = "m" }
+
+[[providers]]
+provider_id = "p"
+adapter = "openai-chat"
+base_url = "https://real"
+api_key = "sk-SUPER-SECRET-CONFIG-12345"
+
+[[providers.models]]
+id = "m"
+"#,
+    )
+    .expect("write config");
+    let global = dir.path().join("global");
+    std::fs::create_dir_all(&global).expect("global dir");
+    std::fs::write(
+      global.join("auth.toml"),
+      "[providers.p]\napi_key = \"sk-SUPER-SECRET-AUTH-67890\"\n",
+    )
+    .expect("write auth");
+    let out = execute(
+      &SubCommand::Doctor { live: false },
+      Some(&cfg),
+      Some(dir.path()),
+      Some(&global),
+    )
+    .expect("doctor");
+    assert!(!out.contains("SUPER-SECRET"), "泄露密钥: {out}");
+    assert!(
+      out.contains("[WARN]") || out.contains("[OK]"),
+      "无状态行: {out}"
+    );
+  }
+
+  /// 场景：声明 provider 但 auth.toml 无对应 id → WARN + login 建议。
+  #[test]
+  fn doctor_flags_missing_credentials() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let cfg = dir.path().join("ribo.toml");
+    std::fs::write(
+      &cfg,
+      r#"
+[routing]
+default = { provider = "ghost", model = "m" }
+
+[[providers]]
+provider_id = "ghost"
+adapter = "openai-chat"
+base_url = "https://real"
+api_key = "sk-ghost"
+
+[[providers.models]]
+id = "m"
+"#,
+    )
+    .expect("write config");
+    let global = dir.path().join("global");
+    std::fs::create_dir_all(&global).expect("global dir");
+    let out = execute(
+      &SubCommand::Doctor { live: false },
+      Some(&cfg),
+      Some(dir.path()),
+      Some(&global),
+    )
+    .expect("doctor");
+    assert!(out.contains("[WARN]"), "缺少告警: {out}");
+    assert!(out.contains("ribo auth login"), "缺少登录建议: {out}");
+  }
+
+  /// 场景：坏 frontmatter 的技能标 FAIL，其余检查仍执行。
+  #[test]
+  fn doctor_detects_bad_skill_frontmatter() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let root = dir.path().join("work");
+    let skill_dir = root.join(".ribo/skills/bad");
+    std::fs::create_dir_all(&skill_dir).expect("skill dir");
+    std::fs::write(
+      skill_dir.join("SKILL.md"),
+      "no frontmatter here\njust body\n",
+    )
+    .expect("write bad skill");
+    let cfg = dir.path().join("ribo.toml");
+    std::fs::write(&cfg, "").expect("write empty config");
+    let out = execute(
+      &SubCommand::Doctor { live: false },
+      Some(&cfg),
+      Some(&root),
+      Some(dir.path()),
+    )
+    .expect("doctor");
+    assert!(out.contains("[FAIL]"), "坏技能应标 FAIL: {out}");
+    assert!(out.contains("技能内容"), "缺少技能检查: {out}");
+    assert!(out.contains("项通过 /"), "报告未走完: {out}");
+  }
+
+  /// 场景：不带 --live 时连通项标 SKIP。
+  #[test]
+  fn doctor_live_flag_defaults_to_skip() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let out = execute(
+      &SubCommand::Doctor { live: false },
+      None,
+      Some(dir.path()),
+      Some(dir.path()),
+    )
+    .expect("doctor");
+    assert!(out.contains("[SKIP]"), "缺少 SKIP: {out}");
+    assert!(out.contains("--live"), "缺少加 --live 提示: {out}");
+  }
+
+  /// 场景：声明插件但项目无代码信任 → 输出 trust 建议。
+  #[test]
+  fn doctor_reports_untrusted_project_plugins() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let root = dir.path().join("work");
+    std::fs::create_dir_all(&root).expect("work dir");
+    let cfg = dir.path().join("ribo.toml");
+    std::fs::write(
+      &cfg,
+      r#"
+[plugins]
+enabled = true
+
+[[plugins.entries]]
+path = "plugin.wasm"
+"#,
+    )
+    .expect("write config");
+    let global = dir.path().join("global");
+    std::fs::create_dir_all(&global).expect("global dir");
+    let out = execute(
+      &SubCommand::Doctor { live: false },
+      Some(&cfg),
+      Some(&root),
+      Some(&global),
+    )
+    .expect("doctor");
+    assert!(out.contains("ribo trust add"), "缺少信任建议: {out}");
   }
 }

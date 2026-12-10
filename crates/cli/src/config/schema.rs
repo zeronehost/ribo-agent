@@ -612,12 +612,12 @@ adapter = "openai-chat"
 base_url = "https://real"
 api_key = "k"
 
-  [[providers.models]]
-  id = "m1"
-  context_window = 131072
+[[providers.models]]
+id = "m1"
+context_window = 131072
 
-  [[providers.models]]
-  id = "m2"
+[[providers.models]]
+id = "m2"
 
 [[providers]]
 provider_id = "q"
@@ -625,8 +625,8 @@ adapter = "openai-chat"
 base_url = "https://real"
 api_key = "k"
 
-  [[providers.models]]
-  id = "m"
+[[providers.models]]
+id = "m"
 "#
     .parse()
     .expect("parse");

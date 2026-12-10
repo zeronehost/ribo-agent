@@ -3,8 +3,21 @@
 > 本项目所有值得注意的变更都会记录在本文件中。
 > 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## \[0.0.8] — 2026-12-10
 
-## [0.0.7] — 2026-12-02
+### 新增（Added）
+
+- **`ribo doctor` 健康自检子命令**：新增一次性子命令，把启动前能静态判断的状况集中成一份报告，覆盖配置解析与来源、模型与 `[routing].default` 声明、凭证是否配置、fs 只读挂载、插件路径与代码信任、技能目录及 frontmatter、工作区可写性。报告分配置 / 凭证 / 工作区三段，逐项标 `[OK]` / `[WARN]` / `[FAIL]` / `[SKIP]` 并汇总计数；凭证只显示 provider 数量，路径收敛为工作区相对形式，不输出密钥。有 FAIL 仍以退出码 0 结束，保证一次看全问题，不作为 CI 门禁。装配层抽出 `doctor_skill_roots` 供 doctor 与正常装配共用同一套技能根解析，避免命令侧另写路径拼接造成诊断偏差。
+- **`--live` 最小连通探测**：显式开启后用默认模型发一次最小请求（5 秒超时、关闭重试），只报告可达性与耗时，不输出响应正文或请求头；mock 模式下无真实 provider 时标 `[SKIP]`，不伪造网络调用。探测复用装配期 gateway 构造路径，不另起 HTTP 客户端。
+- **CLI 使用文档补充**：`docs/src/cli.md` 增加 doctor 章节，说明命令形态、四种状态含义、`--live` 的代价与退出码取舍。
+
+### 安全修复（Security）
+
+- **升级 `serde_json` 至 1.0.157**：修复 RUSTSEC-2026-0649（`RawValue` 反序列化跳过 JSON 校验）、RUSTSEC-2026-0650（解析不可信输入可能栈溢出）、RUSTSEC-2026-0659（map 键中 `bool` 反序列化产生非 UTF-8 错误信息）。仅推进 lockfile 版本，workspace 版本约束 `"1"` 不变。
+- **升级 `wasmtime` 至 50.0.4**：修复 14 条安全公告，含 2 条 critical（RUSTSEC-2026-0634 / 0637，Cranelift 栈帧与跳转偏移溢出）、2 条 high（fuel 放大、批量内存操作缺 Spectre 防护）及其余 medium / low。维持 50.x minor 不变（51.x 仍为 rc 且要求更高 rust 版本），配套 cranelift 系列传递依赖同步至 0.137.4。
+- `cargo audit` 由 18 个漏洞降为 0；剩余 5 条为无法修复的提示（unsafe-libyaml 无维护版本、serde 系列与 pin-project-lite 被 yank），不计入漏洞数。
+
+## \[0.0.7] — 2026-12-02
 
 ### 新增（Added）
 
@@ -32,7 +45,7 @@
 
 - **长期记忆检索评分可能为负**：`FileMemoryStore` 检索打分公式的时间衰减项可独立超过关键词 / 标签 / 重要度三项之和——`importance` 低于 0.5 且无任何命中的记录，存续超过 30 天后评分为负（最低约 -0.1），违反评分非负的隐含约束，也会干扰 `min_score` 过滤语义。评分结果现钳制到 `0.0` 及以上；正常命中场景的评分与排序不受影响。
 
-## [0.0.6] — 2026-12-01
+## \[0.0.6] — 2026-12-01
 
 ### 变更（Changed）
 
@@ -42,7 +55,7 @@
 
 - **依赖安全升级**：wasmtime 升至 50.0.3、url 2.5.9、lru 0.18.5、rustls-webpki 0.103.17、webpki-root-certs 1.0.12，清除安全审计报出的 10 项漏洞。`unsafe-libyaml` 无修复版本，审计工作流中显式忽略并注明原因。
 
-## [0.0.5] — 2026-11-30
+## \[0.0.5] — 2026-11-30
 
 ### 新增（Added）
 
@@ -66,7 +79,7 @@
 - **v0 core ABI 全部代码**：删除 `wasm/abi.rs` 的线性内存打包指针与帧化返回、`pdk/src/runtime.rs` 的 guest 分配器、文本前缀错误协议，以及加载期的 v0 拒载头检查。非组件字节交给 `Component::new` 原生报错。
 - **PDK 的 `build_manifest`**：v0 JSON manifest 构造函数及其单测，组件模型下 manifest 由 WIT record 生成。
 
-## [v0.0.4] — 2026-11-27
+## \[v0.0.4] — 2026-11-27
 
 ### 新增（Added）
 
@@ -95,7 +108,7 @@
 
 - **TUI 未使用依赖**：移除 `once_cell` / `tracing-appender` / `ra-harness` 声明，同步清理 workspace 根中孤立的 `once_cell`。
 
-## [0.0.3] — 2026-11-26
+## \[0.0.3] — 2026-11-26
 
 ### 新增（Added）
 
@@ -108,14 +121,14 @@
 - 文档补充 TUI 界面截图、预编译下载说明与配置示例格式调整。
 - 过时的「配置探测缺失时回退 Mock 模式」说明从文档中移除，与 release 构建行为对齐。
 
-## [0.0.2] — 2026-11-25
+## \[0.0.2] — 2026-11-25
 
 ### 变更（Changed）
 
 - **Rust 工具链升级至 1.100.0**：新增 `rust-toolchain.toml` 锁定版本，CI 各工作流同步对齐。
 - **依赖版本锁定**：更新依赖版本并统一注释与文档中的冗余标记。
 
-## [0.0.1] — 2026-11-24
+## \[0.0.1] — 2026-11-24
 
 首个发布版本，完成 v3 架构核心链路。
 
@@ -123,7 +136,7 @@
 
 - **`ra-core`**：通用错误处理与对话消息模型（支持文本 / 工具调用 / 图片内容块）。
 - **`ra-provider`**：多模型提供方接入基础设施——OpenAI 兼容、Anthropic、OpenAI Responses 适配器，通用 SSE 解析骨架，脚本化 Mock 适配器；网关含并发准入、熔断、重试与降级路由。
-- **`ra-tools`**：工具调用框架与内置工具（calculator / echo / current_time / glob / grep / ls / read / write / edit）。
+- **`ra-tools`**：工具调用框架与内置工具（calculator / echo / current\_time / glob / grep / ls / read / write / edit）。
 - **`ra-agent`**：核心 Agent 运行时——主循环、会话管理、事件系统、steering / follow-up 队列、取消树。
 - **`ra-harness`**：会话容器与门面层（JSONL 持久化、上下文压缩、技能加载、系统提示组装）。
 - **`ra-cli` / `ra-tui`**：命令行交互层与终端界面；修复 agent 取消根永久闩锁缺陷；配置路径解析 API 与 `/?` 命令别名。
