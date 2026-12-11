@@ -9,6 +9,7 @@ pub mod config;
 pub mod context;
 pub mod instructions;
 pub mod memory;
+pub mod replay;
 pub mod session_provider;
 pub mod session_store;
 pub mod skills;
@@ -51,6 +52,11 @@ pub use self::memory::{
   MemoryCursor, MemoryExtractor, MemoryHit, MemoryKind, MemoryQuery,
   MemoryRecord, MemoryScope, MemoryStore, RuleExtractor, format_memory_section,
   memory_ordinal, memory_record_id, project_run, truncate_query,
+};
+pub use self::replay::{
+  CompactionDiff, Landmark, LandmarkView, ReplayEvent, ReplayTimeline,
+  RunSummary, TimelineDiagnostic, TimelineMessage, ToolCallView, build_events,
+  parse_timeline, truncate_chars,
 };
 pub use self::session_provider::PersistentSessionProvider;
 pub use self::session_store::{

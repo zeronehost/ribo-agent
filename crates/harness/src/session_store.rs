@@ -312,6 +312,7 @@ impl JsonlSessionStore {
     &self,
     key: &str,
     cache: &CompactionCache,
+    kept_message_ids: Option<&[String]>,
   ) -> RiboResult<()> {
     let encoded = SessionKeyCodec::encode(key)?;
     let path = self.root.join(format!("{encoded}.jsonl"));
@@ -330,6 +331,7 @@ impl JsonlSessionStore {
         model: &cache.summarizer_model,
         ts: cache.generated_at,
         summary_json: cache.summary_json.as_ref(),
+        kept_message_ids,
       },
     };
     let line = serde_json::to_string(&record).map_err(|err| {
@@ -867,6 +869,16 @@ impl JsonlSessionStore {
       );
     }
     Ok(replay)
+  }
+
+  /// 会话文件的磁盘路径（crates 内诊断模块使用；52 号回放按行解析）。
+  ///
+  /// # Errors
+  ///
+  /// 键编码失败 → `agent.session_create_failed`。
+  pub(crate) fn session_file_path(&self, key: &str) -> RiboResult<PathBuf> {
+    let encoded = SessionKeyCodec::encode(key)?;
+    Ok(self.root.join(format!("{encoded}.jsonl")))
   }
 
   /// 会话文件是否存在（IO 错误按不存在处理并告警）。
@@ -1525,6 +1537,12 @@ enum WriteBody<'a> {
     /// 旧程序读新记录按 serde 默认忽略未知字段，兼容已核实。
     #[serde(skip_serializing_if = "Option::is_none")]
     summary_json: Option<&'a serde_json::Value>,
+    /// 压缩时保留的近期消息节点 id（52 号新增可选字段）：压缩对比视图
+    /// 据此精确重建「当时送入模型的序列」。仅新会话（message 记录带
+    /// id）写入；旧会话传 `None`——不得对旧记录写出引用不存在 id 的
+    /// 字段（54 号 §7 同口径）。`None` 时不写入，读取兼容同 `summary_json`。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    kept_message_ids: Option<&'a [String]>,
   },
   /// 命名快照记录（44 号）：给节点起名字的标签，不进转录。
   /// 旧程序遇到该类型按 `UnknownRecordType` 诊断跳过，不中断回放。
@@ -1550,6 +1568,9 @@ struct CompactionRecord {
   ts: i64,
   /// 结构化摘要原始 JSON；旧记录无此字段时为 `None`。
   summary_json: Option<serde_json::Value>,
+  // `kept_message_ids`（52 号可选字段）不由本结构读出：回放模块
+  // 自行按行解析原始 JSON（含摘要全文与保留集），这里只消费缓存
+  // 恢复所需的四字段 + summary_json。
 }
 
 /// 读侧兜底快照载荷：与 `WriteBody::Partial` 字段一一对应。
@@ -1775,7 +1796,7 @@ mod tests {
       generated_at: 999,
       summary_json: None,
     };
-    store.append_compaction("s1", &cache).await.unwrap();
+    store.append_compaction("s1", &cache, None).await.unwrap();
 
     // 记录在原消息之后
     let file = dir.join("s1.jsonl");
@@ -1806,7 +1827,7 @@ mod tests {
       generated_at: 2,
       summary_json: None,
     };
-    store.append_compaction("solo", &cache).await.unwrap();
+    store.append_compaction("solo", &cache, None).await.unwrap();
 
     let content = std::fs::read_to_string(dir.join("solo.jsonl")).unwrap();
     let meta_count = content

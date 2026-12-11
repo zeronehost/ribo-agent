@@ -456,7 +456,10 @@ impl Compactor {
         }
         drop(state);
 
-        // 写摘要旁路记录（失败只告警，不影响产出）；结构化 JSON 随记录落盘
+        // 写摘要旁路记录（失败只告警，不影响产出）；结构化 JSON 随记录落盘。
+        // 保留集随记录写入（52 号）：压缩对比视图据此精确重建当时送入
+        // 模型的序列；拿不到 id（旧会话 / 无 store）时为 `None` → 视图
+        // 标注 approximate。
         self
           .write_compaction_record(
             session_key,
@@ -464,6 +467,7 @@ impl Compactor {
             checkpoint,
             summarizer_model.as_str(),
             Some(&value),
+            recent,
           )
           .await;
 
@@ -614,6 +618,8 @@ impl Compactor {
   ///
   /// `summary_json` 是结构化摘要原始 JSON（41 号可选字段）；`None`
   /// 时不写入该字段（保持旧记录形态，两侧兼容已核实）。
+  /// `recent` 是本次压缩保留的近期消息：其节点 id（52 号可选字段
+  /// `kept_message_ids`）在能定位时随记录写入，否则不写。
   async fn write_compaction_record(
     &self,
     key: &str,
@@ -621,10 +627,12 @@ impl Compactor {
     checkpoint: u64,
     summarizer_model: &str,
     summary_json: Option<&serde_json::Value>,
+    recent: &[Message],
   ) {
     let Some(store) = &self.store else {
       return;
     };
+    let kept_message_ids = self.kept_message_ids(key, recent).await;
     let cache = CompactionCache {
       last_summary: summary.to_string(),
       checkpoint_fingerprint: checkpoint,
@@ -632,13 +640,76 @@ impl Compactor {
       generated_at: ra_core::utils::time::now_ms(),
       summary_json: summary_json.cloned(),
     };
-    if let Err(err) = store.append_compaction(key, &cache).await {
+    if let Err(err) = store
+      .append_compaction(key, &cache, kept_message_ids.as_deref())
+      .await
+    {
       tracing::warn!(
         session_key = %key,
         error = %err,
         "append compaction record failed"
       );
     }
+  }
+
+  /// 计算保留集的节点 id（52 号 `kept_message_ids` 的写入来源）。
+  ///
+  /// 活跃叶 = 最后一条 message 记录，沿 `parent_id` 回溯构建叶路径；
+  /// 保留集（`recent`）必须与叶路径尾部逐条一致才做位置映射——
+  /// 上下文消息来自该叶路径的转录，正常流程恒一致；不一致（边界
+  /// 场景）返回 `None`，视图退化为 approximate 重建，不写错误 id。
+  /// 旧会话（记录无 id，按行号合成 `legacy-*`）一律不写：不得对旧
+  /// 记录写出引用不存在 id 的字段（54 号 §7 同口径）。
+  async fn kept_message_ids(
+    &self,
+    key: &str,
+    recent: &[Message],
+  ) -> Option<Vec<String>> {
+    let store = self.store.as_ref()?;
+    if recent.is_empty() {
+      return None;
+    }
+    let nodes = store.list_nodes(key).await.ok()?;
+    if nodes.is_empty() {
+      return None;
+    }
+    let by_index: HashMap<&str, usize> = nodes
+      .iter()
+      .enumerate()
+      .map(|(index, node)| (node.id.as_str(), index))
+      .collect();
+    // 叶路径回溯：parent 解析与 collect_replay 同语义——null / 缺失
+    // = 线性尾部（文件序前一条），显式 id = 分支挂接。
+    let mut path: Vec<&crate::session_store::MessageNode> = Vec::new();
+    let mut cursor = Some(nodes.len() - 1);
+    while let Some(index) = cursor {
+      let node = &nodes[index];
+      path.push(node);
+      cursor = match &node.parent_id {
+        Some(parent) => by_index.get(parent.as_str()).copied(),
+        None => {
+          if index > 0 {
+            Some(index - 1)
+          } else {
+            None
+          }
+        }
+      };
+    }
+    path.reverse();
+    if path.iter().any(|node| node.id.starts_with("legacy-")) {
+      return None;
+    }
+    if path.len() < recent.len() {
+      return None;
+    }
+    let start = path.len() - recent.len();
+    for (node, message) in path[start..].iter().zip(recent.iter()) {
+      if &node.message != message {
+        return None;
+      }
+    }
+    Some(path[start..].iter().map(|node| node.id.clone()).collect())
   }
 
   /// 摘要失败 / 无模型路径的状态更新（不覆盖好缓存的 last_summary）。
@@ -2316,5 +2387,61 @@ mod tests {
         .await
         .is_err()
     );
+  }
+
+  /// 场景：`kept_message_ids` 计算（52 号）——保留集与叶路径尾部
+  /// 逐条对齐时做位置映射取 id；不对齐返回 `None`；旧会话（记录无
+  /// id）一律不写。
+  #[tokio::test]
+  async fn kept_message_ids_maps_leaf_path_tail() {
+    use crate::session_store::{JsonlSessionStore, SessionKeyCodec};
+
+    let (gateway, model) = make_gateway_and_model(vec![], 64);
+    let dir =
+      crate::test_util::test_dir("kept_message_ids_maps_leaf_path_tail");
+    let store = Arc::new(JsonlSessionStore::new(dir));
+    let compactor = Compactor::new(gateway, model).with_store(store.clone());
+    store
+      .append("s1", "r1", &[user("u1"), assistant("a1")])
+      .await
+      .unwrap();
+    store.append("s1", "r2", &[user("u2")]).await.unwrap();
+
+    let nodes = store.list_nodes("s1").await.unwrap();
+    // recent = 叶路径尾部两条（a1、u2）→ 位置映射取 id
+    let recent = vec![nodes[1].message.clone(), nodes[2].message.clone()];
+    let ids = compactor.kept_message_ids("s1", &recent).await.unwrap();
+    assert_eq!(ids, vec![nodes[1].id.clone(), nodes[2].id.clone()]);
+
+    // 尾部不对齐（消息不在叶路径尾部）→ None，视图退化为 approximate
+    let misaligned = vec![user("u1")];
+    assert!(
+      compactor
+        .kept_message_ids("s1", &misaligned)
+        .await
+        .is_none()
+    );
+
+    // 旧会话（message 记录无 id）→ None，不写出引用不存在 id 的字段
+    let legacy_dir =
+      crate::test_util::test_dir("kept_message_ids_legacy_skips");
+    let path = legacy_dir
+      .join(format!("{}.jsonl", SessionKeyCodec::encode("ls").unwrap()));
+    std::fs::create_dir_all(&legacy_dir).unwrap();
+    std::fs::write(
+      &path,
+      concat!(
+        r#"{"type":"message","ts":1,"run_id":"r1","message":{"role":"user","content":"old","timestamp":0}}"#,
+        "\n",
+      ),
+    )
+    .unwrap();
+    let (gateway, model) = make_gateway_and_model(vec![], 64);
+    let store2 = Arc::new(JsonlSessionStore::new(legacy_dir));
+    let compactor2 = Compactor::new(gateway, model).with_store(store2.clone());
+    let nodes2 = store2.list_nodes("ls").await.unwrap();
+    let recent2: Vec<Message> =
+      nodes2.iter().map(|node| node.message.clone()).collect();
+    assert!(compactor2.kept_message_ids("ls", &recent2).await.is_none());
   }
 }
