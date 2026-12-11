@@ -5,6 +5,7 @@ use ra_core::error::RiboResult;
 use super::{build_params, sse};
 use crate::{
   adapters::common::ProviderCore,
+  compat::CompatConfig,
   ids::ProviderId,
   model::Model,
   options::ProviderOptions,
@@ -20,6 +21,8 @@ use crate::{
 pub struct OpenAiResponsesAdapter {
   /// 适配器公共骨架：身份、模型目录、HTTP 客户端与鉴权密钥。
   core: ProviderCore,
+  /// per-provider 兼容开关：输出上限字段换名与 strict 语义。
+  compat: CompatConfig,
 }
 
 impl OpenAiResponsesAdapter {
@@ -56,7 +59,16 @@ impl OpenAiResponsesAdapter {
   ) -> Self {
     Self {
       core: ProviderCore::new(id, models, http, api_key),
+      compat: CompatConfig::default(),
     }
+  }
+
+  /// 覆盖兼容开关。responses 侧生效项：`max_tokens_field`
+  /// 的换名规则（显式 `max_tokens` 等均映射为 `max_output_tokens`）
+  /// 与 `supports_strict_mode`（`text.format` 的 strict 键省略）。
+  pub fn with_compat(mut self, compat: CompatConfig) -> Self {
+    self.compat = compat;
+    self
   }
 }
 
@@ -88,7 +100,7 @@ impl Provider for OpenAiResponsesAdapter {
     // 构造请求（PreStream）
     let endpoint =
       format!("{}/responses", model.base_url.trim_end_matches('/'));
-    let body = build_params::build(model, context, options);
+    let body = build_params::build(model, context, options, &self.compat);
 
     // 发送并等待响应头（PreStream，受 timeout 约束）
     let response = self

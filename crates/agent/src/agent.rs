@@ -16,6 +16,7 @@ use crate::{
   events::AgentEvent,
   traits::{Agent, AgentEmitter, SessionProvider, user_text_message},
   types::{CheckpointSink, LoopConfig, LoopDeps, RunAttribution},
+  usage::{BudgetConfig, UsageSnapshot},
 };
 
 /// 默认 Agent 实现：组装 Gateway + ToolProvider + ContextProvider +
@@ -26,9 +27,10 @@ pub struct BaseAgent {
   emitter: BroadcastEmitter,
   /// 单回合最大迭代轮数（由配置注入，默认取 LoopConfig::DEFAULT_MAX_ITERATIONS）。
   max_iterations: usize,
-  /// 软阈值 checkpoint 兜底（28 号 §4.3 Phase 3）；由装配层注入，
-  /// `None` = 关闭（默认）。
+  /// 软阈值 checkpoint 兜底；由装配层注入，`None` = 关闭（默认）。
   checkpoint: Option<CheckpointSink>,
+  /// 预算限额；由装配层从 `[budget]` 注入，默认不限额。
+  budget: BudgetConfig,
 }
 
 impl BaseAgent {
@@ -41,6 +43,7 @@ impl BaseAgent {
       emitter,
       max_iterations: LoopConfig::DEFAULT_MAX_ITERATIONS,
       checkpoint: None,
+      budget: BudgetConfig::default(),
     }
   }
 
@@ -61,9 +64,29 @@ impl BaseAgent {
     self
   }
 
+  /// 注入预算限额（builder 风格，消费并返回自身）。
+  ///
+  /// 由装配层从 `[budget]` 段构造；未调用时全 0 = 不限额。
+  pub fn with_budget(mut self, budget: BudgetConfig) -> Self {
+    self.budget = budget;
+    self
+  }
+
+  /// 读取会话用量快照（`/usage` 等展示入口）；会话不存在返回 `None`。
+  pub async fn usage_snapshot(
+    &self,
+    session_key: &str,
+  ) -> Option<UsageSnapshot> {
+    self
+      .sessions
+      .get(session_key)
+      .await
+      .map(|session| session.usage().snapshot())
+  }
+
   /// 提交一批消息并驱动循环跑完，返回本次新增消息。
   ///
-  /// `attribution` 由调用方生成（28 号 §4.2 Phase 2）：`run_id` 进入
+  /// `attribution` 由调用方生成：`run_id` 进入
   /// 循环 tracing 与 JSONL 记录；失败路径循环把产出移入归集器，调用方
   /// 据此精确补写落盘。
   ///
@@ -81,7 +104,8 @@ impl BaseAgent {
 
     let config = LoopConfig::for_session(&session)
       .with_attribution(attribution)
-      .with_max_iterations(self.max_iterations);
+      .with_max_iterations(self.max_iterations)
+      .with_budget(self.budget.clone());
     let config = match self.checkpoint.clone() {
       Some(sink) => config.with_checkpoint(sink),
       None => config,
@@ -112,7 +136,8 @@ impl BaseAgent {
       .ok_or_else(|| session_not_found(session_key))?;
     let config = LoopConfig::for_session(&session)
       .with_attribution(attribution)
-      .with_max_iterations(self.max_iterations);
+      .with_max_iterations(self.max_iterations)
+      .with_budget(self.budget.clone());
     let config = match self.checkpoint.clone() {
       Some(sink) => config.with_checkpoint(sink),
       None => config,

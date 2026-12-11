@@ -23,6 +23,14 @@ pub enum Command {
   Status,
   /// `/history [n]`：最近 n 条历史记录（默认 10）。
   History(usize),
+  /// `/snapshot <name>`：给当前会话末尾打命名快照标签。
+  Snapshot(String),
+  /// `/snapshots`：列出命名快照。
+  Snapshots,
+  /// `/rollback <name|node-id>`：回滚到目标节点，旧分支保留。
+  Rollback(String),
+  /// `/usage`：三维用量聚合快照。
+  Usage,
   /// `/exit` / `/quit`：退出。
   Exit,
 }
@@ -97,6 +105,34 @@ pub const COMMANDS: &[CommandMeta] = &[
     target: Target::CliOnly,
   },
   CommandMeta {
+    name: "/snapshot",
+    aliases: &[],
+    args: "<name>",
+    description: "给当前会话末尾打命名快照",
+    target: Target::CliOnly,
+  },
+  CommandMeta {
+    name: "/snapshots",
+    aliases: &[],
+    args: "",
+    description: "列出命名快照",
+    target: Target::CliOnly,
+  },
+  CommandMeta {
+    name: "/rollback",
+    aliases: &[],
+    args: "<name|node-id>",
+    description: "回滚到快照或节点（旧分支保留）",
+    target: Target::CliOnly,
+  },
+  CommandMeta {
+    name: "/usage",
+    aliases: &[],
+    args: "",
+    description: "会话用量聚合（总量/模型/工具）",
+    target: Target::CliOnly,
+  },
+  CommandMeta {
     name: "/exit",
     aliases: &["/quit"],
     args: "",
@@ -148,6 +184,15 @@ pub fn parse_line(line: &str) -> Result<Command, ParseError> {
       Err(_) if rest.is_empty() => Ok(Command::History(10)),
       Err(_) => Err(ParseError::BadArgs(format!("`{rest}` 不是非负整数"))),
     },
+    // 快照名含空格时 rest 保留整段（首个空格后全部内容）
+    "/snapshot" if !rest.is_empty() => Ok(Command::Snapshot(rest.to_string())),
+    "/snapshot" => Err(ParseError::BadArgs("用法：/snapshot <name>".into())),
+    "/snapshots" => Ok(Command::Snapshots),
+    "/rollback" if !rest.is_empty() => Ok(Command::Rollback(rest.to_string())),
+    "/rollback" => {
+      Err(ParseError::BadArgs("用法：/rollback <name|node-id>".into()))
+    }
+    "/usage" => Ok(Command::Usage),
     "/exit" | "/quit" => Ok(Command::Exit),
     other => Err(ParseError::UnknownCommand(other.to_string())),
   }
@@ -159,8 +204,8 @@ mod tests {
 
   /// 场景：全部命令解析（CMD-01）。
   ///
-  /// 预期：9 命令含参数形态、非命令行直通 Chat、未知命令报错、
-  /// /history 缺省与非法参数分支。
+  /// 预期：13 命令含参数形态、非命令行直通 Chat、未知命令报错、
+  /// /history 缺省与非法参数分支、/snapshot 与 /rollback 缺参分支。
   #[test]
   fn parse_line_parses_all_commands() {
     // 非命令行 → Chat（trim）
@@ -176,6 +221,7 @@ mod tests {
     assert_eq!(parse_line("/skills"), Ok(Command::Skills));
     assert_eq!(parse_line("/sessions"), Ok(Command::Sessions(None)));
     assert_eq!(parse_line("/status"), Ok(Command::Status));
+    assert_eq!(parse_line("/usage"), Ok(Command::Usage));
     assert_eq!(parse_line("/quit"), Ok(Command::Exit));
     assert_eq!(parse_line("/exit"), Ok(Command::Exit));
     // /sessions：带参切换/新建（合并原 /new）
@@ -193,6 +239,30 @@ mod tests {
     assert_eq!(parse_line("/history 3"), Ok(Command::History(3)));
     assert!(matches!(
       parse_line("/history abc"),
+      Err(ParseError::BadArgs(_))
+    ));
+    // /snapshot：带参（含空格整段作名）、缺参报错
+    assert_eq!(
+      parse_line("/snapshot before-edit"),
+      Ok(Command::Snapshot("before-edit".into()))
+    );
+    assert_eq!(
+      parse_line("/snapshot my point"),
+      Ok(Command::Snapshot("my point".into()))
+    );
+    assert!(matches!(
+      parse_line("/snapshot"),
+      Err(ParseError::BadArgs(_))
+    ));
+    // /snapshots：无参列出
+    assert_eq!(parse_line("/snapshots"), Ok(Command::Snapshots));
+    // /rollback：带参、缺参报错
+    assert_eq!(
+      parse_line("/rollback m1234a-1"),
+      Ok(Command::Rollback("m1234a-1".into()))
+    );
+    assert!(matches!(
+      parse_line("/rollback"),
       Err(ParseError::BadArgs(_))
     ));
     // 未知命令不进入回合

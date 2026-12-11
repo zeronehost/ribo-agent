@@ -4,15 +4,16 @@
 //! OpenAI 兼容的 JSON 请求体：
 //!
 //! 1. 先写入系统提示（存在文本时），再按序追加历史消息；
-//! 2. 固定开启流式输出，并要求服务端在末尾附带 usage 统计；
+//! 2. 固定开启流式输出，并按兼容开关决定是否要求末尾 usage 统计；
 //! 3. 采样参数、输出上限与工具声明仅在调用方显式提供时写入，
-//!    避免用默认值覆盖提供方自身的默认行为。
+//!    避免用默认值覆盖提供方自身的默认行为；输出上限字段名受
+//!    兼容开关 [`CompatConfig::max_tokens_field`] 控制。
 
 use ra_core::message::{Content, Message, ToolChoice, ToolSchema, UserContent};
 
 use crate::{
-  adapters::common::join_text, context::Context, model::Model,
-  options::StreamOptions,
+  adapters::common::join_text, compat::CompatConfig, context::Context,
+  model::Model, options::StreamOptions,
 };
 
 /// 构造一次 OpenAI 流式请求的 JSON 请求体。
@@ -21,7 +22,8 @@ use crate::{
 ///
 /// - `model`：本次调用的模型元信息（取其中 `id` 作为模型名）；
 /// - `context`：系统提示、历史消息与工具声明；
-/// - `options`：采样参数与输出上限等可选覆盖项。
+/// - `options`：采样参数与输出上限等可选覆盖项；
+/// - `compat`：per-provider 兼容开关。
 ///
 /// # 返回
 ///
@@ -30,6 +32,7 @@ pub(super) fn build(
   model: &Model,
   context: &Context,
   options: &StreamOptions,
+  compat: &CompatConfig,
 ) -> serde_json::Value {
   // 消息序列
   // 预留 1 个位置给系统提示，减少扩容。
@@ -40,13 +43,17 @@ pub(super) fn build(
   }
 
   // 必填字段
-  // 始终开启流式输出，并要求服务端在最后一个 chunk 中附带 usage。
+  // 始终开启流式输出；usage 尾帧按兼容开关下发——不少内网网关
+  // 不认 stream_options 直接 400，`supports_usage_in_streaming`
+  // = false 时省略该字段，usage 缺失由 SSE 解析兜底取 0。
   let mut body = serde_json::json!({
     "model": model.id.as_str(),
     "messages": messages,
     "stream": true,
-    "stream_options": { "include_usage": true }
   });
+  if compat.supports_usage_in_streaming {
+    body["stream_options"] = serde_json::json!({ "include_usage": true });
+  }
 
   // 采样参数（仅在显式提供时写入）
   if let Some(t) = options.sampling.temperature {
@@ -61,19 +68,38 @@ pub(super) fn build(
   if let Some(seed) = options.sampling.seed {
     body["seed"] = serde_json::json!(seed);
   }
+  // 输出上限：字段名受兼容开关控制（auto = max_tokens；显式值覆盖
+  // 字段名；none = 不下发）。仅在 options.max_tokens 时写入。
   if let Some(max_tokens) = options.max_tokens {
-    body["max_tokens"] = serde_json::json!(max_tokens);
+    use crate::compat::MaxTokensField as Mtf;
+    match compat.max_tokens_field {
+      Mtf::None => {}
+      Mtf::Auto | Mtf::MaxTokens => {
+        body["max_tokens"] = serde_json::json!(max_tokens);
+      }
+      Mtf::MaxCompletionTokens => {
+        body["max_completion_tokens"] = serde_json::json!(max_tokens);
+      }
+      Mtf::MaxOutputTokens => {
+        body["max_output_tokens"] = serde_json::json!(max_tokens);
+      }
+    }
   }
 
   // 结构化输出约束（仅在显式声明 schema 时下发）
+  // strict 语义按兼容开关：supports_strict_mode = false 时省略
+  // strict 键（schema 约束仍下发，靠 structured_call 本地校验兜底）。
   if let Some(format) = options.response_format.as_ref() {
+    let mut json_schema = serde_json::json!({
+      "name": "response",
+      "schema": format.schema,
+    });
+    if compat.supports_strict_mode {
+      json_schema["strict"] = serde_json::json!(format.strict);
+    }
     body["response_format"] = serde_json::json!({
       "type": "json_schema",
-      "json_schema": {
-        "name": "response",
-        "schema": format.schema,
-        "strict": format.strict
-      }
+      "json_schema": json_schema
     });
   }
 
@@ -199,6 +225,7 @@ mod tests {
 
   use super::*;
   use crate::{
+    compat::{CompatConfig, MaxTokensField},
     ids::{ModelId, ProviderId},
     options::SamplingOptions,
   };
@@ -286,7 +313,7 @@ mod tests {
       ..StreamOptions::default()
     };
 
-    let body = build(&model, &context, &options);
+    let body = build(&model, &context, &options, &CompatConfig::default());
 
     // 基础字段
     assert_eq!(body["model"], "m1");
@@ -376,7 +403,12 @@ mod tests {
       tool_choice: ToolChoice::Auto,
     };
 
-    let body = build(&model, &context, &StreamOptions::default());
+    let body = build(
+      &model,
+      &context,
+      &StreamOptions::default(),
+      &CompatConfig::default(),
+    );
 
     assert!(body.get("temperature").is_none());
     assert!(body.get("top_p").is_none());
@@ -409,7 +441,12 @@ mod tests {
       ..Context::default()
     };
 
-    let body = build(&model, &context, &StreamOptions::default());
+    let body = build(
+      &model,
+      &context,
+      &StreamOptions::default(),
+      &CompatConfig::default(),
+    );
 
     let messages = body["messages"].as_array().expect("messages 应为数组");
     assert_eq!(messages.len(), 1);
@@ -430,7 +467,7 @@ mod tests {
       }),
       ..StreamOptions::default()
     };
-    let body = build(&model, &context, &with_format);
+    let body = build(&model, &context, &with_format, &CompatConfig::default());
     assert_eq!(
       body["response_format"],
       serde_json::json!({
@@ -443,7 +480,12 @@ mod tests {
       })
     );
 
-    let body = build(&model, &context, &StreamOptions::default());
+    let body = build(
+      &model,
+      &context,
+      &StreamOptions::default(),
+      &CompatConfig::default(),
+    );
     assert!(body.get("response_format").is_none());
   }
 
@@ -473,8 +515,127 @@ mod tests {
           ..context.clone()
         },
         &StreamOptions::default(),
+        &CompatConfig::default(),
       );
       assert_eq!(body["tool_choice"], expected);
     }
+  }
+
+  // 兼容开关
+
+  /// 构造开关集合（显式指定三个字段）。
+  fn compat(usage: bool, field: MaxTokensField, strict: bool) -> CompatConfig {
+    CompatConfig {
+      supports_usage_in_streaming: usage,
+      max_tokens_field: field,
+      supports_strict_mode: strict,
+    }
+  }
+
+  /// 场景：`supports_usage_in_streaming = false` → 请求体无
+  /// `stream_options`（内网网关不认该字段直接 400 的痛点）。
+  #[test]
+  fn stream_options_omitted_when_usage_disabled() {
+    let model = test_model();
+    let context = Context::default();
+    let body = build(
+      &model,
+      &context,
+      &StreamOptions::default(),
+      &compat(false, MaxTokensField::Auto, true),
+    );
+    assert!(body.get("stream_options").is_none());
+    assert_eq!(body["stream"], true);
+  }
+
+  /// 场景：输出上限字段名覆盖（显式 `max_completion_tokens`）与
+  /// `none`（不下发）。
+  #[test]
+  fn max_tokens_field_overrides() {
+    let model = test_model();
+    let context = Context::default();
+    let options = StreamOptions {
+      max_tokens: Some(128),
+      ..StreamOptions::default()
+    };
+
+    let body = build(
+      &model,
+      &context,
+      &options,
+      &compat(true, MaxTokensField::MaxCompletionTokens, true),
+    );
+    assert_eq!(body["max_completion_tokens"], 128);
+    assert!(body.get("max_tokens").is_none());
+
+    let body = build(
+      &model,
+      &context,
+      &options,
+      &compat(true, MaxTokensField::None, true),
+    );
+    assert!(body.get("max_tokens").is_none());
+    assert!(body.get("max_completion_tokens").is_none());
+
+    // 显式 max_output_tokens 同样按字段名下发（chat 侧"显式值覆盖"）
+    let body = build(
+      &model,
+      &context,
+      &options,
+      &compat(true, MaxTokensField::MaxOutputTokens, true),
+    );
+    assert_eq!(body["max_output_tokens"], 128);
+  }
+
+  /// 场景：`supports_strict_mode = false` → `response_format` 仍下发
+  ///（schema 约束保留），但 strict 键省略。
+  #[test]
+  fn strict_omitted_when_disabled() {
+    let model = test_model();
+    let context = Context::default();
+    let options = StreamOptions {
+      response_format: Some(crate::options::ResponseFormat {
+        schema: serde_json::json!({"type": "object"}),
+        strict: true,
+      }),
+      ..StreamOptions::default()
+    };
+
+    let body = build(
+      &model,
+      &context,
+      &options,
+      &compat(true, MaxTokensField::Auto, false),
+    );
+    let json_schema = &body["response_format"]["json_schema"];
+    assert!(
+      json_schema.get("strict").is_none(),
+      "strict 键应省略: {json_schema}"
+    );
+    assert_eq!(json_schema["schema"], serde_json::json!({"type": "object"}));
+  }
+
+  /// 场景：缺省 compat（`CompatConfig::default()`）的请求体与引入
+  /// 兼容开关前逐字段一致——防漂移核心断言。
+  #[test]
+  fn compat_defaults_preserve_behavior() {
+    let model = test_model();
+    let options = StreamOptions {
+      max_tokens: Some(64),
+      response_format: Some(crate::options::ResponseFormat {
+        schema: serde_json::json!({"type": "object"}),
+        strict: true,
+      }),
+      ..StreamOptions::default()
+    };
+    let context = Context {
+      system_prompt: vec![text("sys")],
+      ..Context::default()
+    };
+
+    let body = build(&model, &context, &options, &CompatConfig::default());
+    assert_eq!(body["stream_options"]["include_usage"], true);
+    assert_eq!(body["max_tokens"], 64);
+    assert_eq!(body["response_format"]["json_schema"]["strict"], true);
   }
 }

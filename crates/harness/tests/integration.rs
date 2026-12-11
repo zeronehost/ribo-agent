@@ -4,7 +4,10 @@ use std::sync::Arc;
 
 use ra_agent::{
   agent::BaseAgent,
-  traits::{PassthroughContextProvider, ToolProvider, user_text_message},
+  traits::{
+    PassthroughContextProvider, SessionProvider, ToolProvider,
+    user_text_message,
+  },
   types::{CheckpointPolicy, LoopDeps},
 };
 use ra_core::{
@@ -137,7 +140,7 @@ fn build_harness_full(
   (Harness::new(agent, provider.clone(), store), provider)
 }
 
-/// 自定义软阈值 checkpoint 策略的构造器（28 号 §4.3 Phase 3）。
+/// 自定义软阈值 checkpoint 策略的构造器。
 fn build_harness_with_checkpoint(
   store: Arc<JsonlSessionStore>,
   steps: Vec<MockStep>,
@@ -297,7 +300,7 @@ async fn max_iterations_output_persists_and_can_continue() {
   let replayed = harness2.session_messages("s1").await.unwrap();
   assert_eq!(replayed.len(), 3, "超限产出应在重启后回放保留");
 
-  // 错误路径补写记录携带统一 run_id（28 号 §4.2 Phase 2）：归集器
+  // 错误路径补写记录携带统一 run_id：归集器
   // 补写与本回合绑定，日志、记录可互相关联
   let file = config.sessions_dir().join("s1.jsonl");
   let content = std::fs::read_to_string(file).unwrap();
@@ -371,7 +374,7 @@ impl ToolProvider for GatedTools {
   }
 }
 
-/// `session_busy` 错误路径短路：被重入门禁拒绝的调用不落盘（28 号 §4.2）。
+/// `session_busy` 错误路径短路：被重入门禁拒绝的调用不落盘。
 ///
 /// 场景：A 在工具执行处挂起（持有运行权）→ B prompt 被 CAS 拒绝返回
 /// `agent.session_busy` → 此前 B 的差量补写会把 A 已写回内存的产出误
@@ -438,7 +441,7 @@ async fn session_busy_error_path_does_not_persist_concurrent_output() {
   assert_eq!(message_records, 4);
 }
 
-/// 软阈值 checkpoint（28 号 §4.3 Phase 3）：极小阈值触发 `partial` 快照，
+/// 软阈值 checkpoint：极小阈值触发 `partial` 快照，
 /// 回合正常闭合后回放忽略快照、无重复。
 ///
 /// 场景：max_bytes=1 → 第二轮轮首触发 persist_partial（写「截至当时的
@@ -482,7 +485,7 @@ async fn checkpoint_partial_written_and_closed_run_replays_clean() {
   assert_eq!(replayed.len(), 4);
 }
 
-/// 中断恢复（28 号 §4.5）：回合内已写 partial、尚未落盘 message 即
+/// 中断恢复：回合内已写 partial、尚未落盘 message 即
 /// 「进程死亡」→ 重启以快照恢复，并记 `InterruptedRunRecovered` 诊断。
 ///
 /// 场景：跑一回合触发 partial 后，手工删除文件中的 message 与 run_end
@@ -594,7 +597,7 @@ async fn branch_prompt_switches_active_leaf_and_keeps_old_leaf() {
   assert_eq!(leaves.len(), 2, "first-answer 与 branch-answer 均为叶");
 }
 
-/// 33 号 F2：回合闭合后后台投影，规则提取的记忆可被跨会话检索。
+/// 回合闭合后后台投影，规则提取的记忆可被跨会话检索。
 #[tokio::test]
 async fn run_end_triggers_background_memory_projection() {
   let dir = test_dir("run_end_triggers_background_memory_projection");
@@ -647,7 +650,7 @@ async fn run_end_triggers_background_memory_projection() {
   assert_eq!(hits[0].record.source_run_id, cursor.run_id);
 }
 
-/// 33 号 F2：memory 未装配时回合落盘照常，且不会触发投影。
+/// memory 未装配时回合落盘照常，且不会触发投影。
 #[tokio::test]
 async fn memory_disabled_does_not_project() {
   let dir = test_dir("memory_disabled_does_not_project");
@@ -658,4 +661,370 @@ async fn memory_disabled_does_not_project() {
 
   let memory = FileMemoryStore::new(dir.join("memory")).expect("memory store");
   assert!(memory.last_projected("s1").await.expect("cursor").is_none());
+}
+
+// ============ 会话快照 / 回滚与分支摘要 ============
+
+use ra_harness::Compactor;
+use ra_provider::context::Context;
+
+/// 构造合规的结构化摘要 JSON 文本（分支摘要 mock 输出）。
+fn branch_summary_json(goal: &str) -> String {
+  serde_json::json!({
+    "goal": goal,
+    "constraints": [],
+    "progress": {"done": [], "in_progress": [], "blocked": []},
+    "key_decisions": [],
+    "next_steps": [],
+    "critical_context": []
+  })
+  .to_string()
+}
+
+/// 动态分支摘要步骤：捕获摘要输入的消息条数并返回合规 JSON。
+fn branch_summary_step(capture: Arc<std::sync::Mutex<Vec<usize>>>) -> MockStep {
+  MockStep::Complete(Arc::new(move |ctx: &Context| {
+    capture
+      .lock()
+      .expect("capture lock")
+      .push(ctx.message.len());
+    let mut msg = AssistantMessage::empty("mock", "mock-model", 0);
+    msg.content = vec![Content::Text(TextContent {
+      content: branch_summary_json("abandoned branch"),
+      signature: None,
+    })];
+    msg.stop_reason = StopReason::Stop;
+    (StopReason::Stop, msg)
+  }))
+}
+
+/// 带分支摘要压缩器的 Harness（摘要走独立 mock 网关，主回合步骤另配）。
+fn build_harness_with_branch_summary(
+  store: Arc<JsonlSessionStore>,
+  steps: Vec<MockStep>,
+  summary_steps: Vec<MockStep>,
+) -> Harness {
+  let (harness, _provider) = build_harness(store.clone(), steps);
+  let provider_id = ProviderId::parse("mock").expect("mock 提供方 ID 合法");
+  let model = Model::new(
+    provider_id,
+    ModelId::parse("mock-model").expect("mock 模型 ID 合法"),
+    "Mock Model",
+    "http://localhost",
+  )
+  .with_context_window(8192)
+  .with_max_tokens(1024);
+  let compactor = Arc::new(Compactor::new(mock_gateway(summary_steps), model));
+  harness.with_compactor(
+    compactor,
+    Some(ModelId::parse("mock-model").expect("mock 模型 ID 合法")),
+  )
+}
+
+/// fork → 修改 → 回滚 → 重启后复现同一段会话（核心场景）。
+///
+/// 场景：u1 → a1（打快照 old-tip）→ 从 u1 分支 u2 → b1 → 回滚 old-tip。
+/// 预期：分叉段（u2 + b1）被摘要，摘要消息挂到 a1 并成为活跃叶；
+/// 重启回放 = u1 + a1 + 摘要消息；未装配压缩器时降级占位文本。
+#[tokio::test]
+async fn rollback_replays_same_view() {
+  let dir = test_dir("rollback_replays_same_view");
+  let config = HarnessConfig::new(dir.clone());
+  let store = Arc::new(JsonlSessionStore::new(config.sessions_dir()));
+
+  let (harness, _provider) = build_harness(
+    store.clone(),
+    vec![stop_step("first-answer"), stop_step("branch-answer")],
+  );
+  harness.prompt("s1", "u1").await.unwrap();
+  let nodes = harness.session_nodes("s1").await.unwrap();
+  let fork = nodes[0].id.clone();
+  harness.session_snapshot("s1", "old-tip").await.unwrap();
+
+  // 从 u1 分支：u2 + branch-answer
+  harness
+    .prompt_messages_from("s1", Some(&fork), vec![user_text_message("u2")])
+    .await
+    .unwrap();
+
+  // 回滚到快照 old-tip（a1 节点）：分叉段 2 条
+  let outcome = harness.rollback("s1", "old-tip").await.unwrap();
+  assert_eq!(outcome.target_node_id, nodes[1].id);
+  assert_eq!(outcome.via_snapshot_name.as_deref(), Some("old-tip"));
+  assert_eq!(outcome.abandoned_messages, 2);
+  // 未装配压缩器 → 占位文本降级，不阻断回滚
+  let summary = outcome.summary_text.expect("分叉段非空必有摘要文本");
+  assert!(
+    summary.contains("2 messages were abandoned"),
+    "占位文本应说明放弃条数：{summary}"
+  );
+
+  // 重启复现同一段会话（核心场景）：u1 + a1 + 摘要消息
+  drop(harness);
+  let (harness2, _p) = build_harness(store.clone(), Vec::new());
+  let replayed = harness2.session_messages("s1").await.unwrap();
+  assert_eq!(replayed.len(), 3, "回滚后视图 = 目标路径 + 摘要消息");
+  assert_eq!(user_text(&replayed[0]), Some("u1"));
+  assert!(
+    serde_json::to_string(&replayed[1])
+      .unwrap()
+      .contains("first-answer"),
+    "目标路径完整保留"
+  );
+  let summary_text = serde_json::to_string(&replayed[2]).unwrap();
+  assert!(
+    summary_text.contains("<branch-summary>")
+      && summary_text.contains("System-generated branch summary"),
+    "摘要消息应为系统生成标注包裹：{summary_text}"
+  );
+  assert!(
+    summary_text.contains("Rolled back to old-tip"),
+    "放弃原因占位应回显目标名"
+  );
+}
+
+/// 旧分支保留不删除（验收）：回滚后旧叶仍可读，叶数含旧分支与新摘要叶。
+#[tokio::test]
+async fn old_branch_preserved() {
+  let dir = test_dir("old_branch_preserved");
+  let config = HarnessConfig::new(dir.clone());
+  let store = Arc::new(JsonlSessionStore::new(config.sessions_dir()));
+
+  let (harness, _provider) = build_harness(
+    store.clone(),
+    vec![stop_step("first-answer"), stop_step("branch-answer")],
+  );
+  harness.prompt("s1", "u1").await.unwrap();
+  let nodes = harness.session_nodes("s1").await.unwrap();
+  let old_leaf = nodes[1].id.clone();
+  let fork = nodes[0].id.clone();
+  harness
+    .prompt_messages_from("s1", Some(&fork), vec![user_text_message("u2")])
+    .await
+    .unwrap();
+  harness.rollback("s1", &old_leaf).await.unwrap();
+
+  // 叶集合：分支叶 + 摘要叶（旧节点 a1 挂上摘要后不再是叶，但记录
+  // 原样保留，仍可按节点回溯）
+  let leaves = harness.session_leaves("s1").await.unwrap();
+  assert_eq!(leaves.len(), 2, "分支叶、摘要叶各一");
+  let old_path = harness.session_messages_at("s1", &old_leaf).await.unwrap();
+  assert_eq!(old_path.len(), 2);
+  assert!(
+    serde_json::to_string(&old_path[1])
+      .unwrap()
+      .contains("first-answer"),
+    "旧分支内容原样保留"
+  );
+}
+
+/// 分支摘要只取分叉点之后的部分：mock 摘要模型收到的输入恰为分叉段。
+#[tokio::test]
+async fn branch_summary_covers_divergence_only() {
+  let dir = test_dir("branch_summary_covers_divergence_only");
+  let config = HarnessConfig::new(dir.clone());
+  let store = Arc::new(JsonlSessionStore::new(config.sessions_dir()));
+  let capture = Arc::new(std::sync::Mutex::new(Vec::new()));
+
+  let harness = build_harness_with_branch_summary(
+    store.clone(),
+    vec![stop_step("first-answer"), stop_step("branch-answer")],
+    vec![branch_summary_step(capture.clone())],
+  );
+  harness.prompt("s1", "u1").await.unwrap();
+  let nodes = harness.session_nodes("s1").await.unwrap();
+  let fork = nodes[0].id.clone();
+  harness
+    .prompt_messages_from("s1", Some(&fork), vec![user_text_message("u2")])
+    .await
+    .unwrap();
+  let outcome = harness.rollback("s1", &nodes[1].id).await.unwrap();
+  assert_eq!(outcome.abandoned_messages, 2);
+
+  // 摘要输入 = u2 + branch-answer 两条（不含 LCA 之前的共享历史）
+  let captured = capture.lock().expect("capture lock");
+  assert_eq!(captured.as_slice(), &[2], "摘要输入应只含 LCA 之后的消息");
+}
+
+/// no-op 短路：回滚到当前叶或其祖先延伸（LCA == 目标）→ 只切叶，
+/// 无摘要消息落盘。
+#[tokio::test]
+async fn rollback_noop_skips_summary() {
+  let dir = test_dir("rollback_noop_skips_summary");
+  let config = HarnessConfig::new(dir.clone());
+  let store = Arc::new(JsonlSessionStore::new(config.sessions_dir()));
+
+  let (harness, _provider) =
+    build_harness(store.clone(), vec![stop_step("first-answer")]);
+  harness.prompt("s1", "u1").await.unwrap();
+  let nodes = harness.session_nodes("s1").await.unwrap();
+  let file = config.sessions_dir().join("s1.jsonl");
+  let before = std::fs::read_to_string(&file).unwrap();
+
+  // 回滚到祖先（u1 节点）：当前叶是其延伸，无被放弃的分支
+  let outcome = harness.rollback("s1", &nodes[0].id).await.unwrap();
+  assert_eq!(outcome.abandoned_messages, 0);
+  assert!(outcome.summary_text.is_none());
+
+  // 回滚到当前叶：同 no-op
+  let outcome = harness.rollback("s1", &nodes[1].id).await.unwrap();
+  assert_eq!(outcome.abandoned_messages, 0);
+  assert!(outcome.summary_text.is_none());
+
+  // 磁盘零新增消息记录；内存视图回到最后一次回滚目标（当前叶 u1 + a1）
+  let after = std::fs::read_to_string(&file).unwrap();
+  assert_eq!(before, after, "no-op 不落盘任何消息");
+  let view = harness.session_messages("s1").await.unwrap();
+  assert_eq!(view.len(), 2);
+  assert_eq!(user_text(&view[0]), Some("u1"));
+  assert!(
+    serde_json::to_string(&view[1])
+      .unwrap()
+      .contains("first-answer"),
+    "第二次 no-op 回到当前叶，视图为其完整路径"
+  );
+}
+
+/// 重名快照：回滚到时间序（文件序）最新者，输出含重复提示。
+#[tokio::test]
+async fn rollback_duplicate_name_resolves_latest() {
+  let dir = test_dir("rollback_duplicate_name_resolves_latest");
+  let config = HarnessConfig::new(dir.clone());
+  let store = Arc::new(JsonlSessionStore::new(config.sessions_dir()));
+
+  let (harness, _provider) =
+    build_harness(store.clone(), vec![stop_step("a1"), stop_step("a2")]);
+  harness.prompt("s1", "u1").await.unwrap();
+  let nodes = harness.session_nodes("s1").await.unwrap();
+  // 手工在中间节点打同名快照（Harness 只支持给当前叶打标）
+  store
+    .append_snapshot("s1", "checkpoint", &nodes[1].id)
+    .await
+    .unwrap();
+  harness.prompt("s1", "u2").await.unwrap();
+  harness.session_snapshot("s1", "checkpoint").await.unwrap();
+
+  let outcome = harness.rollback("s1", "checkpoint").await.unwrap();
+  assert_eq!(outcome.duplicate_names, 2);
+  assert_eq!(
+    outcome.target_node_id,
+    harness
+      .session_nodes("s1")
+      .await
+      .unwrap()
+      .last()
+      .unwrap()
+      .id,
+    "重名应解析到时间序最新"
+  );
+}
+
+/// 解析优先级：参数与某 node-id 和某快照名同时匹配 → 按 node-id 回滚。
+#[tokio::test]
+async fn rollback_by_node_id_takes_precedence() {
+  let dir = test_dir("rollback_by_node_id_takes_precedence");
+  let config = HarnessConfig::new(dir.clone());
+  let store = Arc::new(JsonlSessionStore::new(config.sessions_dir()));
+
+  let (harness, _provider) =
+    build_harness(store.clone(), vec![stop_step("a1"), stop_step("a2")]);
+  harness.prompt("s1", "u1").await.unwrap();
+  let nodes = harness.session_nodes("s1").await.unwrap();
+  // 快照名叫 nodes[1].id，但指向当前叶（nodes[2] 之后的 a2 节点）
+  harness.session_snapshot("s1", &nodes[1].id).await.unwrap();
+
+  let outcome = harness.rollback("s1", &nodes[1].id).await.unwrap();
+  assert_eq!(
+    outcome.target_node_id, nodes[1].id,
+    "node-id 优先于同名快照"
+  );
+  assert!(
+    outcome.via_snapshot_name.is_none(),
+    "node-id 直达不应标 via_snapshot_name"
+  );
+}
+
+/// 运行中回滚被拒：run_lock 探测兜底 → `agent.session_busy`。
+#[tokio::test]
+async fn rollback_rejected_while_running() {
+  use ra_agent::error::SESSION_BUSY;
+
+  let dir = test_dir("rollback_rejected_while_running");
+  let config = HarnessConfig::new(dir.clone());
+  let store = Arc::new(JsonlSessionStore::new(config.sessions_dir()));
+  let (harness, provider) = build_harness(store.clone(), vec![stop_step("a1")]);
+  harness.prompt("s1", "u1").await.unwrap();
+
+  // 手工持锁模拟运行中（与主循环的 reentry 门禁同一把锁）
+  let session = provider.get_or_create("s1").await.unwrap();
+  let guard = session.run_lock.try_lock().expect("初始应可锁定");
+  let err = harness.rollback("s1", "anything").await.unwrap_err();
+  assert_eq!(err.code(), SESSION_BUSY);
+  drop(guard);
+}
+
+/// 摘要消息成为新活跃叶：新消息追加在摘要之后，摘要的 parent 是目标节点
+/// （冷启动回溯正确性）。
+#[tokio::test]
+async fn summary_message_becomes_active_leaf() {
+  let dir = test_dir("summary_message_becomes_active_leaf");
+  let config = HarnessConfig::new(dir.clone());
+  let store = Arc::new(JsonlSessionStore::new(config.sessions_dir()));
+
+  let (harness, _provider) = build_harness(
+    store.clone(),
+    vec![
+      stop_step("first-answer"),
+      stop_step("branch-answer"),
+      stop_step("after-rollback"),
+    ],
+  );
+  harness.prompt("s1", "u1").await.unwrap();
+  let nodes = harness.session_nodes("s1").await.unwrap();
+  let old_leaf = nodes[1].id.clone();
+  let fork = nodes[0].id.clone();
+  harness
+    .prompt_messages_from("s1", Some(&fork), vec![user_text_message("u2")])
+    .await
+    .unwrap();
+  harness.rollback("s1", &old_leaf).await.unwrap();
+
+  // 摘要消息：唯一落盘点，parent = 目标节点 a1
+  let nodes = harness.session_nodes("s1").await.unwrap();
+  let summary_node = nodes
+    .iter()
+    .find(|node| {
+      serde_json::to_string(&node.message)
+        .unwrap()
+        .contains("<branch-summary>")
+    })
+    .expect("摘要消息节点应存在");
+  assert_eq!(
+    summary_node.parent_id.as_deref(),
+    Some(old_leaf.as_str()),
+    "摘要消息的 parent 应是回滚目标节点"
+  );
+
+  // 回滚后新回合：线性尾部追加（文件序紧跟摘要消息），不落在旧分支上
+  harness.prompt("s1", "u3").await.unwrap();
+  let nodes = harness.session_nodes("s1").await.unwrap();
+  let summary_index = nodes
+    .iter()
+    .position(|node| node.id == summary_node.id)
+    .expect("摘要节点仍在");
+  let next = &nodes[summary_index + 1];
+  assert_eq!(
+    user_text(&next.message),
+    Some("u3"),
+    "新 user 消息应紧跟摘要消息（活跃叶衔接）"
+  );
+  let view = harness.session_messages("s1").await.unwrap();
+  assert_eq!(view.len(), 5, "u1 + a1 + 摘要 + u3 + after-rollback");
+  assert_eq!(user_text(&view[3]), Some("u3"));
+  assert!(
+    serde_json::to_string(&view[4])
+      .unwrap()
+      .contains("after-rollback"),
+    "回合助手回复落在新视图上"
+  );
 }

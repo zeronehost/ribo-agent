@@ -1,13 +1,14 @@
-//! 长期记忆 Store（33 号 V3 F）：文件存储 + 内存索引 + 关键词检索 +
+//! 长期记忆 Store：文件存储 + 内存索引 + 关键词检索 +
 //! 会话日志投影 + 系统提示注入。
 //!
-//! 本模块覆盖 F1（存储骨架）、F2（写后投影）与 F3（消费侧注入）。
-//! 核心约定见 `todo/33_长期记忆Store设计.md`：
+//! 三条职责线：存储骨架（`records.jsonl` / `cursor.json`）、
+//! 写后投影（回合闭合后提取规则写入）与消费侧注入（检索结果
+//! 进系统提示）。核心约定：
 //! - Session JSONL 是短期权威源，本 Store 是跨会话长期记忆权威源，单向投影、不回写；
 //! - `records.jsonl` 整批原子写，按确定性 id 覆盖；`cursor.json` 存完整
 //!   `MemoryCursor { run_id, line }`，读-修改-写由全局锁保护；
 //! - `run_id` 只作幂等身份校验，续投 / 排序唯一键是 JSONL 行号；
-//! - 注入只进系统提示 custom 段（§7.2），不进 `ctx.messages`。
+//! - 注入只进系统提示 custom 段，不进 `ctx.messages`。
 
 mod extractor;
 mod projection;
@@ -43,7 +44,7 @@ const CODE_LOCK: &str = "lock_poisoned";
 /// 单条消息允许产出的最大记录数；`record_index >= 该值` 视为越界。
 pub const MAX_RECORDS_PER_MESSAGE: usize = 1000;
 
-/// 注入 query 的最大字符数（33 号 §5.3）：长代码 / 长文档会稀释关键词
+/// 注入 query 的最大字符数：长代码 / 长文档会稀释关键词
 /// 命中率，检索前先按字符边界截断。
 pub const MAX_QUERY_CHARS: usize = 200;
 
@@ -51,7 +52,7 @@ fn plain_error(code: &'static str, message: impl Into<String>) -> RiboError {
   RiboError::new(DOMAIN, code, message)
 }
 
-/// 按字符边界截断 query 到 [`MAX_QUERY_CHARS`]（33 号 §5.3 防稀释）。
+/// 按字符边界截断 query 到 [`MAX_QUERY_CHARS`]。
 pub fn truncate_query(text: &str) -> &str {
   match text.char_indices().nth(MAX_QUERY_CHARS) {
     Some((index, _)) => &text[..index],
@@ -59,7 +60,7 @@ pub fn truncate_query(text: &str) -> &str {
   }
 }
 
-/// 把命中项格式化为系统提示的 `<long-term-memory>` 段（33 号 §7.2）。
+/// 把命中项格式化为系统提示的 `<long-term-memory>` 段。
 ///
 /// 每条一行 `[kind] content`，`content` 经 `escape_xml` 转义；整段按
 /// 字符边界截断到 `max_chars`。无命中或截断后为空返回 `None`（不产段）。

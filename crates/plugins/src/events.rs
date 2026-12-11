@@ -58,7 +58,7 @@ impl PluginEventKind {
 
   /// 该 kind 当前是否有对应的 [`PluginEventTag`] 投影。
   ///
-  /// 装配期可达性校验用：本期 6 个 kind 与投影一一对应（恒 `true`）；
+  /// 装配期可达性校验用：当前 6 个 kind 与投影一一对应（恒 `true`）；
   /// 未来新增 kind 而 [`project_event`] 未同步补映射时返回 `false`，
   /// 装配层据此 `tracing::warn!`（而非运行时静默丢弃）。
   pub fn projectable(self) -> bool {

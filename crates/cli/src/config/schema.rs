@@ -5,7 +5,32 @@ use std::{collections::HashMap, path::PathBuf};
 
 use serde::Deserialize;
 
-/// global 层：全局域开关与目录（对应设计）。
+/// budget 层：按会话 / 模型限额熔断，0 = 不限额。
+///
+/// 单独成层（而非塞进 `[session]`）：预算是独立策略维度，后续可加维度
+/// 而不牵动会话配置。缺省全 0 与旧配置行为一致。
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct BudgetSchema {
+  /// 会话累计 token 上限；0 = 不限额。
+  pub session_max_tokens: i64,
+  /// 会话累计费用上限（美元）；0 = 不限额。
+  pub session_max_cost: f64,
+  /// 单模型累计 token 上限；0 = 不限额。
+  pub model_max_tokens: i64,
+}
+
+impl Default for BudgetSchema {
+  fn default() -> Self {
+    Self {
+      session_max_tokens: 0,
+      session_max_cost: 0.0,
+      model_max_tokens: 0,
+    }
+  }
+}
+
+/// global 层：全局域开关与目录。
 ///
 /// `enabled` 默认 `true`，但全局目录不存在时自动禁用（非致命，不主动创建）。
 /// `dir` 由 `--global-dir` 覆盖；未设置时用平台默认配置目录 + `/ribo`。
@@ -73,6 +98,48 @@ pub struct ProviderEntry {
   /// 该通道可用的模型清单（必填非空）：声明顺序 = same_provider
   /// 隐式备选序；第一个为该通道默认模型。
   pub models: Vec<ModelEntry>,
+  /// per-provider 兼容开关。`None` 表示配置整体缺省
+  ///（doctor 用来给「未显式声明」提示）；装配期按
+  /// `unwrap_or_default()` 取现行为默认值，旧配置零变化。
+  #[serde(default)]
+  pub compat: Option<CompatSchema>,
+}
+
+/// `[providers.compat]` 兼容开关声明。
+///
+/// 字段名解析与 per-adapter 合法性校验在装配期完成
+///（`config.invalid_compat`），schema 层只收原始值——TOML 解析期
+/// 报错会让 provider 整条被静默跳过，排错成本高于启动即报。
+///
+/// `Default` 手写而非派生：缺省值必须与 serde `default = ...` 一致
+///（布尔开关缺省 `true`，派生 Default 会给出 `false`）。
+#[derive(Debug, Clone, Deserialize)]
+pub struct CompatSchema {
+  /// 流式请求是否下发 `stream_options.include_usage`，默认 `true`。
+  #[serde(default = "default_true")]
+  pub supports_usage_in_streaming: bool,
+  /// 输出上限字段名：`auto`（默认）| `max_tokens` |
+  /// `max_completion_tokens` | `max_output_tokens` | `none`。
+  #[serde(default)]
+  pub max_tokens_field: String,
+  /// 结构化输出是否下发 strict 语义，默认 `true`。
+  #[serde(default = "default_true")]
+  pub supports_strict_mode: bool,
+}
+
+impl Default for CompatSchema {
+  fn default() -> Self {
+    Self {
+      supports_usage_in_streaming: true,
+      max_tokens_field: String::new(),
+      supports_strict_mode: true,
+    }
+  }
+}
+
+/// serde 缺省 true（compat 布尔开关的默认值语义）。
+fn default_true() -> bool {
+  true
 }
 
 /// 单模型声明：窗口随模型走。
@@ -345,7 +412,7 @@ pub struct FsMountsSchema {
   pub mounts: std::collections::HashMap<String, PathBuf>,
 }
 
-/// memory 层：长期记忆（33 号 V3 F / F3）。
+/// memory 层：长期记忆。
 ///
 /// 默认全部关闭 / 与 `MemoryConfig::default()` 对齐——注入改变模型输入，
 /// 属高影响行为，必须显式开启。
@@ -603,7 +670,7 @@ refs = "/opt/refs"
     );
   }
 
-  /// 场景：`[memory]` 层解析与缺省关闭（33 号 F3）。
+  /// 场景：`[memory]` 层解析与缺省关闭。
   #[test]
   fn memory_layer_parses_with_defaults() {
     // 缺省：全部默认、关闭
@@ -709,6 +776,7 @@ id = "m"
         id: "m".into(),
         context_window: 8192,
       }],
+      compat: None,
     };
     // 占位 base_url
     assert!(!validate_provider_entry(&entry, &mut warnings));
@@ -831,5 +899,26 @@ checkpoint_max_turns = 7
     assert_eq!(session.max_iterations, 200);
     assert_eq!(session.checkpoint_max_bytes, 0);
     assert_eq!(session.checkpoint_max_turns, 7);
+  }
+
+  /// 场景：`[budget]` 段缺省时全 0（不限额），显式值原样加载。
+  /// 预期：空表 → Default 与 serde 默认值一致；显式三值逐项生效。
+  #[test]
+  fn budget_defaults_and_explicit_values() {
+    let empty: BudgetSchema = toml::from_str("").expect("空 budget 合法");
+    assert_eq!(empty, BudgetSchema::default());
+    assert!(empty.session_max_tokens == 0 && empty.session_max_cost == 0.0);
+
+    let explicit: BudgetSchema = toml::from_str(
+      r#"
+session_max_tokens = 500000
+session_max_cost = 10.5
+model_max_tokens = 300000
+"#,
+    )
+    .expect("explicit budget is valid");
+    assert_eq!(explicit.session_max_tokens, 500000);
+    assert_eq!(explicit.session_max_cost, 10.5);
+    assert_eq!(explicit.model_max_tokens, 300000);
   }
 }

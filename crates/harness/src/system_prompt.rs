@@ -1,8 +1,8 @@
 //! 系统提示组装器。
 //!
-//! 两条格式化路径必须分离（pi-harness invariant）：
-//! - 技能**清单**插入系统提示，属性值与文本一律 XML 转义；
-//! - 技能**显式调用**（`format_skill_invocation`）逐字保留正文，不转义。
+//! 技能段只携带**清单**（name / description / origin，属性值与
+//! 文本一律 XML 转义），正文由模型按需经 `skill_read` 工具读取
+//!（懒加载）；清单段尾附使用指令。
 
 #[cfg(test)]
 use std::path::Path;
@@ -119,7 +119,7 @@ impl SystemPromptBuilder {
       ));
     }
 
-    // 3. 技能清单
+    // 3. 技能清单（懒加载：只带元信息，正文经 skill_read 按需读取）
     if !skills.is_empty() {
       let mut list = "<available-skills>\n".to_string();
       for skill in skills {
@@ -130,7 +130,8 @@ impl SystemPromptBuilder {
           escape_xml(&skill.origin),
         ));
       }
-      list.push_str("</available-skills>");
+      list.push_str("</available-skills>\n\n");
+      list.push_str(SKILL_READ_INSTRUCTION);
       sections.push(list);
     }
 
@@ -189,21 +190,14 @@ impl SystemPromptBuilder {
   }
 }
 
-/// 技能显式调用格式：正文不转义，属性值转义。
-pub fn format_skill_invocation(skill: &Skill, extra: Option<&str>) -> String {
-  let mut out = format!(
-    "<skill name=\"{}\" location=\"{}\">\n{}",
-    escape_xml(&skill.name),
-    escape_xml(skill.location.to_string_lossy().as_ref()),
-    skill.content,
-  );
-  if let Some(extra) = extra {
-    out.push('\n');
-    out.push_str(extra);
-  }
-  out.push_str("\n</skill>");
-  out
-}
+/// 技能清单段尾的懒加载使用指令：
+/// 说清用哪个工具、传什么参数、何时读。
+const SKILL_READ_INSTRUCTION: &str = "\
+To use a skill listed above, read its full instructions first with the \
+`skill_read` tool (argument: {\"name\": \"<skill name>\"}). The listing \
+carries only a one-line description; call `skill_read` whenever you need \
+a skill's detailed steps. Reading a skill costs one extra tool call on \
+first use.";
 
 /// XML 文本 / 属性转义：`&` `<` `>` `"` `'` 分别替换为实体。
 pub fn escape_xml(raw: &str) -> String {
@@ -257,11 +251,15 @@ mod tests {
     assert!(text.contains("name=\"write-file\""));
   }
 
-  /// 技能正文含 `<xml>`；清单条目转义为 `&lt;`；
-  /// format_skill_invocation 正文保持 `<xml>` 原文。
+  /// 技能正文含 `<xml>` 与特征 marker；清单条目只转义 description、
+  /// 不携带正文；段尾附 skill_read 使用指令。
   #[test]
-  fn invocation_keeps_body_and_escapes_listing() {
-    let s = skill("xml-skill", "Desc with <xml>", "Body with <xml> & &amp;");
+  fn listing_escapes_and_excludes_body() {
+    let s = skill(
+      "xml-skill",
+      "Desc with <xml> & \"quotes\"",
+      "SKILL_BODY_MARKER Body with <xml> & &amp;",
+    );
 
     let listing = SystemPromptBuilder::new()
       .with_environment(false)
@@ -271,19 +269,45 @@ mod tests {
       _ => panic!("expected Text"),
     };
 
-    // 清单中属性值被转义（name 不含特殊字符所以原样；description 被转义）
-    assert!(listing_text.contains("&lt;xml&gt;"), "description 应转义");
-    // 清单不应含原始 '<' 作为技能属性值（正文根本不会出现在清单里）
-    assert!(!listing_text.contains("description=\"Desc with <xml>\""));
-
-    // format_skill_invocation：正文保留原文；属性转义
-    let invocation = format_skill_invocation(&s, None);
+    // description 属性值被转义（< / & / " 全部实体化），结构不破坏
     assert!(
-      invocation.contains("Body with <xml> & &amp;"),
-      "正文应保留原文"
+      listing_text.contains(
+        "description=\"Desc with &lt;xml&gt; &amp; &quot;quotes&quot;\""
+      ),
+      "description 应转义: {listing_text}"
     );
-    assert!(invocation.contains("name=\"xml-skill\""), "属性存在");
-    assert!(invocation.contains("<skill name="), "标签存在");
+    // 正文特征串不得出现在清单段
+    assert!(
+      !listing_text.contains("SKILL_BODY_MARKER"),
+      "正文不应进系统提示"
+    );
+    // 懒加载指令：工具名 + 参数名
+    assert!(listing_text.contains("skill_read"));
+    assert!(listing_text.contains("\"name\""));
+  }
+
+  /// description 含 `"` 与 `<` 时 `<skill .../>` 属性结构不被破坏。
+  #[test]
+  fn skill_descriptions_are_xml_escaped() {
+    let s = skill("evil", "says \"hi\" and <b>bold</b>", "body");
+    let listing = SystemPromptBuilder::new()
+      .with_environment(false)
+      .build(std::slice::from_ref(&s), None);
+    let text = match &listing[0] {
+      Content::Text(t) => &t.content,
+      _ => panic!("expected Text"),
+    };
+    // 每个 <skill 条目仍是自闭合单行结构
+    let skill_line = text
+      .lines()
+      .find(|l| l.contains("<skill name=\"evil\""))
+      .expect("skill line exists");
+    assert!(
+      skill_line.trim_end().ends_with("/>"),
+      "属性破坏会吞掉自闭合结尾: {skill_line}"
+    );
+    assert!(skill_line.contains("&quot;hi&quot;"));
+    assert!(skill_line.contains("&lt;b&gt;bold&lt;/b&gt;"));
   }
 
   /// 补充：无 template 无 skills 无 env → 返回空 Vec。

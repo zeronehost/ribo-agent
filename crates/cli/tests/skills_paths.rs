@@ -19,6 +19,7 @@ fn outcome_with(
     retry: Default::default(),
     compression: Default::default(),
     session: Default::default(),
+    budget: Default::default(),
     tools: Default::default(),
     plugins: Default::default(),
     harness: HarnessLayerSchema {

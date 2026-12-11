@@ -9,3 +9,4 @@ pub mod commands;
 pub mod config;
 pub mod logging;
 pub mod render;
+pub mod replay_view;

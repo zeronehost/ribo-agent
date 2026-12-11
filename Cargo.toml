@@ -7,7 +7,7 @@ members = [
 resolver = "3"
 
 [workspace.package]
-version = "0.0.9"
+version = "0.0.10"
 authors = ["jinbin <1447281971@qq.com>"]
 edition = "2024"
 publish = false
@@ -72,6 +72,8 @@ dirs = "6"
 clap = { version = "4", features = ["derive"] }
 # 密钥无回显输入（auth login 交互提示）
 rpassword = "7"
+# 性能基准（第 22 项）：仅 ra-harness dev-dependencies 使用，不进 CI 门禁
+criterion = "0.5"
 
 # TUI（ra-tui 专用）
 # 三者版本须一起锁定：ratatui 与 ratatui-textarea 共用 ratatui-core / ratatui-widgets，

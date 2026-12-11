@@ -9,6 +9,12 @@ readme.workspace = true
 license.workspace = true
 description = "会话容器：持久化、上下文压缩、系统提示与技能加载"
 
+# 混沌测试子进程（第 22 项）：按 JSON spec 写会话，在检查点暂停等父进程 kill。
+# 作为独立 bin 便于父进程用 CARGO_BIN_EXE_chaos_helper 定位并强杀。
+[[bin]]
+name = "chaos_helper"
+path = "tests/bin/chaos_helper.rs"
+
 [dependencies]
 ra-core = { workspace = true }
 ra-agent = { workspace = true }
@@ -31,3 +37,9 @@ toml.workspace = true
 tracing-subscriber = { workspace = true }
 time.workspace = true
 reqwest = { workspace = true }
+# 性能基准（第 22 项）：cargo bench 手动跑，不进四条 CI 门禁
+criterion.workspace = true
+
+[[bench]]
+name = "session_bench"
+harness = false

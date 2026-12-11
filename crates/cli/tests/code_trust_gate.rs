@@ -36,6 +36,7 @@ fn outcome(
     retry: Default::default(),
     compression: Default::default(),
     session: Default::default(),
+    budget: Default::default(),
     tools: Default::default(),
     plugins,
     harness: ra_cli::config::HarnessLayerSchema {

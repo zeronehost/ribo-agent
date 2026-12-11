@@ -18,10 +18,10 @@ use self::code_trust::CodeTrustContext;
 pub use origin::{ConfigOrigin, ConfigOrigins};
 use schema::ProviderWithOrigin;
 pub use schema::{
-  CompressionSchema, FsMountsSchema, GlobalSchema, HarnessLayerSchema,
-  MemorySchema, PluginAclSchema, PluginEntrySchema, PluginVerifySchema,
-  PluginsSchema, ProviderEntry, ProviderSchema, RetrySchema, RoutingSchema,
-  SessionSchema, ToolsSchema,
+  BudgetSchema, CompressionSchema, FsMountsSchema, GlobalSchema,
+  HarnessLayerSchema, MemorySchema, PluginAclSchema, PluginEntrySchema,
+  PluginVerifySchema, PluginsSchema, ProviderEntry, ProviderSchema,
+  RetrySchema, RoutingSchema, SessionSchema, ToolsSchema,
 };
 
 use self::credentials::AuthConfig;
@@ -146,10 +146,12 @@ pub struct LoadOutcome {
   pub retry: RetrySchema,
   pub compression: CompressionSchema,
   pub session: SessionSchema,
+  /// budget 层：预算限额与熔断（默认全 0 = 不限额）。
+  pub budget: BudgetSchema,
   pub tools: ToolsSchema,
   pub plugins: PluginsSchema,
   pub harness: HarnessLayerSchema,
-  /// memory 层：长期记忆（33 号 F3；默认关闭）。
+  /// memory 层：长期记忆（默认关闭）。
   pub memory: MemorySchema,
   /// 运行模式。
   pub mode: ConfigMode,
@@ -671,6 +673,8 @@ impl LoadOutcome {
       load_layer(table.as_ref(), "compression", &mut warnings);
     let session: SessionSchema =
       load_layer(table.as_ref(), "session", &mut warnings);
+    let budget: BudgetSchema =
+      load_layer(table.as_ref(), "budget", &mut warnings);
     let tools: ToolsSchema = load_layer(table.as_ref(), "tools", &mut warnings);
     let plugins: PluginsSchema =
       load_layer(table.as_ref(), "plugins", &mut warnings);
@@ -701,6 +705,7 @@ impl LoadOutcome {
       retry,
       compression,
       session,
+      budget,
       tools,
       plugins,
       harness,

@@ -266,9 +266,116 @@ impl<S: LineSource + Send + 'static> Repl<S> {
       Command::Stop | Command::Cancel => self.handle_stop().await,
       Command::Skills => self.print_skills(),
       Command::Sessions(name) => self.handle_sessions(name).await,
+      Command::Snapshot(name) => self.handle_snapshot(name).await,
+      Command::Snapshots => self.handle_snapshots().await,
+      Command::Rollback(target) => self.handle_rollback(target).await,
       Command::Status => self.print_status().await,
+      Command::Usage => self.print_usage().await,
       Command::History(n) => self.print_history(n).await,
       Command::Exit => unreachable!("Exit 已在主循环分流"),
+    }
+  }
+
+  /// `/snapshot <name>`：给当前活跃叶打命名快照标签。
+  ///
+  /// 运行中拒绝——快照指向的「会话末尾」随回合产出漂移，分支操作
+  /// 串行化的落地形态。
+  async fn handle_snapshot(&mut self, name: String) {
+    if matches!(self.turn, TurnState::Running { .. }) {
+      println!("回合进行中：/stop 取消后再打快照。");
+      return;
+    }
+    match self
+      .session
+      .harness
+      .session_snapshot(&self.current_key, &name)
+      .await
+    {
+      Ok(()) => println!("快照 {name} 已保存（指向会话末尾）。"),
+      Err(err) => println!("快照失败：{err}"),
+    }
+  }
+
+  /// `/snapshots`：列出命名快照（重名取最新一条展示）。
+  async fn handle_snapshots(&mut self) {
+    let snapshots = match self
+      .session
+      .harness
+      .session_snapshots(&self.current_key)
+      .await
+    {
+      Ok(snapshots) => snapshots,
+      Err(err) => {
+        println!("读取快照失败：{err}");
+        return;
+      }
+    };
+    if snapshots.is_empty() {
+      println!("（无快照，/snapshot <name> 打标）");
+      return;
+    }
+    // 重名以文件序最后一条为最新；节点摘自行由 session_nodes 反查
+    let nodes = self
+      .session
+      .harness
+      .session_nodes(&self.current_key)
+      .await
+      .unwrap_or_default();
+    let mut latest: std::collections::HashMap<
+      &str,
+      &ra_harness::SessionSnapshot,
+    > = std::collections::HashMap::new();
+    for snapshot in &snapshots {
+      latest.insert(snapshot.name.as_str(), snapshot);
+    }
+    for (name, snapshot) in latest {
+      let node = nodes
+        .iter()
+        .find(|node| node.id == snapshot.node_id)
+        .map(|node| snapshot_preview(&node.message))
+        .unwrap_or_else(|| "（节点不可见）".to_string());
+      println!("{name} → {}｜{node}", snapshot.node_id);
+    }
+  }
+
+  /// `/rollback <name|node-id>`：回滚到目标节点，旧分支保留。
+  ///
+  /// 运行中拒绝 + `Harness::rollback` 内 `session_busy` 双重门禁；
+  /// 摘要文本直接展示（结构化六段或降级占位）。
+  async fn handle_rollback(&mut self, target: String) {
+    if matches!(self.turn, TurnState::Running { .. }) {
+      println!("回合进行中：/stop 取消后再回滚。");
+      return;
+    }
+    match self
+      .session
+      .harness
+      .rollback(&self.current_key, &target)
+      .await
+    {
+      Ok(outcome) => {
+        if outcome.abandoned_messages == 0 {
+          println!(
+            "已回滚到 {}（无放弃内容，未生成摘要）。",
+            outcome.target_node_id
+          );
+        } else {
+          println!(
+            "已回滚到 {}，放弃 {} 条消息（旧分支保留）。",
+            outcome.target_node_id, outcome.abandoned_messages
+          );
+        }
+        if outcome.duplicate_names > 1 {
+          println!(
+            "注意：{} 个同名快照，已回滚到最新。",
+            outcome.duplicate_names
+          );
+        }
+        if let Some(text) = &outcome.summary_text {
+          println!("分支摘要：\n{text}");
+        }
+      }
+      Err(err) => println!("回滚失败：{err}"),
     }
   }
 
@@ -324,6 +431,38 @@ impl<S: LineSource + Send + 'static> Repl<S> {
         );
       }
       None => println!("ctx: —"),
+    }
+  }
+
+  /// `/usage`：会话三维用量聚合（总量 / 模型 / 工具）。
+  async fn print_usage(&mut self) {
+    tracing::info!(
+      session_key = %self.current_key,
+      "usage command invoked"
+    );
+    let Some(snapshot) =
+      self.session.harness.usage_snapshot(&self.current_key).await
+    else {
+      println!("usage: —（会话尚无用量）");
+      return;
+    };
+    println!(
+      "session: tokens={} cost={:.6} USD",
+      snapshot.total.context_tokens(),
+      snapshot.total.cost.total
+    );
+    for (model, usage) in &snapshot.by_model {
+      println!(
+        "  model {model}: tokens={} cost={:.6}",
+        usage.context_tokens(),
+        usage.cost.total
+      );
+    }
+    for (tool, usage) in &snapshot.by_tool {
+      println!(
+        "  tool {tool}: calls={} ok={} failed={}",
+        usage.calls, usage.succeeded, usage.failed
+      );
     }
   }
 
@@ -472,6 +611,21 @@ fn summarize_message(message: &ra_core::message::Message) -> String {
       format!("tool_result: {}", result.tool_call_id)
     }
   }
+}
+
+/// 快照列表单行摘要：节点末消息截断 80 字符 + 打标时间。
+fn snapshot_preview(message: &ra_core::message::Message) -> String {
+  let summary = summarize_message(message);
+  let mut truncated: String = summary.chars().take(80).collect();
+  if summary.chars().count() > 80 {
+    truncated.push('…');
+  }
+  let ts = match message {
+    ra_core::message::Message::User(user) => user.timestamp,
+    ra_core::message::Message::Assistant(assistant) => assistant.timestamp,
+    ra_core::message::Message::ToolResult(result) => result.timestamp,
+  };
+  format!("{truncated}（ts={ts}）")
 }
 
 /// 标准输入行源（生产入口）。

@@ -6,10 +6,16 @@
 //!   其余运行时字段重启一律归零（滞回基准重算、冷却消失、重建计数从零开始）；
 //! - JSONL 中的摘要记录是纯缓存旁路记录：不截断 message、不决定模型读取起点。
 
+use std::collections::BTreeMap;
+
 use ra_core::message::{Content, Message, UserContent};
 use serde::{Deserialize, Serialize};
 
-/// 跨重启持久化的摘要缓存（JSONL `compaction` 记录承载的四字段）。
+/// 跨重启持久化的摘要缓存（JSONL `compaction` 记录承载的字段）。
+///
+/// `summary_json` 是新增的可选字段：旧记录没有该字段（反序列化为
+/// `None`），旧程序读新记录时 serde 默认忽略未知字段——两侧兼容已核实
+/// （读侧 `CompactionRecord` 未启用 `deny_unknown_fields`）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompactionCache {
   /// 上次成功摘要文本（已按 `max_summary_chars` 截断）。
@@ -20,7 +26,33 @@ pub struct CompactionCache {
   pub summarizer_model: String,
   /// 摘要生成时间（Unix 毫秒）。
   pub generated_at: i64,
+  /// 结构化摘要原始 JSON（与 `last_summary` 渲染文本同源）；旧记录无此字段。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub summary_json: Option<serde_json::Value>,
 }
+
+/// 文件变更跟踪状态。
+///
+/// `modified` 不降级：write/edit 成功后即使后续只有 read，状态保持。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileTrackStatus {
+  /// 只被读取 / 列举过（read / glob / ls）。
+  Seen,
+  /// 被成功写入或编辑过（write / edit）。
+  Modified,
+}
+
+/// 单个被跟踪文件的状态与淘汰序。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileTrack {
+  /// 跟踪状态（`modified` 不降级）。
+  pub status: FileTrackStatus,
+  /// 最近一次进入跟踪（或刷新）时的序号；容量淘汰按最小 seq 先出。
+  pub last_seen_seq: u64,
+}
+
+/// 文件变更跟踪的容量上限（超过按 `last_seen_seq` 最小者淘汰）。
+pub const TRACKED_FILES_CAP: usize = 512;
 
 /// 供 `HarnessContext::build` 读取的只读快照。
 ///
@@ -42,8 +74,11 @@ pub struct CompactionState {
   pub last_trigger_tokens: usize,
   /// 冷却剩余轮数。
   pub cooldown_turns_left: u32,
-  /// 上次摘要文本（增量基）。
+  /// 上次摘要文本（增量基；渲染后的六段文本）。
   pub last_summary: Option<String>,
+  /// 上次摘要的结构化 JSON（与 `last_summary` 渲染文本同源；
+  /// 下发增量指令时从这里反序列化，`None` 时退化为文本块行为）。
+  pub last_summary_json: Option<serde_json::Value>,
   /// 上次摘要覆盖到的消息指纹（prefix 末尾消息）。
   pub checkpoint_fingerprint: u64,
   /// 上次被移出的消息条数（保持 truncated 可观测一致）。
@@ -54,6 +89,13 @@ pub struct CompactionState {
   pub last_overhead: usize,
   /// 自上次摘要以来的 build 轮数（过期提示的 N；摘要成功时归零）。
   pub summary_age_turns: u32,
+  /// 文件变更跟踪表：路径 → 状态与淘汰序。
+  ///
+  /// 不落盘，跨重启从零累积；每个 `CompactionState` 持有自己的
+  /// seq 计数器（与 `tracked_files` 同生命周期），不做进程内全局计数器。
+  pub tracked_files: BTreeMap<String, FileTrack>,
+  /// `tracked_files` 的单调递增计数器（从 0 开始；刷新即递增）。
+  pub file_track_seq: u64,
 }
 
 impl CompactionState {
@@ -65,6 +107,7 @@ impl CompactionState {
   pub fn from_cache(cache: &CompactionCache) -> Self {
     Self {
       last_summary: Some(cache.last_summary.clone()),
+      last_summary_json: cache.summary_json.clone(),
       checkpoint_fingerprint: cache.checkpoint_fingerprint,
       // 以下运行时字段重启后重置
       ..Self::default()
@@ -87,6 +130,7 @@ impl CompactionState {
       checkpoint_fingerprint: self.checkpoint_fingerprint,
       summarizer_model: summarizer_model.to_string(),
       generated_at,
+      summary_json: self.last_summary_json.clone(),
     })
   }
 
@@ -304,8 +348,9 @@ mod tests {
     assert_eq!(locate_checkpoint(&messages, 9_999), None);
   }
 
-  // 场景：from_cache 只还原四字段中的两项到运行时状态，其余归零。
-  // 预期：last_summary / checkpoint 还原，冷却 / 重建计数 / overhead / age 全零。
+  // 场景：from_cache 还原摘要 / JSON / 检查点到运行时状态，其余归零。
+  // 预期：last_summary / last_summary_json / checkpoint 还原，冷却 / 重建
+  // 计数 / overhead / age / tracked_files 全零。
   #[test]
   fn from_cache_resets_runtime_fields() {
     let cache = CompactionCache {
@@ -313,32 +358,51 @@ mod tests {
       checkpoint_fingerprint: 42,
       summarizer_model: "glm".to_string(),
       generated_at: 100,
+      summary_json: Some(serde_json::json!({"goal": "kept"})),
     };
     let state = CompactionState::from_cache(&cache);
     assert_eq!(state.last_summary.as_deref(), Some("kept"));
+    assert_eq!(
+      state.last_summary_json.as_ref().expect("json restored")["goal"],
+      "kept"
+    );
     assert_eq!(state.checkpoint_fingerprint, 42);
     assert_eq!(state.cooldown_turns_left, 0);
     assert_eq!(state.incremental_count, 0);
     assert_eq!(state.last_overhead, 0);
     assert_eq!(state.summary_age_turns, 0);
     assert_eq!(state.last_trigger_tokens, 0);
+    assert!(state.tracked_files.is_empty());
   }
 
-  // 场景：to_cache 仅在有摘要时产出，且只含四字段。
-  // 预期：无摘要返回 None；有摘要时 model / ts 原样带入，不含运行时字段。
+  // 场景：to_cache 仅在有摘要时产出，且随缓存带出 summary_json。
+  // 预期：无摘要返回 None；有摘要时 model / ts / summary_json 原样带入，
+  // 不含运行时字段（tracked_files / seq 不落盘）。
   #[test]
   fn to_cache_emits_only_when_summary_present() {
     let mut state = CompactionState::default();
     assert!(state.to_cache("glm", 100).is_none());
 
     state.last_summary = Some("kept".to_string());
+    state.last_summary_json = Some(serde_json::json!({"goal": "kept"}));
     state.checkpoint_fingerprint = 7;
     state.incremental_count = 3; // 运行时字段不应影响缓存
+    state.tracked_files.insert(
+      "a.rs".to_string(),
+      FileTrack {
+        status: FileTrackStatus::Modified,
+        last_seen_seq: 1,
+      },
+    );
     let cache = state.to_cache("glm-4.5", 200).unwrap();
     assert_eq!(cache.last_summary, "kept");
     assert_eq!(cache.checkpoint_fingerprint, 7);
     assert_eq!(cache.summarizer_model, "glm-4.5");
     assert_eq!(cache.generated_at, 200);
+    assert_eq!(
+      cache.summary_json.as_ref().expect("json carried")["goal"],
+      "kept"
+    );
   }
 
   // 场景：快照只暴露 overhead。

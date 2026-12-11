@@ -87,6 +87,51 @@ API 端点。
 
 模型上下文窗口（token）。
 
+### providers.compat
+
+- 类型：`[providers.compat]` 表（可选）
+- 默认值：缺省（全部字段等于现行为）
+
+per-provider 兼容开关（43 号），给「号称 OpenAI 兼容」的内网网关关掉
+小差异用，不改代码。不写此段配置零行为变化。
+
+```toml
+[[providers]]
+provider_id = "intranet-gw"
+adapter     = "openai-chat"
+base_url    = "https://gw.internal/v1"
+api_key     = "$GW_KEY"
+
+[providers.compat]
+supports_usage_in_streaming = false   # 默认 true；网关不认 stream_options 直接 400 时关闭
+max_tokens_field = "none"             # auto | max_tokens | max_completion_tokens | max_output_tokens | none
+supports_strict_mode = false          # 默认 true；网关不支持 strict 时关闭（schema 约束仍下发，靠本地校验兜底）
+
+[[providers.models]]
+id = "your-model-name"
+```
+
+字段说明（per-adapter）：
+
+- `supports_usage_in_streaming`：`false` 时流式请求不下发
+  `stream_options.include_usage`；usage 缺失按 0 记，不判错。
+  只对 `openai-chat` 有意义。
+- `max_tokens_field`：输出上限字段名。`auto`（默认）维持各 adapter
+  现状；显式值覆盖字段名；`none` 不下发输出上限。
+  `openai-responses` 无 `max_tokens` 字段——任何显式值都映射为
+  `max_output_tokens`。**anthropic 的 `max_tokens` 是必填字段**：
+  `none` 与其他变体会在启动时报 `config.invalid_compat`（不是
+  静默忽略）。
+- `supports_strict_mode`：`false` 时 `response_format`（chat）与
+  `text.format`（responses）仍下发 schema 约束，但省略 `strict`
+  键，强校验靠本地修复重试兜底。anthropic 本就是软约束，无操作。
+
+排查建议：网关返回 400 且报文提到 `stream_options` / `strict` /
+`max_completion_tokens` 等不认识的字段时，按上面三项逐个关闭。
+`ribo doctor` 会对未显式声明 compat 的 openai 系 provider 给一条
+`[WARN]` 提示——这是提示不是故障，不影响判定。不做网关能力自动
+探测（内网探测请求本身可能被拒），显式声明更可靠。
+
 ## routing 层
 
 ### routing.default
@@ -227,6 +272,15 @@ targets = [{ provider = "anthropic-backup" }]
 
 摘要输入的 token 上限。超限时丢弃最早的增量部分，保留摘要块与最近增量。
 
+### 摘要格式与文件跟踪（0.0.10 起）
+
+摘要请求带 JSON Schema 约束，产出固定六个字段（`goal` / `constraints` / `progress`（含 `done` / `in_progress` / `blocked`）/ `key_decisions` / `next_steps` / `critical_context`），渲染为对应标题的英文文本注入系统提示。程序化解析摘要文本的消费方需要按新格式适配（仓库内当前无此类消费方）。
+
+- 摘要校验失败自动修复重试（默认 2 次，与网络重试独立计数），额度耗尽回退滑窗，回合不失败。
+- 结构化摘要以可选 `summary_json` 字段随 `compaction` 旁路记录落盘，重启后回填——增量摘要跨重启仍成立；旧版本程序读取含该字段的新记录不受影响（serde 忽略未知字段），本程序读取旧记录（无该字段）退化为全量重建路径。
+- 增量摘要时上次摘要以结构化 JSON 随输入下发，模型输出完整更新后的结构；旧记录无 JSON 时退化为文本块行为。
+- 文件变更跟踪：被移出上下文的消息中，成功的 `write` / `edit` 记 `modified`，`read` / `glob` / `ls` 记 `seen`（`grep` 等其他工具不采集），失败结果不升级状态。清单进摘要输入的 Critical Context 提示段，容量 512 条按最近访问淘汰；该清单不落盘，重启后从零累积。
+
 ## session 层
 
 ### session.default_key
@@ -262,7 +316,34 @@ checkpoint 兜底写盘的字节阈值，按本回合**累计未落盘的消息�
 - 类型：`usize`
 - 默认值：`50`
 
-checkpoint 兜底写盘的轮次阈值，按本回合自上次快照以来经过的轮数计。与 `checkpoint_max_bytes` 任一命中即触发部分快照；`0` 的含义同上（禁用该维度）。
+checkpoint 兜底写盘的轮次阈值，按本回合自上次快照以来经过的轮数计。与 ``checkpoint_max_bytes` 任一命中即触发部分快照；`0` 的含义同上（禁用该维度）。
+
+## budget 层
+
+按会话累计用量设置限额，触限即在下一轮开始前熔断，避免长跑任务无限消耗。账本是内存态：同一会话跨回合累计，进程重启后清零；不做账单级持久化。
+
+### budget.session_max_tokens
+
+- 类型：`i64`
+- 默认值：`0`（不限额）
+
+会话累计 token 上限。累计量按每次助手消息上报的 `totalTokens` 求和（未上报时回落各分量之和），在一个回合内的多轮工具调用与跨回合之间都累计。达到上限时返回 `agent.budget_exceeded`，错误消息写明维度和数值（例如 `session tokens 512000/500000`）。已产出的消息保留在转录，可直接续跑；续跑会再次检查，账本未清零前不会放行。
+
+### budget.session_max_cost
+
+- 类型：`f64`
+- 默认值：`0.0`（不限额）
+
+会话累计费用上限，单位为提供方上报的费用单位（通常为美元）。比较按纳美元整数化后进行，避免浮点累加误差导致临界误判。提供方未上报费用（累计为 0）时该维度不熔断，与「0 = 不限额」语义一致。
+
+### budget.model_max_tokens
+
+- 类型：`i64`
+- 默认值：`0`（不限额）
+
+单个模型维度的累计 token 上限。只检查本轮请求实际使用的模型（路由 fallback 后按实际执行模型归因），切到另一个模型后不受前者累计影响。未命中任何模型维度时限额不生效。
+
+> 与 compat 开关的衔接：若 provider 配了 `supports_usage_in_streaming = false`，其用量上报为 0，账本如实累计为 0，不会误判为超限，也不会推断补值——此时预算额度实际不起作用，需要换用上报 usage 的通道。
 
 ## tools 层
 

@@ -23,9 +23,7 @@ use tokio::{
 /// JSONL 记录版本号。
 const RECORD_VERSION: u32 = 1;
 
-/// 进程内记录序号：与时间戳一起构成记录 `id`（28 号 §4.6 约束 3，
-/// 不引入 uuid 依赖；跨重启冲突概率极低，严格去重由 Phase 2 的
-/// `run_id` 方案承担）。
+/// 进程内记录序号：与时间戳一起构成记录 `id`。
 static RECORD_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// 生成 JSONL 消息记录的 `id`：`m{ts:x}-{seq:x}`，进程内唯一。
@@ -33,6 +31,10 @@ fn next_record_id(ts: i64) -> String {
   let seq = RECORD_SEQ.fetch_add(1, Ordering::Relaxed);
   format!("m{ts:x}-{seq:x}")
 }
+
+/// 快照记录的固定 `run_id`：快照不属于任何回合，仅作溯源标记。
+/// 回放 / 投影按 `type` 过滤，该值不参与任何回合语义。
+const SNAPSHOT_RUN_ID: &str = "snapshot";
 
 /// 编码后文件名的最大字符数（超过则截断并追加摘要后缀）。
 const MAX_ENCODED_LEN: usize = 120;
@@ -56,7 +58,7 @@ pub struct SessionReplay {
   pub compaction: Option<CompactionCache>,
 }
 
-/// 消息节点（28 号 §5.2 分支拓扑入口）。
+/// 消息节点。
 ///
 /// `load` 默认从「当前活跃叶节点」（文件中最后一条 message 记录）沿
 /// `parent_id` 回溯构建转录；`load_leaf` 可读取任意历史节点路径。
@@ -73,7 +75,26 @@ pub struct MessageNode {
   pub message: Message,
 }
 
-/// 长期记忆投影器读取的单条会话记录（33 号 §6.2）。
+/// 命名快照记录：`type=snapshot` 行的读侧投影。
+///
+/// 快照只是给某个节点起名字的标签：不进转录、不决定读取起点，
+/// 回滚解析与 `/snapshots` 列表展示用。`line` 按文件序递增，
+/// 同名快照取最后一条为最新。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionSnapshot {
+  /// 记录所在行号（从 1 起始）。
+  pub line: usize,
+  /// 快照名（允许重名，后者覆盖展示）。
+  pub name: String,
+  /// 指向的节点 id。
+  pub node_id: String,
+  /// 打标时间（Unix 毫秒）。
+  pub ts: i64,
+  /// 固定为 `snapshot` 的溯源标记。
+  pub run_id: String,
+}
+
+/// 长期记忆投影器读取的单条会话记录。
 ///
 /// `line` 是 1-based 物理行号，是续投 / 排序的唯一键；不复用
 /// [`MessageNode`]，因为投影还需要 `ts` 与 `run_end` 行号。
@@ -106,6 +127,9 @@ struct ReplayCollection {
   partials: Vec<(usize, String, Vec<Message>)>,
   /// run_end 闭合标记集合。
   completed_runs: HashSet<String>,
+  /// 命名快照记录：不参与转录回放，仅供
+  /// [`list_snapshots`](JsonlSessionStore::list_snapshots) 检索。
+  snapshots: Vec<SessionSnapshot>,
   diagnostics: Vec<ReplayDiagnostic>,
   compaction: Option<CompactionCache>,
   torn_tail: bool,
@@ -135,9 +159,9 @@ pub enum ReplayDiagnosticCode {
   /// `compaction` 摘要记录损坏 / 字段缺失（忽略记录，不中断回放）。
   StaleCompaction,
   /// 存在异常中断（OOM / SIGKILL / 断电）的未闭合回合：无任何
-  /// `message` 记录，转录以 `partial` 兜底快照恢复（28 号 §4.5）。
+  /// `message` 记录，转录以 `partial` 兜底快照恢复。
   InterruptedRunRecovered,
-  /// `parent_id` 指向不存在的节点（28 号 §5.2）；该节点按根处理，
+  /// `parent_id` 指向不存在的节点；该节点按根处理，
   /// 回溯路径止于此处。
   DanglingParent,
 }
@@ -153,7 +177,7 @@ impl JsonlSessionStore {
 
   /// 追加一批消息（回合级原子写），每条记录携带本回合 `run_id`。
   ///
-  /// 线性追加（28 号 Phase 1 语义）：`parent_id` 均为 `null`，回放时
+  /// 线性追加：`parent_id` 均为 `null`，回放时
   /// 按文件序解析为前一条消息的子节点。分支写入用
   /// [`append_with_parent`](Self::append_with_parent)。
   ///
@@ -169,7 +193,7 @@ impl JsonlSessionStore {
     self.append_with_parent(key, run_id, None, messages).await
   }
 
-  /// 追加一批消息并挂接到指定父节点（28 号 §5.2 分支写入）。
+  /// 追加一批消息并挂接到指定父节点。
   ///
   /// `parent_id = None` 等价于 [`append`](Self::append)（线性尾部）；
   /// `Some(id)` 时本批**第一条**消息挂到该历史节点，批内后续消息依次
@@ -256,7 +280,7 @@ impl JsonlSessionStore {
     file.write_all(buffer.as_bytes()).await.map_err(|err| {
       session_create_failed(key, format!("append session file: {err}"))
     })?;
-    // 写时强同步（28 号 §4.4）：正常转录与 compaction 同等耐久性，
+    // 写时强同步：正常转录与 compaction 同等耐久性，
     // 进程崩溃 / 断电时已写入的回合产出不丢。LLM 单轮数十秒，
     // 几毫秒刷盘成本可忽略。
     file.sync_all().await.map_err(|err| {
@@ -286,6 +310,7 @@ impl JsonlSessionStore {
     &self,
     key: &str,
     cache: &CompactionCache,
+    kept_message_ids: Option<&[String]>,
   ) -> RiboResult<()> {
     let encoded = SessionKeyCodec::encode(key)?;
     let path = self.root.join(format!("{encoded}.jsonl"));
@@ -303,6 +328,8 @@ impl JsonlSessionStore {
         checkpoint: cache.checkpoint_fingerprint.to_string(),
         model: &cache.summarizer_model,
         ts: cache.generated_at,
+        summary_json: cache.summary_json.as_ref(),
+        kept_message_ids,
       },
     };
     let line = serde_json::to_string(&record).map_err(|err| {
@@ -349,7 +376,7 @@ impl JsonlSessionStore {
     Ok(())
   }
 
-  /// 追加一条软阈值兜底快照（28 号 §4.3 Phase 3）。
+  /// 追加一条软阈值兜底快照。
   ///
   /// 写「截至当前的全部回合产出」；与 `append` / `append_compaction`
   /// 共用逐键写锁，不与正常回合写交错。空快照不写（无兜底价值）。
@@ -410,7 +437,7 @@ impl JsonlSessionStore {
     Ok(())
   }
 
-  /// 追加一条回合闭合标记（28 号 §4.3 Phase 3）。
+  /// 追加一条回合闭合标记。
   ///
   /// 回合收尾（成功全量落盘或失败补写完成）后写入；回放侧据此判定
   /// 该 `run_id` 的 `partial` 快照可安全忽略。文件不存在时自动补
@@ -461,6 +488,87 @@ impl JsonlSessionStore {
       "run end marker appended"
     );
     Ok(())
+  }
+
+  /// 追加一条命名快照记录。
+  ///
+  /// 快照是节点标签，不进转录：`load` 回放忽略该记录（本程序按已知
+  /// 类型静默跳过；旧程序记 `UnknownRecordType` 诊断不中断回放）。
+  /// 重名允许——[`list_snapshots`](Self::list_snapshots) 按文件序返回，
+  /// 展示方取同名最后一条为最新。文件不存在时自动补 meta 首行。
+  ///
+  /// # Errors
+  ///
+  /// 键编码 / 目录创建 / 序列化 / 写入失败 → `agent.session_create_failed`。
+  pub async fn append_snapshot(
+    &self,
+    key: &str,
+    name: &str,
+    node_id: &str,
+  ) -> RiboResult<()> {
+    let encoded = SessionKeyCodec::encode(key)?;
+    let lock = self.write_lock(&encoded);
+    let _guard = lock.lock().await;
+
+    let (mut file, needs_meta) = self.open_for_append(key, &encoded).await?;
+
+    let record = WriteRecord {
+      v: RECORD_VERSION,
+      body: WriteBody::Snapshot {
+        name,
+        node_id,
+        ts: now_ms(),
+        run_id: SNAPSHOT_RUN_ID,
+      },
+    };
+    let line = serde_json::to_string(&record).map_err(|err| {
+      session_create_failed(key, format!("serialize snapshot record: {err}"))
+    })?;
+
+    let mut buffer = String::new();
+    if needs_meta {
+      buffer.push_str(&self.render_meta(key)?);
+    }
+    buffer.push_str(&line);
+    buffer.push('\n');
+
+    file.write_all(buffer.as_bytes()).await.map_err(|err| {
+      session_create_failed(key, format!("append snapshot record: {err}"))
+    })?;
+    file.sync_all().await.map_err(|err| {
+      session_create_failed(key, format!("sync snapshot record: {err}"))
+    })?;
+
+    tracing::info!(
+      session_key = %key,
+      snapshot = %name,
+      node_id = %node_id,
+      "snapshot record appended"
+    );
+    Ok(())
+  }
+
+  /// 列出会话的全部命名快照（文件序，`line` 递增）。
+  ///
+  /// 复用回放解析（损坏行容错口径与 [`load`](Self::load) 一致）；
+  /// 文件不存在返回空列表。
+  ///
+  /// # Errors
+  ///
+  /// 文件读取失败 → `agent.context_build_error`。
+  pub async fn list_snapshots(
+    &self,
+    key: &str,
+  ) -> RiboResult<Vec<SessionSnapshot>> {
+    let encoded = SessionKeyCodec::encode(key)?;
+    let path = self.root.join(format!("{encoded}.jsonl"));
+    if !fs::try_exists(&path).await.unwrap_or(false) {
+      return Ok(Vec::new());
+    }
+    let content = fs::read_to_string(&path).await.map_err(|err| {
+      context_build_error(key, format!("read session file: {err}"))
+    })?;
+    Ok(Self::collect_replay(key, &content).snapshots)
   }
 
   /// 打开会话文件并判断是否需要补 meta 首行（逐键锁由调用方持有）。
@@ -536,6 +644,7 @@ impl JsonlSessionStore {
               checkpoint_fingerprint: checkpoint,
               summarizer_model: record.model,
               generated_at: record.ts,
+              summary_json: record.summary_json,
             });
           }
           Err(_) => tracing::warn!(
@@ -568,8 +677,7 @@ impl JsonlSessionStore {
     self.load_impl(key, None).await
   }
 
-  /// 按指定节点（叶或任意历史节点）回溯历史路径（28 号 §5.2
-  /// `get_history(leaf_id)`）；传入非叶节点即得到「到该节点为止」的前缀。
+  /// 按指定节点（叶或任意历史节点）回溯历史路径；传入非叶节点即得到「到该节点为止」的前缀。
   ///
   /// 与 [`load`](Self::load) 的差别：**不追加 partial 恢复消息**——快照
   /// 属于当前活跃回合，不应混入指定历史节点的视图。
@@ -657,7 +765,7 @@ impl JsonlSessionStore {
       ..SessionReplay::default()
     };
 
-    // 分支回溯（28 号 §5.2）：按 id 找叶节点，沿 parent_id 逐级回溯，
+    // 分支回溯：按 id 找叶节点，沿 parent_id 逐级回溯，
     // 反序得到根→叶的完整路径。visited 防止手工构造的环导致死循环。
     let index_by_id: HashMap<String, usize> = collected
       .nodes
@@ -690,7 +798,7 @@ impl JsonlSessionStore {
     }
     path_nodes.reverse();
     // 活跃叶路径携带各自行号：与 partial 恢复消息按行号合并，保证中断
-    // 回合的恢复消息位于其后新回合的 message 之前（28 号 §4.5）。
+    // 回合的恢复消息位于其后新回合的 message 之前。
     let mut events: Vec<(usize, Message)> = path_nodes
       .into_iter()
       .map(|node| (node.line, node.message))
@@ -735,7 +843,7 @@ impl JsonlSessionStore {
     events.sort_by_key(|(line, _)| *line);
     replay.messages = events.into_iter().map(|(_, message)| message).collect();
 
-    // TornTail 物理截断自愈（28 号 §4.4）：坏行永久留在文件里会让
+    // TornTail 物理截断自愈：坏行永久留在文件里会让
     // 每次回放都重复报诊断，且后续 append 会在半行之后继续追加。
     if collected.torn_tail {
       self
@@ -758,6 +866,16 @@ impl JsonlSessionStore {
       );
     }
     Ok(replay)
+  }
+
+  /// 会话文件的磁盘路径（crates 内诊断模块使用；回放按行解析）。
+  ///
+  /// # Errors
+  ///
+  /// 键编码失败 → `agent.session_create_failed`。
+  pub(crate) fn session_file_path(&self, key: &str) -> RiboResult<PathBuf> {
+    let encoded = SessionKeyCodec::encode(key)?;
+    Ok(self.root.join(format!("{encoded}.jsonl")))
   }
 
   /// 会话文件是否存在（IO 错误按不存在处理并告警）。
@@ -1068,6 +1186,7 @@ impl JsonlSessionStore {
                   checkpoint_fingerprint: checkpoint,
                   summarizer_model: record.model,
                   generated_at: record.ts,
+                  summary_json: record.summary_json,
                 });
               }
               Err(err) => {
@@ -1093,6 +1212,33 @@ impl JsonlSessionStore {
               collection.diagnostics.push(ReplayDiagnostic {
                 line,
                 code: ReplayDiagnosticCode::StaleCompaction,
+              });
+            }
+          }
+        }
+        Some("snapshot") => {
+          // 快照记录只是节点标签：不进转录、不决定读取起点；解析失败与
+          // run_end 同口径记 CorruptLine，不中断回放。
+          match serde_json::from_value::<SnapshotRecord>(value.clone()) {
+            Ok(record) => {
+              collection.snapshots.push(SessionSnapshot {
+                line,
+                name: record.name,
+                node_id: record.node_id,
+                ts: record.ts,
+                run_id: record.run_id,
+              });
+            }
+            Err(err) => {
+              tracing::warn!(
+                session_key = %key,
+                line,
+                error = %err,
+                "corrupt snapshot record ignored during replay"
+              );
+              collection.diagnostics.push(ReplayDiagnostic {
+                line,
+                code: ReplayDiagnosticCode::CorruptLine,
               });
             }
           }
@@ -1141,7 +1287,7 @@ impl JsonlSessionStore {
     Ok(format!("{line}\n"))
   }
 
-  /// 供长期记忆投影器读取会话 JSONL（33 号 §6.2）。
+  /// 供长期记忆投影器读取会话 JSONL。
   ///
   /// 容错口径与 [`load`](Self::load) 一致：非 JSON 行（含并发写时读到
   /// 的半行）跳过 + 告警，字段非法的 `message` / `partial` / `run_end`
@@ -1350,19 +1496,19 @@ enum WriteBody<'a> {
   },
   Message {
     ts: i64,
-    /// 消息唯一标识（28 号 §4.1）；回放据此构建分支拓扑索引，
+    /// 消息唯一标识；回放据此构建分支拓扑索引，
     /// 也是 `parent_id` 的指向目标。
     id: String,
-    /// 产出该消息的回合唯一标识（28 号 §4.2 Phase 2）；同一回合的
+    /// 产出该消息的回合唯一标识；同一回合的
     /// 成功落盘与失败补写共用同一 ID。旧文件无此字段，回放按线性
     /// 顺序照常处理（serde 缺字段不影响手写 Value 解析路径）。
     run_id: &'a str,
     /// 父节点指向；`null` = 追加到线性尾部（回放按文件序解析为前一条），
-    /// `Some(id)` = 从历史节点分支（28 号 §5.2）。
+    /// `Some(id)` = 从历史节点分支。
     parent_id: Option<&'a str>,
     message: &'a Message,
   },
-  /// 软阈值兜底快照（28 号 §4.3 Phase 3）：写「截至当前的全部回合产出」。
+  /// 软阈值兜底快照：写「截至当前的全部回合产出」。
   /// 回放以 `message` 记录为权威，仅当回合中断且无任何 `message` 记录时
   /// 以此恢复；因此同一回合的多次快照不会造成重复。
   Partial {
@@ -1370,7 +1516,7 @@ enum WriteBody<'a> {
     messages: &'a [Message],
     created_at: i64,
   },
-  /// 回合闭合标记（28 号 §4.3 Phase 3）：出现即表示该 `run_id` 的落盘
+  /// 回合闭合标记：出现即表示该 `run_id` 的落盘
   /// 已结束（成功全量落盘或失败补写完成），其 `partial` 记录可安全忽略。
   RunEnd {
     run_id: &'a str,
@@ -1384,16 +1530,44 @@ enum WriteBody<'a> {
     checkpoint: String,
     model: &'a str,
     ts: i64,
+    /// 结构化摘要原始 JSON（新增可选字段）；`None` 时不写入，
+    /// 旧程序读新记录按 serde 默认忽略未知字段，兼容已核实。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    summary_json: Option<&'a serde_json::Value>,
+    /// 压缩时保留的近期消息节点 id（新增可选字段）：压缩对比视图
+    /// 据此精确重建「当时送入模型的序列」。仅新会话（message 记录带
+    /// id）写入；旧会话传 `None`——不得对旧记录写出引用不存在 id 的
+    /// 字段。`None` 时不写入，读取兼容同 `summary_json`。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    kept_message_ids: Option<&'a [String]>,
+  },
+  /// 命名快照记录：给节点起名字的标签，不进转录。
+  /// 旧程序遇到该类型按 `UnknownRecordType` 诊断跳过，不中断回放。
+  Snapshot {
+    name: &'a str,
+    node_id: &'a str,
+    ts: i64,
+    /// 固定 `snapshot`（不参与回合语义，仅溯源）。
+    run_id: &'a str,
   },
 }
 
 /// 读侧摘要记录载荷：与 `WriteBody::Compaction` 字段一一对应。
+///
+/// 未启用 `deny_unknown_fields`：旧程序读新记录（含 `summary_json`）
+/// 按 serde 默认忽略未知字段；本程序读旧记录（无 `summary_json`）取
+/// `None`——新旧格式两侧兼容（兼容性已核实）。
 #[derive(Deserialize)]
 struct CompactionRecord {
   summary: String,
   checkpoint: String,
   model: String,
   ts: i64,
+  /// 结构化摘要原始 JSON；旧记录无此字段时为 `None`。
+  summary_json: Option<serde_json::Value>,
+  // `kept_message_ids`（可选字段）不由本结构读出：回放模块
+  // 自行按行解析原始 JSON（含摘要全文与保留集），这里只消费缓存
+  // 恢复所需的四字段 + summary_json。
 }
 
 /// 读侧兜底快照载荷：与 `WriteBody::Partial` 字段一一对应。
@@ -1406,6 +1580,18 @@ struct PartialRecord {
 /// 读侧回合闭合标记载荷：与 `WriteBody::RunEnd` 字段一一对应。
 #[derive(Deserialize)]
 struct RunEndRecord {
+  run_id: String,
+}
+
+/// 读侧命名快照载荷：与 `WriteBody::Snapshot` 字段一一对应。
+/// `ts` / `run_id` 带默认值：手写或半成品的快照行仍可解析出核心字段。
+#[derive(Deserialize)]
+struct SnapshotRecord {
+  name: String,
+  node_id: String,
+  #[serde(default)]
+  ts: i64,
+  #[serde(default)]
   run_id: String,
 }
 
@@ -1605,8 +1791,9 @@ mod tests {
       checkpoint_fingerprint: 12_345,
       summarizer_model: "glm-4.5-flash".to_string(),
       generated_at: 999,
+      summary_json: None,
     };
-    store.append_compaction("s1", &cache).await.unwrap();
+    store.append_compaction("s1", &cache, None).await.unwrap();
 
     // 记录在原消息之后
     let file = dir.join("s1.jsonl");
@@ -1635,8 +1822,9 @@ mod tests {
       checkpoint_fingerprint: 1,
       summarizer_model: "m".to_string(),
       generated_at: 2,
+      summary_json: None,
     };
-    store.append_compaction("solo", &cache).await.unwrap();
+    store.append_compaction("solo", &cache, None).await.unwrap();
 
     let content = std::fs::read_to_string(dir.join("solo.jsonl")).unwrap();
     let meta_count = content
@@ -1695,8 +1883,7 @@ mod tests {
     assert_eq!(replay.messages.len(), 2);
   }
 
-  // 场景：消息记录携带 id / parent_id / run_id 预留字段（28 号 §4.1、
-  // §4.2 Phase 2）。
+  // 场景：消息记录携带 id / parent_id / run_id 预留字段。
   // 预期：每条记录有非空 id 与传入的 run_id，parent_id 为 null；
   // 多次 append 的 id 不重复，run_id 按批次各归其回合。
   #[tokio::test]
@@ -1746,7 +1933,7 @@ mod tests {
     );
   }
 
-  // 场景：TornTail 物理截断自愈（28 号 §4.4）。
+  // 场景：TornTail 物理截断自愈。
   // 预期：本次回放保留 TornTail 诊断；文件被截回最后合法 '\n'；
   // 截断后继续 append，再次回放干净且消息完整。
   #[tokio::test]
@@ -2034,7 +2221,7 @@ mod tests {
     );
   }
 
-  // 场景：从历史节点分支写入，活跃叶与历史叶各自回放（28 号 §5.2）。
+  // 场景：从历史节点分支写入，活跃叶与历史叶各自回放。
   // 预期：默认 load 只含新分支路径；load_leaf 仍可取回旧分支完整路径。
   #[tokio::test]
   async fn branch_write_active_leaf_and_load_leaf() {
@@ -2162,5 +2349,62 @@ mod tests {
     assert_eq!(nodes[0].id, "legacy-2");
     assert_eq!(nodes[1].id, "legacy-3");
     assert_eq!(nodes[1].parent_id.as_deref(), Some("legacy-2"));
+  }
+
+  // 场景：打标 → 重启（新 store 实例）→ list_snapshots 可见。
+  // 预期：快照记录落盘、指向正确节点、load 回放无 UnknownRecordType
+  // 诊断（本程序把 snapshot 当已知类型静默跳过）。
+  #[tokio::test]
+  async fn snapshot_roundtrip_survives_restart_without_diagnostics() {
+    let dir = crate::test_util::test_dir(
+      "snapshot_roundtrip_survives_restart_without_diagnostics",
+    );
+    let store = JsonlSessionStore::new(dir.clone());
+    store.append("s1", "r1", &[user_msg("hi")]).await.unwrap();
+
+    let nodes = store.list_nodes("s1").await.unwrap();
+    store
+      .append_snapshot("s1", "before-edit", &nodes[0].id)
+      .await
+      .unwrap();
+
+    // 重启：新实例同目录
+    let store2 = JsonlSessionStore::new(dir);
+    let snapshots = store2.list_snapshots("s1").await.unwrap();
+    assert_eq!(snapshots.len(), 1);
+    assert_eq!(snapshots[0].name, "before-edit");
+    assert_eq!(snapshots[0].node_id, nodes[0].id);
+    assert_eq!(snapshots[0].run_id, SNAPSHOT_RUN_ID);
+
+    // 回放不受快照行影响：无未知类型诊断，消息照常
+    let replay = store2.load("s1").await.unwrap();
+    assert_eq!(replay.messages, vec![user_msg("hi")]);
+    assert!(replay.diagnostics.is_empty());
+  }
+
+  // 场景：无快照的会话 list_snapshots 返回空；重名允许且
+  // 文件序保留（展示方取最后一条为最新）。
+  #[tokio::test]
+  async fn snapshots_empty_for_unknown_key_and_duplicates_preserved() {
+    let dir = crate::test_util::test_dir(
+      "snapshots_empty_for_unknown_key_and_duplicates_preserved",
+    );
+    let store = JsonlSessionStore::new(dir);
+    assert!(store.list_snapshots("ghost").await.unwrap().is_empty());
+
+    store.append("s1", "r1", &[user_msg("hi")]).await.unwrap();
+    let nodes = store.list_nodes("s1").await.unwrap();
+    store
+      .append_snapshot("s1", "same-name", &nodes[0].id)
+      .await
+      .unwrap();
+    store
+      .append_snapshot("s1", "same-name", &nodes[0].id)
+      .await
+      .unwrap();
+
+    let snapshots = store.list_snapshots("s1").await.unwrap();
+    assert_eq!(snapshots.len(), 2);
+    assert_eq!(snapshots[0].line + 1, snapshots[1].line);
   }
 }

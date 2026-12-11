@@ -36,7 +36,10 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-  error::{context_build_error, max_iterations, session_busy, tool_exec_error},
+  error::{
+    budget_exceeded, context_build_error, max_iterations, session_busy,
+    tool_exec_error,
+  },
   events::AgentEvent,
   session::Session,
   traits::{AgentEmitter, ToolProvider},
@@ -215,7 +218,7 @@ pub async fn run_agent_loop(
       })
     }
     Err(err) => {
-      // 失败路径填充产出归集器（28 号 §4.2 Phase 2）：调用方据此按
+      // 失败路径填充产出归集器：调用方据此按
       // run_id 精确补写落盘，替代「调用前后快照长度切片」。mem::take
       // 移动全部产出，无复制；成功路径归集器保持为空，调用方直接
       // 消费返回值。锁中毒仅告警——调用方读锁时同样中毒并跳过补写，
@@ -230,9 +233,8 @@ pub async fn run_agent_loop(
       }
       // 带 error 文本：max_iterations 等错误在 message 中携带「N > M」
       // 轮次，失败日志单条即可读到耗尽点，无需逐行回数 turn start。
-      // 字段清单与 29 号合并设计（28 号 §4.2）：run_id / error_code /
-      // error 在此，turn / last_phase / 工具计数 / elapsed 由
-      // log_turn_finish 的同回合告警补齐。
+      // run_id / error_code / error 在此，turn / last_phase /
+      // 工具计数 / elapsed 由 log_turn_finish 的同回合告警补齐。
       tracing::warn!(
         session_key = %session.key,
         run_id = %config.attribution.run_id,
@@ -285,7 +287,7 @@ async fn run_loop(
   let mut turns: usize = 0;
   let mut tracker = TurnTracker::new(turns);
 
-  // 软阈值 checkpoint 统计（28 号 §4.3 Phase 3）：自上次快照以来的
+  // 软阈值 checkpoint 统计：自上次快照以来的
   // 轮次与未落盘差量字节（含 JSON 序列化开销的近似）。轮首触发后清零。
   let mut checkpoint_turns = 0usize;
   let mut checkpoint_bytes = 0usize;
@@ -296,8 +298,8 @@ async fn run_loop(
     while has_more_tool_calls || !pending.is_empty() {
       // 软阈值 checkpoint 兜底：触发点位于上一轮 CheckingCancellation
       // 判定续跑之后、本轮 BuildingRequest 之前——写盘的几毫秒 IO 与
-      // 「准备下一轮」的阶段语义一致（29 号 phase 无需改动）。快照写
-      // 「截至当前的全部回合产出」（28 号 §4.6 约束 4），回放侧以
+      // 「准备下一轮」的阶段语义一致。快照写「截至当前的全部回合产出」，
+      // 回放侧以
       // message 记录为权威、仅在回合中断无任何 message 记录时以
       // partial 恢复，因此多次快照不会造成重复。checkpoint 是尽力
       // 而为的兜底（回合收尾仍全量落盘），写失败仅告警并放弃本次
@@ -370,6 +372,41 @@ async fn run_loop(
         return Err(max_iterations(turns, config.max_iterations));
       }
 
+      // 预算熔断：轮首查会话账本累计，语义与 max_iterations 一致——
+      // 已产出消息保留在转录（入口收尾写回），可续跑。这里用本轮请求
+      // 目标模型（deps.model）作单模型维度检查键；后续模型路由切换
+      // 落地后由路由解析的实际模型替换该取值，检查语义不变。
+      if !config.budget.is_unlimited() {
+        let snapshot = config.usage.snapshot();
+        if let Some(breach) =
+          config.budget.check(&snapshot, deps.model.as_str())
+        {
+          tracing::warn!(
+            session_key = %session_key,
+            detail = %breach.detail,
+            "budget fused at turn start"
+          );
+          enter_and_emit(
+            &mut tracker,
+            TurnPhase::FinalizingTurn,
+            turns,
+            emitter,
+          );
+          emitter
+            .emit(AgentEvent::AgentEnd {
+              messages: new_messages.clone(),
+            })
+            .await;
+          log_turn_finish(
+            &tracker.finish(),
+            session_key,
+            &config.attribution.run_id,
+            None,
+          );
+          return Err(budget_exceeded(session_key, breach.detail));
+        }
+      }
+
       if turns > 1 {
         emitter.emit(AgentEvent::TurnStart).await;
       }
@@ -404,6 +441,24 @@ async fn run_loop(
         progress.events_processed += stream_events;
       });
       tracker.note_usage(&assistant.usage);
+      // 助手消息产生时即并入账本（不等回合收尾），归因到实际
+      // 执行模型——fallback / override 后 `response_model` 才有值。
+      let actual_model = assistant
+        .response_model
+        .as_deref()
+        .unwrap_or(&assistant.model);
+      config
+        .usage
+        .record_assistant(&assistant.usage, actual_model);
+      tracing::debug!(
+        session_key = %session_key,
+        run_id = %config.attribution.run_id,
+        model = %actual_model,
+        input = assistant.usage.input,
+        output = assistant.usage.output,
+        cost = assistant.usage.cost.total,
+        "assistant usage recorded"
+      );
       let assistant_message = Message::from(assistant.clone());
       checkpoint_bytes += estimate_message_bytes(&assistant_message);
       context.messages.push(assistant_message.clone());
@@ -488,6 +543,10 @@ async fn run_loop(
       let batch =
         execute_tool_batch(deps, &calls, truncated, config, emitter).await;
 
+      // 工具维度只记调用数与成败（不记 token——无法可靠归因）。
+      for result in &batch.messages {
+        config.usage.record_tool(&result.tool_name, result.is_error);
+      }
       let tool_calls_total = calls.len();
       let tool_calls_failed = batch
         .messages
@@ -638,7 +697,7 @@ fn enter_and_emit(
 ///
 /// 工具计数取运行级总计 `totals`（跨轮求和），避免长运行末轮无工具
 /// 时被误读为「整次运行没有工具」；轮级计数不再进日志。
-/// `run_id` 为本次回合唯一标识（28 号 §4.2 Phase 2 合并字段清单）：
+/// `run_id` 为本次回合唯一标识：
 /// 与 JSONL 消息记录、Harness 补写日志共用同一 ID，单条日志即可
 /// 关联「哪次回合、哪个阶段、多少产出」。
 fn log_turn_finish(
@@ -1145,7 +1204,7 @@ fn user_facing_tool_error_text(err: &RiboError) -> String {
 mod tests {
   use std::sync::{Arc, Mutex};
 
-  use ra_core::message::{StopReason, UserContent};
+  use ra_core::message::{StopReason, Usage, UserContent};
   use ra_provider::{
     adapters::mock::{MockProvider, MockStep},
     context::Context as ProviderContext,
@@ -1157,7 +1216,9 @@ mod tests {
   use crate::{
     adapter::ToolManagerAdapter,
     emit::CollectorEmitter,
-    error::{CONTEXT_BUILD_ERROR, MAX_ITERATIONS, SESSION_BUSY},
+    error::{
+      BUDGET_EXCEEDED, CONTEXT_BUILD_ERROR, MAX_ITERATIONS, SESSION_BUSY,
+    },
     test_support::*,
     traits::{
       ContextProvider, PassthroughContextProvider, RunPersister,
@@ -1165,11 +1226,12 @@ mod tests {
     },
     turn_state::TurnProgress,
     types::{CheckpointPolicy, CheckpointSink},
+    usage::{BudgetConfig, ToolUsage},
   };
   use ra_tools::manager::ToolManager;
 
   /// checkpoint 桩：记录 persist_partial 调用（run_id + 快照条数），
-  /// 可注入失败（28 号 §4.3 Phase 3 触发语义测试）。
+  /// 可注入失败以覆盖写盘异常分支。
   #[derive(Default)]
   struct RecordingPersister {
     calls: std::sync::Mutex<Vec<PartialCall>>,
@@ -1550,7 +1612,7 @@ mod tests {
     assert_eq!(result.tool_call_id, "c1");
     assert!(!result.is_error);
 
-    // 失败路径填充产出归集器（28 号 §4.2 Phase 2）：调用方据此补写
+    // 失败路径填充产出归集器：调用方据此补写
     assert_eq!(
       run
         .config
@@ -2768,7 +2830,7 @@ mod tests {
     assert!(matches!(events.last(), Some(AgentEvent::AgentEnd { .. })));
   }
 
-  // 场景：软阈值 checkpoint——字节阈值触发（28 号 §4.3 Phase 3）。
+  // 场景：软阈值 checkpoint——字节阈值触发。
   // 预期：第一轮产出超过 1 字节 → 第二轮轮首触发一次 persist_partial，
   // 快照为「截至当时的全部回合产出」且 run_id 归属本回合；触发后计数
   // 清零，本回合不再重复触发；回合最终正常收敛。
@@ -2807,7 +2869,7 @@ mod tests {
     );
   }
 
-  // 场景：软阈值 checkpoint——轮次阈值触发（28 号 §4.3 Phase 3）。
+  // 场景：软阈值 checkpoint——轮次阈值触发。
   // 预期：max_turns=1 时第二轮轮首触发一次；回合完成。
   #[tokio::test]
   async fn checkpoint_partial_triggered_by_turn_threshold() {
@@ -2861,5 +2923,204 @@ mod tests {
     assert_eq!(report.outcome, LoopOutcome::Completed);
     assert_eq!(report.new_messages.len(), 4, "产出完整不丢失");
     assert!(persister.snapshot().is_empty(), "失败不产生成功调用记录");
+  }
+
+  /// 构造带指定用量与归属模型的助手消息步骤（mock 会改写 `model`，
+  /// 但保留 `response_model`，用它承载「实际执行模型」归因）。
+  fn usage_step(tokens: i64, cost: f64, actual_model: &str) -> MockStep {
+    let actual_model = actual_model.to_string();
+    complete_with(move |_ctx| {
+      let mut assistant = text_assistant("reply");
+      assistant.usage = Usage {
+        input: tokens,
+        total_tokens: tokens,
+        cost: ra_core::message::UsageCost {
+          total: cost,
+          ..ra_core::message::UsageCost::default()
+        },
+        ..Usage::zero()
+      };
+      assistant.response_model = Some(actual_model.clone());
+      (StopReason::Stop, assistant)
+    })
+  }
+
+  // 场景：账本三维聚合——一次回合内助手用量按实际模型归因，
+  // 工具调用计入 by_tool（三个维度都能出数）。
+  // 预期：total token 与 by_model 项相等，by_tool 记录 echo 调用 1 次成功。
+  #[tokio::test]
+  async fn ledger_records_three_dimensions_in_loop() {
+    let mut tool_assistant = assistant_with_tool_calls(vec![tool_call(
+      "c1",
+      "echo",
+      serde_json::json!({ "text": "hi" }),
+    )]);
+    tool_assistant.usage = Usage {
+      input: 30,
+      total_tokens: 30,
+      ..Usage::zero()
+    };
+    tool_assistant.response_model = Some("routed-model".to_string());
+    let run = test_run_tuned(
+      vec![
+        complete_step(StopReason::ToolUse, tool_assistant),
+        complete_step(StopReason::Stop, text_assistant("done")),
+      ],
+      |session| MockTools::new(ToolBehavior::Ok).with_session(session),
+      |config| config,
+    );
+
+    drive(&run, input()).await.expect("回合应完成");
+    let snapshot = run.session.usage().snapshot();
+
+    // 两次助手消息：首条 30 token（归因 routed-model）、末条 0。
+    assert_eq!(snapshot.total.total_tokens, 30);
+    assert_eq!(snapshot.by_model["routed-model"].total_tokens, 30);
+    assert_eq!(snapshot.by_model["mock-model"].total_tokens, 0);
+    assert_eq!(
+      snapshot.by_tool["echo"],
+      ToolUsage {
+        calls: 1,
+        succeeded: 1,
+        failed: 0,
+      }
+    );
+  }
+
+  // 场景：compat 关 usage 的 provider 上报全 0——账本如实累计为 0。
+  // 预期：total 非负、非 NaN，不产生熔断。
+  #[tokio::test]
+  async fn zero_reported_usage_accumulates_to_zero() {
+    let run = test_run_tuned(
+      vec![usage_step(0, 0.0, "mock-model")],
+      |session| MockTools::new(ToolBehavior::Ok).with_session(session),
+      |config| {
+        config.with_budget(BudgetConfig {
+          session_max_tokens: 1,
+          session_max_cost: 0.01,
+          ..BudgetConfig::default()
+        })
+      },
+    );
+
+    drive(&run, input()).await.expect("0 用量不熔断");
+    let snapshot = run.session.usage().snapshot();
+    assert_eq!(snapshot.total.total_tokens, 0);
+    assert!(snapshot.total.cost.total.is_finite());
+    assert!(snapshot.total.cost.total >= 0.0);
+  }
+
+  // 场景：预算熔断——首轮已记入 token，第二轮轮首检查触限。
+  // 预期：返回 agent.budget_exceeded，消息含维度与数值；已产出消息
+  // 保留在转录（入口收尾写回），可续跑；终态事件已发。
+  #[tokio::test]
+  async fn budget_session_tokens_fuses_at_turn_start() {
+    let mut first = assistant_with_tool_calls(vec![tool_call(
+      "c1",
+      "echo",
+      serde_json::json!({ "text": "hi" }),
+    )]);
+    first.usage = Usage {
+      input: 600,
+      total_tokens: 600,
+      ..Usage::zero()
+    };
+    let run = test_run_tuned(
+      vec![complete_step(StopReason::ToolUse, first)],
+      |session| MockTools::new(ToolBehavior::Ok).with_session(session),
+      |config| {
+        config.with_budget(BudgetConfig {
+          session_max_tokens: 500,
+          ..BudgetConfig::default()
+        })
+      },
+    );
+
+    let err = drive(&run, input()).await.expect_err("第二轮轮首应熔断");
+    assert_eq!(err.code(), BUDGET_EXCEEDED);
+    assert!(
+      err.message().contains("session tokens 600/500"),
+      "错误消息应写明维度与数值: {}",
+      err.message()
+    );
+    // 已产出消息（user + 助手 + 工具结果）保留在转录，可续跑。
+    assert_eq!(run.session.message_count(), 3);
+    assert_eq!(
+      run
+        .collector
+        .tags()
+        .iter()
+        .filter(|tag| **tag == "agent_end")
+        .count(),
+      1,
+      "熔断走终态路径，恰好一个 AgentEnd"
+    );
+  }
+
+  // 场景：费用维度熔断——小数费用按整数化比较，触限时给出数值。
+  // 预期：返回 agent.budget_exceeded，detail 含 cost 与限额。
+  #[tokio::test]
+  async fn budget_cost_fuses() {
+    let mut first = assistant_with_tool_calls(vec![tool_call(
+      "c1",
+      "echo",
+      serde_json::json!({ "text": "hi" }),
+    )]);
+    first.usage.cost.total = 2.0;
+    let run = test_run_tuned(
+      vec![complete_step(StopReason::ToolUse, first)],
+      |session| MockTools::new(ToolBehavior::Ok).with_session(session),
+      |config| {
+        config.with_budget(BudgetConfig {
+          session_max_cost: 1.0,
+          ..BudgetConfig::default()
+        })
+      },
+    );
+
+    let err = drive(&run, input()).await.expect_err("费用超限应熔断");
+    assert_eq!(err.code(), BUDGET_EXCEEDED);
+    assert!(
+      err.message().contains("session cost 2.000000/1.000000"),
+      "错误消息应含费用数值: {}",
+      err.message()
+    );
+  }
+
+  // 场景：费用未上报（累计 0）+ 小额 cost 限额不熔断。
+  // 预期：回合正常完成（cost 0 视为未超）。
+  #[tokio::test]
+  async fn budget_cost_zero_reported_never_fuses() {
+    let run = test_run_tuned(
+      vec![usage_step(10, 0.0, "mock-model")],
+      |session| MockTools::new(ToolBehavior::Ok).with_session(session),
+      |config| {
+        config.with_budget(BudgetConfig {
+          session_max_cost: 0.01,
+          ..BudgetConfig::default()
+        })
+      },
+    );
+
+    let report = drive(&run, input()).await.expect("0 费用不熔断");
+    assert_eq!(report.outcome, LoopOutcome::Completed);
+  }
+
+  // 场景：零限额 = 不限额——缺省配置下多回合正常推进（防
+  //「0 = 立即熔断」的误实现）。
+  #[tokio::test]
+  async fn budget_zero_means_unlimited() {
+    let run = test_run_tuned(
+      vec![
+        tool_use_step("c1"),
+        tool_use_step("c2"),
+        complete_step(StopReason::Stop, text_assistant("done")),
+      ],
+      |session| MockTools::new(ToolBehavior::Ok).with_session(session),
+      |config| config,
+    );
+
+    let report = drive(&run, input()).await.expect("不限额应正常完成");
+    assert_eq!(report.outcome, LoopOutcome::Completed);
   }
 }

@@ -223,7 +223,7 @@ fn t9_disabled_global_skips_its_providers() {
     LoadOutcome::load_with_global(Some(&project), None, Some(&global));
   assert!(
     outcome.provider.providers.is_empty(),
-    "disabled global domain must not load its providers (T9)"
+    "disabled global domain must not load its providers"
   );
 }
 

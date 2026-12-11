@@ -17,6 +17,7 @@ use crate::{
   session::Session,
   traits::{ContextProvider, RunPersister, ToolProvider},
   turn_state::TurnFinish,
+  usage::{BudgetConfig, UsageLedger},
 };
 
 /// 主循环的请求上下文：每轮 LLM 请求前的完整状态。
@@ -59,9 +60,8 @@ impl AgentContext {
   }
 }
 
-/// 进程内回合序号：与时间戳一起构成 `run_id`（28 号 §4.6 约束 3，
-/// 不引入 uuid 依赖；跨重启冲突概率极低，记录层去重由 Phase 3 与
-/// `partial` / `run_end` 协同时承担）。
+/// 进程内回合序号：与时间戳一起构成 `run_id`（不引入 uuid 依赖；
+/// 跨重启冲突概率极低，记录层去重由 `partial` / `run_end` 协同承担）。
 static RUN_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// 生成回合唯一标识：`r{时间戳十六进制}-{进程内序号}`。
@@ -73,7 +73,7 @@ pub fn generate_run_id() -> String {
   format!("r{:x}-{seq}", now_ms())
 }
 
-/// 回合归因上下文（28 号 §4.2 Phase 2）：一次回合的唯一标识与产出归集器。
+/// 回合归因上下文：一次回合的唯一标识与产出归集器。
 ///
 /// 调用方（通常 `ra-harness` 的会话门面）在回合入口生成并经
 /// [`LoopConfig::with_attribution`] 传入循环：
@@ -121,12 +121,11 @@ impl core::fmt::Debug for RunAttribution {
   }
 }
 
-/// 软阈值 checkpoint 触发策略（28 号 §4.3 Phase 3）。
+/// 软阈值 checkpoint 触发策略。
 ///
 /// 阈值二选一满足即触发：未落盘差量的累计字节量（含 JSON 序列化开销
 /// 的近似）或自上次快照以来的轮次。触发点位于轮次边界（上一轮
-/// `CheckingCancellation` 判定续跑之后、本轮 `BuildingRequest` 之前），
-/// 与 29 号 phase 语义对齐。
+/// `CheckingCancellation` 判定续跑之后、本轮 `BuildingRequest` 之前）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckpointPolicy {
   /// 未落盘差量累计字节阈值（超限触发兜底快照）。
@@ -136,7 +135,7 @@ pub struct CheckpointPolicy {
 }
 
 impl CheckpointPolicy {
-  /// 默认策略：10 MB 或 50 轮（28 号 §4.3 的经验值）。
+  /// 默认策略：10 MB 或 50 轮（经验值）。
   ///
   /// 可由配置 `[session]` 段覆盖（经装配层注入 [`BaseAgent`](crate::agent::BaseAgent)）。
   pub const DEFAULT_MAX_BYTES: usize = 10 * 1024 * 1024;
@@ -152,7 +151,7 @@ impl Default for CheckpointPolicy {
   }
 }
 
-/// checkpoint 触发边界：策略 + 写盘实现（28 号 §4.3 Phase 3）。
+/// checkpoint 触发边界：策略 + 写盘实现。
 ///
 /// 经 [`LoopConfig::with_checkpoint`] 注入循环；`LoopConfig.checkpoint`
 /// 为 `None` 时软阈值兜底关闭（默认），回合仍由门面在收尾全量落盘。
@@ -189,12 +188,17 @@ pub struct LoopConfig {
   pub follow_up: Arc<Mutex<PendingMessageQueue>>,
   /// 取消信号（abort 树根，来自会话的取消根 `AbortHandle`）。
   pub signal: CancellationToken,
-  /// 回合归因：`run_id` 唯一标识与产出归集器（28 号 §4.2 Phase 2）。
+  /// 回合归因：`run_id` 唯一标识与产出归集器。
   /// `for_session` 生成默认值；上层门面用 [`LoopConfig::with_attribution`]
   /// 覆盖为自己生成的实例，使日志、落盘记录与调用方共享同一 `run_id`。
   pub attribution: RunAttribution,
-  /// 软阈值 checkpoint 兜底（28 号 §4.3 Phase 3）；`None` = 关闭（默认）。
+  /// 软阈值 checkpoint 兜底；`None` = 关闭（默认）。
   pub checkpoint: Option<CheckpointSink>,
+  /// 预算限额；默认全 0 = 不限额，轮首检查会话累计。
+  pub budget: BudgetConfig,
+  /// 会话用量账本句柄；由 [`LoopConfig::for_session`] 从会话
+  /// 取得同一份 `Arc`，使循环记账与展示端读到同一累计值。
+  pub usage: std::sync::Arc<UsageLedger>,
 }
 
 impl LoopConfig {
@@ -216,6 +220,8 @@ impl LoopConfig {
       signal: session.cancel_token(),
       attribution: RunAttribution::new(),
       checkpoint: None,
+      budget: BudgetConfig::default(),
+      usage: session.usage().clone(),
     }
   }
 
@@ -240,6 +246,14 @@ impl LoopConfig {
   /// 时兜底关闭，保持「回合级批量写」的默认主路径。
   pub fn with_checkpoint(mut self, sink: CheckpointSink) -> Self {
     self.checkpoint = Some(sink);
+    self
+  }
+
+  /// 注入预算限额（builder 风格，消费并返回自身）。
+  ///
+  /// 由装配层从 `[budget]` 段构造；未注入时全 0 = 不限额，保持旧行为。
+  pub fn with_budget(mut self, budget: BudgetConfig) -> Self {
+    self.budget = budget;
     self
   }
 }
@@ -279,7 +293,7 @@ pub struct LoopDeps {
   pub model: ModelId,
   /// 工具边界（ra-tools `ToolManager` 经 `ToolManagerAdapter` 注入）。
   pub tools: Arc<dyn ToolProvider>,
-  /// 上下文构建边界（本期直通实现见 `PassthroughContextProvider`）。
+  /// 上下文构建边界（当前为直通实现，见 `PassthroughContextProvider`）。
   pub context_provider: Arc<dyn ContextProvider>,
 }
 
@@ -342,7 +356,7 @@ mod tests {
     assert_eq!(config.max_iterations, 1);
   }
 
-  // 场景：with_attribution 覆盖默认归因（28 号 §4.2 Phase 2）。
+  // 场景：with_attribution 覆盖默认归因。
   // 预期：run_id 与归集器替换为调用方实例；for_session 默认生成的
   // run_id 非空且进程内唯一。
   #[test]
@@ -378,7 +392,7 @@ mod tests {
     assert!(a.run_id.starts_with('r'));
   }
 
-  // 场景：CheckpointPolicy 默认值与 LoopConfig 默认关闭（28 号 §4.3 Phase 3）。
+  // 场景：CheckpointPolicy 默认值与 LoopConfig 默认关闭。
   // 预期：默认 10MB / 50 轮；for_session 无 checkpoint；with_checkpoint 后启用。
   #[test]
   fn checkpoint_policy_defaults_and_loop_config_wiring() {

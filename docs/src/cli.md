@@ -113,6 +113,30 @@ ribo doctor [--live]
 
 doctor 是给人看的报告，有 `[FAIL]` 时仍以退出码 0 结束，保证一次看全所有问题；它不能当 CI 门禁使用，也不自动修复任何问题。
 
+### 调试回放 `replay`
+
+```bash
+ribo replay --session <KEY> [--run RUN_ID] [--leaf NODE_ID]
+           [--json] [--show-compaction] [--no-pause]
+```
+
+只读回放一段历史 run：从会话 JSONL 重建循环事件序列，逐步推进并停在工具调用边界，能看原始输出与压缩前后对比。全程只读——不重放模型调用（不联网、不消耗 token）、不写盘、不物化 Session。
+
+参数：
+
+- `--session <KEY>`：会话键（`/sessions` 列表里的名字）；
+- `--run <RUN_ID>`：指定 run。缺省时先列出该会话的全部 run（起止行 / 消息数 / 是否闭合）；只有一个 run 时自动选中；
+- `--leaf <NODE_ID>`：分支会话的回放路径节点 id，缺省沿活跃叶；旧格式会话（记录无 id）按文件序线性回放并标注 `legacy linear session`；
+- `--json`：输出 NDJSON 事件流（`user_input` / `message_end` / `tool_start` / `tool_end` / `landmark`），供外部工具消费，不进入交互单步；
+- `--show-compaction`：末尾追加压缩前后对比视图；
+- `--no-pause`：连续播放，不在工具边界暂停。
+
+交互键位：回车推进到下一个工具边界（显示工具名、参数全文、结果与错误标注）；`t` 显示当前边界完整内容（不截断）；`q` 提前退出。
+
+工具结果按 `tool_call_id` 与发起调用配对——并行批的结果完成序与源顺序解耦，按 id 配对才能还原正确对应。`compaction` 界标不带 run_id，按消息区间近似归属并标注 `(approximate)`；`run_end` / `partial` 自带 run_id，归属精确。
+
+压缩对比视图：原始视图 = 该 run 结束前的全部消息；压缩视图 = 摘要文本 + 保留的近期消息。压缩记录带保留集节点 id 时精确重建；旧记录（无该字段）按「界标之后的消息」近似重建，标注 `reconstructed (approximate)`。
+
 ## 退出码
 
 成功为 0；参数解析失败、装配失败或子命令执行失败为非 0（通常为 1 或 2），错误信息打印到 stderr。

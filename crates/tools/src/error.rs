@@ -24,6 +24,8 @@ pub const CANCELLED: &str = "tool.cancelled";
 pub const PLUGIN_FORBIDDEN: &str = "plugin.plugin_forbidden";
 /// 错误码：熔断打开，调用被拒绝。
 pub const RATE_LIMITED: &str = "tool.rate_limited";
+/// 错误码：技能索引中不存在该名字的技能（`skill_read` 专用）。
+pub const SKILL_NOT_FOUND: &str = "tool.skill_not_found";
 
 /// 构造「工具未注册」错误（Severity: Error）。
 pub fn not_found(tool_name: impl Into<String>) -> RiboError {
@@ -103,6 +105,28 @@ pub fn cancelled(tool_name: impl Into<String>) -> RiboError {
   )
   .with_severity(Severity::Warning)
   .with_context("tool_name", tool_name)
+}
+
+/// 构造「技能不存在」错误（Severity: Error）。
+///
+/// `skill_name` 为模型传入的技能名；错误信息列出可用技能名辅助纠错。
+pub fn skill_not_found(
+  skill_name: impl Into<String>,
+  available: &[String],
+) -> RiboError {
+  let skill_name = skill_name.into();
+  let hint = if available.is_empty() {
+    "no skills are available".to_string()
+  } else {
+    format!("available skills: {}", available.join(", "))
+  };
+  RiboError::new(
+    DOMAIN,
+    SKILL_NOT_FOUND,
+    format!("skill not found: {skill_name} ({hint})"),
+  )
+  .with_severity(Severity::Error)
+  .with_context("skill_name", skill_name)
 }
 
 /// 构造「具名域只读写入被拒」错误（复用 `plugin.plugin_forbidden`）。

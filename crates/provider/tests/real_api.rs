@@ -1,7 +1,7 @@
 //! 真实 API 集成测试（全部 `#[ignore]`，手动运行）。
 //!
-//! 需要 `#[ignore]` 的原因：打真实外部端点（AGENTS.md：需要外部服务的
-//! 测试应标记 `#[ignore]`）。运行方式：
+//! 需要 `#[ignore]` 的原因：打真实外部端点，不应在常规测试中
+//! 自动运行。运行方式：
 //!
 //! ```text
 //! ANTHROPIC_API_KEY=sk-... cargo test -p ra-provider --test real_api -- --ignored

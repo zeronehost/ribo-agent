@@ -56,6 +56,27 @@ pub enum SubCommand {
     #[arg(long)]
     live: bool,
   },
+  /// 调试回放：只读回放历史 run，逐步推进停在工具调用边界
+  Replay {
+    /// 会话键
+    #[arg(long, value_name = "KEY")]
+    session: String,
+    /// 指定 run（缺省时列出该会话的全部 run）
+    #[arg(long, value_name = "RUN_ID")]
+    run: Option<String>,
+    /// 分支会话的回放路径节点 id（缺省活跃叶；旧会话线性回放）
+    #[arg(long, value_name = "NODE_ID")]
+    leaf: Option<String>,
+    /// NDJSON 事件流输出（外部工具消费），不进入交互单步
+    #[arg(long)]
+    json: bool,
+    /// 追加压缩前后对比视图（需要会话含 compaction 记录）
+    #[arg(long)]
+    show_compaction: bool,
+    /// 连续播放，不在工具调用边界暂停
+    #[arg(long)]
+    no_pause: bool,
+  },
 }
 
 #[derive(Debug, Subcommand)]
@@ -165,6 +186,24 @@ pub fn execute(
         LoadOutcome::load_with_global(config_path, cli_root, global_dir);
       Ok(execute_doctor(&outcome, *live, config_path, global_dir))
     }
+    SubCommand::Replay {
+      session,
+      run,
+      leaf,
+      json,
+      show_compaction,
+      no_pause,
+    } => execute_replay(&ReplayArgs {
+      session: session.clone(),
+      run: run.clone(),
+      leaf: leaf.clone(),
+      json: *json,
+      show_compaction: *show_compaction,
+      no_pause: *no_pause,
+      config_path: config_path.map(Path::to_path_buf),
+      cli_root: cli_root.map(Path::to_path_buf),
+      global_dir: global_dir.map(Path::to_path_buf),
+    }),
   }
 }
 
@@ -403,6 +442,195 @@ impl DoctorReport {
   }
 }
 
+/// `ribo replay` 的解析结果与配置定位。
+///
+/// 参数打包避免函数签名超长；三个路径原样透传
+/// `LoadOutcome::load_with_global`。
+struct ReplayArgs {
+  session: String,
+  run: Option<String>,
+  leaf: Option<String>,
+  json: bool,
+  show_compaction: bool,
+  no_pause: bool,
+  config_path: Option<PathBuf>,
+  cli_root: Option<PathBuf>,
+  global_dir: Option<PathBuf>,
+}
+
+/// 调试回放：只读回放历史 run。
+///
+/// 流程：配置定位 sessions 目录 → `load_timeline` 解析 → 无 `--run`
+/// 列出全部 run（单 run 自动选中）→ 事件重建 → `--json` NDJSON 输出
+/// 或交互单步（工具边界暂停）→ `--show-compaction` 追加压缩对比视图。
+/// 全程只读 JSONL：不写盘、不触发模型调用、不物化 Session。
+fn execute_replay(args: &ReplayArgs) -> RiboResult<String> {
+  use ra_harness::build_events;
+
+  let outcome = LoadOutcome::load_with_global(
+    args.config_path.as_deref(),
+    args.cli_root.as_deref(),
+    args.global_dir.as_deref(),
+  );
+  let session = args.session.as_str();
+  let sessions = crate::config::assemble::sessions_dir(&outcome.harness.root);
+  let store = ra_harness::JsonlSessionStore::new(sessions);
+  let timeline = store.load_timeline(session)?;
+  if timeline.messages.is_empty() {
+    return Err(cmd_error(
+      "replay_session_not_found",
+      format!("session not found or empty: {session}"),
+    ));
+  }
+
+  // 无 --run：列出全部 run；单 run 自动选中，多 run 提示指定
+  let run_id: Option<String> = match args.run.as_deref() {
+    Some(run) => Some(run.to_string()),
+    None => {
+      let runs = timeline.list_runs();
+      if runs.len() == 1 {
+        Some(runs[0].run_id.clone())
+      } else {
+        let mut listing =
+          format!("session {session} has {} runs:\n", runs.len());
+        for summary in &runs {
+          listing.push_str(&format!(
+            "  {}  lines {}-{}  {} msgs  {}\n",
+            summary.run_id,
+            summary.first_line,
+            summary.last_line,
+            summary.message_count,
+            if summary.closed { "closed" } else { "unclosed" },
+          ));
+        }
+        listing.push_str("use --run <RUN_ID> to replay one");
+        return Ok(listing);
+      }
+    }
+  };
+
+  let (selected, legacy_linear) =
+    timeline.select_messages(args.leaf.as_deref());
+  let events = build_events(&timeline, &selected, run_id.as_deref());
+
+  if args.json {
+    // NDJSON 事件流（外部工具消费），不进交互单步
+    let mut out = String::new();
+    for event in &events {
+      out.push_str(&serde_json::to_string(event).map_err(|err| {
+        cmd_error("replay_serialize_failed", err.to_string())
+      })?);
+      out.push('\n');
+    }
+    return Ok(out);
+  }
+
+  // 交互视图：先打头部标注，再单步推进
+  let mut stdout = std::io::stdout().lock();
+  let _ = std::io::Write::write_all(
+    &mut stdout,
+    format!(
+      "replay session={session} run={} events={}{}\n",
+      run_id.as_deref().unwrap_or("(all)"),
+      events.len(),
+      if legacy_linear {
+        "  [legacy linear session]"
+      } else {
+        ""
+      },
+    )
+    .as_bytes(),
+  );
+  let mut source = std::io::stdin().lines().map_while(Result::ok);
+  let options = crate::replay_view::StepOptions {
+    no_pause: args.no_pause,
+  };
+  let exit = crate::replay_view::step_through(
+    &events,
+    &options,
+    &mut source,
+    &mut stdout,
+  )
+  .map_err(|err| {
+    cmd_error("replay_io_failed", format!("replay terminal io: {err}"))
+  })?;
+  drop(source);
+
+  // 压缩对比视图：边界 = 该 run 的末条消息（无 run 过滤时为路径末尾）
+  let mut summary_lines = Vec::new();
+  if args.show_compaction {
+    let boundary = match &run_id {
+      Some(run) => selected
+        .iter()
+        .rposition(|message| message.run_id == *run)
+        .map_or(selected.len(), |position| position + 1),
+      None => selected.len(),
+    };
+    if let Some(diff) = timeline.compaction_diff(&selected[..boundary]) {
+      let mode = if diff.exact {
+        "exact"
+      } else {
+        "reconstructed (approximate)"
+      };
+      summary_lines.push(format!(
+        "compaction diff [{}]: removed={} kept={} model={}",
+        mode,
+        diff.removed,
+        diff.kept.len(),
+        diff.model,
+      ));
+      summary_lines.push(format!("summary:\n{}", diff.summary));
+      for message in &diff.kept {
+        summary_lines.push(render_kept_message(message));
+      }
+    } else {
+      summary_lines
+        .push("no compaction record in range; nothing to compare".to_string());
+    }
+  }
+
+  let mut output = match exit {
+    crate::replay_view::ReplayExit::Quit => "replay quit.".to_string(),
+    crate::replay_view::ReplayExit::Completed => {
+      format!("replay completed: {} events.", events.len())
+    }
+  };
+  for line in summary_lines {
+    output.push_str("\n\n");
+    output.push_str(&line);
+  }
+  Ok(output)
+}
+
+/// 压缩对比视图里保留消息的单行摘要。
+fn render_kept_message(message: &ra_core::message::Message) -> String {
+  use ra_core::message::{Content, Message, UserContent};
+  let text = match message {
+    Message::User(user) => match &user.content {
+      UserContent::Text(text) => text.clone(),
+      UserContent::Blocks(blocks) => blocks
+        .iter()
+        .filter_map(|block| match block {
+          Content::Text(text) => Some(text.content.as_str()),
+          _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n"),
+    },
+    Message::Assistant(assistant) => assistant
+      .content
+      .iter()
+      .filter_map(|block| match block {
+        Content::Text(text) => Some(text.content.as_str()),
+        _ => None,
+      })
+      .collect::<Vec<_>>()
+      .join("\n"),
+    Message::ToolResult(result) => result.tool_name.clone(),
+  };
+  format!("  kept: {}", ra_harness::truncate_chars(&text, 120))
+}
+
 /// 自检输出的三个分组。
 #[derive(Debug, Clone, Copy)]
 enum DoctorSection {
@@ -526,6 +754,35 @@ fn check_model_routing(report: &mut DoctorReport, outcome: &LoadOutcome) {
       ),
     );
   }
+  // compat 兼容开关提示。只提示不判定网关好坏——这是建议
+  // 不是故障，避免 doctor 输出被误读为配置错误。anthropic 无此痛点
+  //（max_tokens 必填、usage 与结构化输出机制不同），不提示。
+  for entry in &outcome.provider.providers {
+    match entry.adapter.as_str() {
+      "openai-chat" | "openai-responses" => {
+        if entry.compat.is_none() {
+          report.add(
+            DoctorSection::Config,
+            CheckStatus::Warn,
+            format!(
+              "兼容开关：provider {} 未显式声明 [providers.compat]（网关不支持 stream_options / strict 时请在配置中关闭）",
+              entry.provider_id
+            ),
+          );
+        } else {
+          report.add(
+            DoctorSection::Config,
+            CheckStatus::Ok,
+            format!(
+              "兼容开关：provider {} compat 已显式声明",
+              entry.provider_id
+            ),
+          );
+        }
+      }
+      _ => {}
+    }
+  }
 }
 
 /// 静态检查 4：凭证存在性。只读 auth.toml 的 id 列表，不读取任何密钥值。
@@ -591,7 +848,32 @@ fn check_credentials(
   }
 }
 
-/// 静态检查 5：fs 只读挂载（直接复用装配期校验，不重复实现）。
+/// 预算段提示：未配置限额时提示默认不限额（非故障）。
+fn check_budget(report: &mut DoctorReport, outcome: &LoadOutcome) {
+  let budget = &outcome.budget;
+  if budget.session_max_tokens <= 0
+    && budget.session_max_cost <= 0.0
+    && budget.model_max_tokens <= 0
+  {
+    report.add(
+      DoctorSection::Config,
+      CheckStatus::Skip,
+      "预算：未配置 [budget]，默认不限额".to_string(),
+    );
+    return;
+  }
+  report.add(
+    DoctorSection::Config,
+    CheckStatus::Ok,
+    format!(
+      "预算：session_tokens={} session_cost={} model_tokens={}",
+      budget.session_max_tokens,
+      budget.session_max_cost,
+      budget.model_max_tokens
+    ),
+  );
+}
+
 fn check_fs_mounts(report: &mut DoctorReport, outcome: &LoadOutcome) {
   match crate::config::assemble::validate_fs_mounts(outcome) {
     Ok(mounts) => report.add(
@@ -813,6 +1095,7 @@ fn execute_doctor(
   check_config_parse(&mut report, outcome, config_path);
   check_config_origin(&mut report, outcome);
   check_model_routing(&mut report, outcome);
+  check_budget(&mut report, outcome);
   check_credentials(&mut report, outcome, global_dir, config_path);
   check_fs_mounts(&mut report, outcome);
   check_plugins(&mut report, outcome);
@@ -1000,6 +1283,118 @@ id = "m"
     .expect("doctor");
     assert!(out.contains("[WARN]"), "缺少告警: {out}");
     assert!(out.contains("ribo auth login"), "缺少登录建议: {out}");
+  }
+
+  /// 场景：预算提示——未配置给 Skip（非故障），
+  /// 配置限额后给 OK 并回显三档数值。
+  #[test]
+  fn doctor_hints_on_budget() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let cfg = dir.path().join("ribo.toml");
+    std::fs::write(&cfg, "").expect("write empty config");
+
+    let out = execute(
+      &SubCommand::Doctor { live: false },
+      Some(&cfg),
+      Some(dir.path()),
+      Some(dir.path()),
+    )
+    .expect("doctor succeeds");
+    assert!(
+      out.contains("预算：未配置 [budget]，默认不限额"),
+      "缺少预算 Skip 提示: {out}"
+    );
+
+    std::fs::write(
+      &cfg,
+      r#"
+[budget]
+session_max_tokens = 500000
+session_max_cost = 10.0
+model_max_tokens = 300000
+"#,
+    )
+    .expect("write budget config");
+    let out = execute(
+      &SubCommand::Doctor { live: false },
+      Some(&cfg),
+      Some(dir.path()),
+      Some(dir.path()),
+    )
+    .expect("doctor succeeds");
+    assert!(
+      out.contains("session_tokens=500000"),
+      "缺少预算 OK 回显: {out}"
+    );
+  }
+
+  /// 场景：compat 提示——openai 系 provider 未声明 compat
+  /// 给 WARN，已声明给 OK；anthropic 不提示。
+  #[test]
+  fn doctor_hints_on_missing_compat() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let cfg = dir.path().join("ribo.toml");
+    std::fs::write(
+      &cfg,
+      r#"
+[routing]
+default = { provider = "gw", model = "m" }
+
+[[providers]]
+provider_id = "gw"
+adapter = "openai-chat"
+base_url = "https://gw.internal/v1"
+api_key = "sk-gw"
+
+[providers.compat]
+supports_usage_in_streaming = false
+
+[[providers.models]]
+id = "m"
+
+[[providers]]
+provider_id = "bare"
+adapter = "openai-responses"
+base_url = "https://bare.internal/v1"
+api_key = "sk-bare"
+
+[[providers.models]]
+id = "m"
+
+[[providers]]
+provider_id = "anthropic-official"
+adapter = "anthropic"
+base_url = "https://api.anthropic.com"
+api_key = "sk-anthropic"
+
+[[providers.models]]
+id = "m"
+"#,
+    )
+    .expect("write config");
+    let global = dir.path().join("global");
+    std::fs::create_dir_all(&global).expect("global dir");
+    let out = execute(
+      &SubCommand::Doctor { live: false },
+      Some(&cfg),
+      Some(dir.path()),
+      Some(&global),
+    )
+    .expect("doctor");
+
+    // 已声明 → OK；未声明 → WARN；anthropic 不出现在提示里
+    assert!(
+      out.contains("provider gw compat 已显式声明"),
+      "声明过的 provider 应 OK: {out}"
+    );
+    assert!(
+      out.contains("provider bare 未显式声明"),
+      "未声明的 provider 应 WARN: {out}"
+    );
+    assert!(
+      !out.contains("provider anthropic-official 未显式声明"),
+      "anthropic 不提示: {out}"
+    );
   }
 
   /// 场景：坏 frontmatter 的技能标 FAIL，其余检查仍执行。

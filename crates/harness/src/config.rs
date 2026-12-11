@@ -18,7 +18,7 @@ pub struct HarnessConfig {
   pub context: ContextConfig,
   /// 技能扫描根目录（可多个，按顺序加载）。
   pub skills_roots: Vec<PathBuf>,
-  /// 长期记忆参数（33 号 F3）；默认关闭。
+  /// 长期记忆参数；默认关闭。
   pub memory: MemoryConfig,
 }
 
