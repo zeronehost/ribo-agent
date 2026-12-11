@@ -53,9 +53,7 @@ pub use self::session_store::{
 pub use self::skills::{
   Skill, SkillDiagnostic, SkillDiagnosticCode, SkillRoot, SkillsLoader,
 };
-pub use self::system_prompt::{
-  SystemPromptBuilder, escape_xml, format_skill_invocation,
-};
+pub use self::system_prompt::{SystemPromptBuilder, escape_xml};
 
 /// `JsonlSessionStore` 的 checkpoint 写盘适配（28 号 §4.3 Phase 3）：
 /// 实现 [`RunPersister`]，把循环在轮次边界触发的兜底快照写入会话

@@ -1313,6 +1313,18 @@ fn assemble_impl(
   let skill_origins: Vec<String> =
     skills.iter().map(|s| s.origin.clone()).collect();
 
+  // 技能索引快照（42 号懒加载）：loader 成功集合 → skill_read 工具
+  // 的内存快照；诊断技能不进索引（诊断责任在 loader）。运行期不重读盘。
+  let skill_index = Arc::new(ra_tools::builtin::SkillIndex::from_entries(
+    skills.iter().map(|s| {
+      ra_tools::builtin::SkillEntry::new(
+        s.name.clone(),
+        s.location.display().to_string(),
+        s.content.clone(),
+      )
+    }),
+  ));
+
   // 域内 AGENTS.md 拼接
   // 顺序 Global → Project → Plugin[* prompts/all]（后写更具体）；
   // 文档级资源默认加载，与代码信任无关。
@@ -1428,7 +1440,13 @@ fn assemble_impl(
         "read-only mounts injected into fs"
       );
     }
-    ra_tools::builtin::register_builtin_with_root(&manager, fs_root)?;
+    // 42 号懒加载：skill_read 随内置工具族注册（索引恒可构造，
+    // 空技能集时工具仍存在、执行报 skill_not_found）
+    ra_tools::builtin::register_builtin_with_root_and_skills(
+      &manager,
+      fs_root,
+      Some(skill_index),
+    )?;
   }
   // 代码信任闸门
   // Project 插件须显式 code_trust 才加载；无 Global 域（code_trust=None）

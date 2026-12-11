@@ -15,6 +15,30 @@
 | `ls` | 列出目录 |
 | `glob` | 模式匹配文件 |
 | `grep` | 内容搜索 |
+| `skill_read` | 按名读取技能正文（技能描述懒加载） |
+
+### skill_read
+
+技能描述懒加载的读取侧：系统提示的 `<available-skills>` 只携带
+清单（name / description / origin），技能正文由模型按需获取。
+
+参数 schema：
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "name": { "type": "string", "description": "Skill name as listed in available-skills" }
+  },
+  "required": ["name"],
+  "additionalProperties": false
+}
+```
+
+- 正文来自装配期构造的内存索引快照，不做盘上读取，无路径权限面；
+- 未知名返回 `tool.skill_not_found`，错误信息列出可用技能名；
+- 输出走统一截断层（超长技能正文同样受限）；
+- 索引在启动时构造，技能正文更新不热加载，重启生效。
 
 ## 文件系统沙箱
 

@@ -8,8 +8,8 @@
 //! 3. **编排**：[`manager::ToolManager`] 在注册表之上叠加入参 JSON Schema
 //!    校验缓存与整体熔断（复用 [`ra_core::circuit`]）；
 //! 4. **执行上下文**：[`context::ToolContext`] 携带取消信号与流式输出回调；
-//! 5. **内置工具**：[`builtin`] 提供 echo / calculator / time 与受限
-//!    沙箱内的文件系统工具族。
+//! 5. **内置工具**：[`builtin`] 提供 echo / calculator / time / skill_read
+//!    与受限沙箱内的文件系统工具族。
 //!
 //! 错误码统一以 `tool.*` 为前缀（见 [`error`]）。
 //!

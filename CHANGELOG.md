@@ -8,6 +8,7 @@
 ### 新增（Added）
 
 - **结构化压缩摘要 + 增量摘要 + 文件变更跟踪**（第 9 项，进行中）：摘要请求改走 `structured_call`（JSON Schema 约束六字段：goal / constraints / progress / key_decisions / next_steps / critical_context），校验失败复用修复重试，额度耗尽回退滑窗；摘要结构经 `CompactionState.last_summary_json` 内存缓存与 compaction 记录可选 `summary_json` 字段落盘回填，跨重启增量摘要成立（兼容性已核实：记录反序列化未启用 `deny_unknown_fields`，旧程序读新记录忽略新字段，新程序读旧记录取 `None`）；增量指令改为「更新上次摘要结构」，`last_summary_json` 缺失时退化为既有文本块行为；`tracked_files` 从被移出 prefix 的工具调用与结果配对中采集文件路径（write/edit 记 modified，read/glob/ls 记 seen，失败结果不升级），容量 512 按 `last_seen_seq` 淘汰，文件清单进摘要输入的 Critical Context 提示段。
+- **技能描述懒加载**（第 10 项）：系统提示的技能段只携带清单（name / description / origin），不再注入技能正文，技能多、正文长时上下文开销不再线性增长；正文由模型按需经新增内置工具 `skill_read`（参数 `{"name": ...}`）从装配期构造的内存索引快照读取，未知名返回新错误码 `tool.skill_not_found`，输出走统一截断层；清单段尾附使用指令说明参数与读取时机。正文更新不热加载（快照构建于启动期），`/skills` 显示不变。属性值 XML 转义已有覆盖，新增 description 破坏性字符的结构回归测试。`docs/src/skills.md` 新增「懒加载」小节、`docs/src/tools.md` 补 `skill_read` 条目。
 
 ## \[0.0.9] — 2026-12-10
 

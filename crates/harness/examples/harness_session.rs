@@ -26,7 +26,7 @@ use ra_tools::manager::ToolManager;
 
 use ra_harness::{
   Harness, JsonlSessionStore, PersistentSessionProvider, SkillsLoader,
-  SystemPromptBuilder, format_skill_invocation,
+  SystemPromptBuilder,
 };
 
 /// 构造注册了 mock 提供方的网关，返回 `Arc<Gateway>` + `Arc<MockProvider>`。
@@ -146,12 +146,12 @@ async fn main() -> ra_core::error::RiboResult<()> {
   assert_eq!(system_prompt.len(), 1, "single text content");
   tracing::info!("system prompt built");
 
-  // 技能显式调用格式示例（展示用）
-  let invocation = format_skill_invocation(
-    &skills[0],
-    Some("Use this skill for shell tasks."),
+  // 技能懒加载（42 号）：清单进系统提示，正文由模型经 skill_read
+  // 工具按需读取——不再提供"显式注入正文"的示例路径。
+  tracing::info!(
+    "system prompt lists {} skills for lazy loading via skill_read",
+    skills.len()
   );
-  tracing::info!("skill invocation preview:\n{}", invocation);
 
   // Harness 装配
   let provider_id = ProviderId::parse("mock").unwrap();
