@@ -3,6 +3,12 @@
 > 本项目所有值得注意的变更都会记录在本文件中。
 > 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## \[0.0.10] — 2026-12-11
+
+### 新增（Added）
+
+- **结构化压缩摘要 + 增量摘要 + 文件变更跟踪**（第 9 项，进行中）：摘要请求改走 `structured_call`（JSON Schema 约束六字段：goal / constraints / progress / key_decisions / next_steps / critical_context），校验失败复用修复重试，额度耗尽回退滑窗；摘要结构经 `CompactionState.last_summary_json` 内存缓存与 compaction 记录可选 `summary_json` 字段落盘回填，跨重启增量摘要成立（兼容性已核实：记录反序列化未启用 `deny_unknown_fields`，旧程序读新记录忽略新字段，新程序读旧记录取 `None`）；增量指令改为「更新上次摘要结构」，`last_summary_json` 缺失时退化为既有文本块行为；`tracked_files` 从被移出 prefix 的工具调用与结果配对中采集文件路径（write/edit 记 modified，read/glob/ls 记 seen，失败结果不升级），容量 512 按 `last_seen_seq` 淘汰，文件清单进摘要输入的 Critical Context 提示段。
+
 ## \[0.0.9] — 2026-12-10
 
 ### 新增（Added）

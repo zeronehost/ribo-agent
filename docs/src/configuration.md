@@ -227,6 +227,15 @@ targets = [{ provider = "anthropic-backup" }]
 
 摘要输入的 token 上限。超限时丢弃最早的增量部分，保留摘要块与最近增量。
 
+### 摘要格式与文件跟踪（0.0.10 起）
+
+摘要请求带 JSON Schema 约束，产出固定六个字段（`goal` / `constraints` / `progress`（含 `done` / `in_progress` / `blocked`）/ `key_decisions` / `next_steps` / `critical_context`），渲染为对应标题的英文文本注入系统提示。程序化解析摘要文本的消费方需要按新格式适配（仓库内当前无此类消费方）。
+
+- 摘要校验失败自动修复重试（默认 2 次，与网络重试独立计数），额度耗尽回退滑窗，回合不失败。
+- 结构化摘要以可选 `summary_json` 字段随 `compaction` 旁路记录落盘，重启后回填——增量摘要跨重启仍成立；旧版本程序读取含该字段的新记录不受影响（serde 忽略未知字段），本程序读取旧记录（无该字段）退化为全量重建路径。
+- 增量摘要时上次摘要以结构化 JSON 随输入下发，模型输出完整更新后的结构；旧记录无 JSON 时退化为文本块行为。
+- 文件变更跟踪：被移出上下文的消息中，成功的 `write` / `edit` 记 `modified`，`read` / `glob` / `ls` 记 `seen`（`grep` 等其他工具不采集），失败结果不升级状态。清单进摘要输入的 Critical Context 提示段，容量 512 条按最近访问淘汰；该清单不落盘，重启后从零累积。
+
 ## session 层
 
 ### session.default_key

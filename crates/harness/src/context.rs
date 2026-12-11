@@ -306,7 +306,7 @@ mod tests {
   };
   use ra_core::{
     error::RiboError,
-    message::{AssistantMessage, Content},
+    message::{AssistantMessage, Content, TextContent},
   };
   use ra_provider::{
     adapters::mock::{MockProvider, MockStep},
@@ -351,15 +351,33 @@ mod tests {
   /// 产出固定文本增量的摘要步骤。
   ///
   /// `MockStep::Complete` 同步路径只推 `Start` + `Done`、不发
-  /// `TextDelta`，摘要拼接会得到空文本；必须用 `Events` 回放文本增量，
-  /// 终结事件由适配器自动补发。
+  /// `TextDelta`，摘要聚合会得到空文本；必须用 `Events` 回放文本增量，
+  /// 终结事件由适配器自动补发。`partial` 必须携带完整文本
+  /// （`structured_call` 聚合取最终 partial 消息）。
   fn text_step(text: &str) -> MockStep {
-    let t = text.to_string();
+    let mut partial = AssistantMessage::empty("mock", "mock-model", 0);
+    partial.content = vec![Content::Text(TextContent {
+      content: text.to_string(),
+      signature: None,
+    })];
     MockStep::Events(vec![ProviderEvent::TextDelta {
       index: 0,
-      delta: t,
-      partial: Arc::new(AssistantMessage::empty("mock", "mock-model", 0)),
+      delta: text.to_string(),
+      partial: Arc::new(partial),
     }])
+  }
+
+  /// 构造合规的结构化摘要 JSON 文本（mock 摘要模型的输出）。
+  fn summary_text(goal: &str) -> String {
+    serde_json::json!({
+      "goal": goal,
+      "constraints": [],
+      "progress": {"done": [], "in_progress": [], "blocked": []},
+      "key_decisions": [],
+      "next_steps": [],
+      "critical_context": []
+    })
+    .to_string()
   }
 
   fn builder(template: &str) -> SystemPromptBuilder {
@@ -521,9 +539,11 @@ mod tests {
     let msgs = padded_transcript();
     session.append_messages(&msgs);
 
-    // 摘要步骤固定返回文本，mock 网关按调用顺序消费
-    let compactor =
-      make_compactor_with(vec![text_step("kept decisions and paths")], 64);
+    // 摘要步骤固定返回结构化 JSON，mock 网关按调用顺序消费
+    let compactor = make_compactor_with(
+      vec![text_step(&summary_text("kept decisions and paths"))],
+      64,
+    );
     let provider = HarnessContext::new(
       builder("TPL"),
       Some(compactor),
@@ -544,7 +564,8 @@ mod tests {
     match &ctx.system_prompt[0] {
       Content::Text(t) => {
         assert!(t.content.contains("<conversation-summary>"));
-        assert!(t.content.contains("kept decisions and paths"));
+        // 渲染后的六段文本以 Goal 段开头，goal 内容进入该段
+        assert!(t.content.contains("Goal: kept decisions and paths"));
       }
       _ => panic!("expected Text content"),
     }
@@ -571,8 +592,10 @@ mod tests {
     let msgs = padded_transcript();
     session.append_messages(&msgs);
 
-    let compactor =
-      make_compactor_with(vec![text_step("kept decisions and paths")], 64);
+    let compactor = make_compactor_with(
+      vec![text_step(&summary_text("kept decisions and paths"))],
+      64,
+    );
     let provider = HarnessContext::new(
       builder("TPL"),
       Some(compactor),
@@ -653,8 +676,10 @@ mod tests {
 
     // 只注入一步摘要：第二次 build 若再次调 LLM 会脚本耗尽失败回退——
     // 但只要状态正确，第二次要么被冷却/滞回抑制（不调 LLM），要么回退滑窗。
-    let compactor =
-      make_compactor_with(vec![text_step("kept decisions and paths")], 64);
+    let compactor = make_compactor_with(
+      vec![text_step(&summary_text("kept decisions and paths"))],
+      64,
+    );
     let provider = HarnessContext::new(
       builder("TPL"),
       Some(compactor),
@@ -680,7 +705,7 @@ mod tests {
     // 摘要仍注入（冷却期不丢 prefix 记忆）
     match &second.system_prompt[0] {
       Content::Text(t) => {
-        assert!(t.content.contains("kept decisions and paths"));
+        assert!(t.content.contains("Goal: kept decisions and paths"));
       }
       _ => panic!("expected Text content"),
     }

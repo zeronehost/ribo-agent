@@ -303,6 +303,7 @@ impl JsonlSessionStore {
         checkpoint: cache.checkpoint_fingerprint.to_string(),
         model: &cache.summarizer_model,
         ts: cache.generated_at,
+        summary_json: cache.summary_json.as_ref(),
       },
     };
     let line = serde_json::to_string(&record).map_err(|err| {
@@ -536,6 +537,7 @@ impl JsonlSessionStore {
               checkpoint_fingerprint: checkpoint,
               summarizer_model: record.model,
               generated_at: record.ts,
+              summary_json: record.summary_json,
             });
           }
           Err(_) => tracing::warn!(
@@ -1068,6 +1070,7 @@ impl JsonlSessionStore {
                   checkpoint_fingerprint: checkpoint,
                   summarizer_model: record.model,
                   generated_at: record.ts,
+                  summary_json: record.summary_json,
                 });
               }
               Err(err) => {
@@ -1384,16 +1387,26 @@ enum WriteBody<'a> {
     checkpoint: String,
     model: &'a str,
     ts: i64,
+    /// 结构化摘要原始 JSON（41 号新增可选字段）；`None` 时不写入，
+    /// 旧程序读新记录按 serde 默认忽略未知字段，兼容已核实。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    summary_json: Option<&'a serde_json::Value>,
   },
 }
 
 /// 读侧摘要记录载荷：与 `WriteBody::Compaction` 字段一一对应。
+///
+/// 未启用 `deny_unknown_fields`：旧程序读新记录（含 `summary_json`）
+/// 按 serde 默认忽略未知字段；本程序读旧记录（无 `summary_json`）取
+/// `None`——41 号兼容性核实的落点。
 #[derive(Deserialize)]
 struct CompactionRecord {
   summary: String,
   checkpoint: String,
   model: String,
   ts: i64,
+  /// 结构化摘要原始 JSON；旧记录无此字段时为 `None`。
+  summary_json: Option<serde_json::Value>,
 }
 
 /// 读侧兜底快照载荷：与 `WriteBody::Partial` 字段一一对应。
@@ -1605,6 +1618,7 @@ mod tests {
       checkpoint_fingerprint: 12_345,
       summarizer_model: "glm-4.5-flash".to_string(),
       generated_at: 999,
+      summary_json: None,
     };
     store.append_compaction("s1", &cache).await.unwrap();
 
@@ -1635,6 +1649,7 @@ mod tests {
       checkpoint_fingerprint: 1,
       summarizer_model: "m".to_string(),
       generated_at: 2,
+      summary_json: None,
     };
     store.append_compaction("solo", &cache).await.unwrap();
 
