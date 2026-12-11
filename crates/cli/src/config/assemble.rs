@@ -12,6 +12,7 @@ use ra_agent::{
   agent::BaseAgent,
   traits::ContextProvider,
   types::{CheckpointPolicy, LoopDeps},
+  usage::BudgetConfig,
 };
 use ra_core::{
   error::RiboResult,
@@ -1564,8 +1565,20 @@ fn assemble_impl(
     tools,
     context_provider: context.clone() as Arc<dyn ContextProvider>,
   };
+  let budget = BudgetConfig {
+    session_max_tokens: outcome.budget.session_max_tokens,
+    session_max_cost: outcome.budget.session_max_cost,
+    model_max_tokens: outcome.budget.model_max_tokens,
+  };
+  tracing::info!(
+    session_max_tokens = budget.session_max_tokens,
+    session_max_cost = budget.session_max_cost,
+    model_max_tokens = budget.model_max_tokens,
+    "budget limits configured"
+  );
   let agent = BaseAgent::new(deps, provider.clone())
-    .with_max_iterations(outcome.session.max_iterations);
+    .with_max_iterations(outcome.session.max_iterations)
+    .with_budget(budget);
   // checkpoint 软阈值：0 表示该维度禁用（映射 usize::MAX），其余原样注入。
   let checkpoint_policy = checkpoint_policy_from(&outcome.session);
   tracing::info!(

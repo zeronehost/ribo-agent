@@ -17,6 +17,7 @@ use crate::{
   session::Session,
   traits::{ContextProvider, RunPersister, ToolProvider},
   turn_state::TurnFinish,
+  usage::{BudgetConfig, UsageLedger},
 };
 
 /// 主循环的请求上下文：每轮 LLM 请求前的完整状态。
@@ -195,6 +196,11 @@ pub struct LoopConfig {
   pub attribution: RunAttribution,
   /// 软阈值 checkpoint 兜底（28 号 §4.3 Phase 3）；`None` = 关闭（默认）。
   pub checkpoint: Option<CheckpointSink>,
+  /// 预算限额（第 18 项）；默认全 0 = 不限额，轮首检查会话累计。
+  pub budget: BudgetConfig,
+  /// 会话用量账本句柄（第 18 项）；由 [`LoopConfig::for_session`] 从会话
+  /// 取得同一份 `Arc`，使循环记账与展示端读到同一累计值。
+  pub usage: std::sync::Arc<UsageLedger>,
 }
 
 impl LoopConfig {
@@ -216,6 +222,8 @@ impl LoopConfig {
       signal: session.cancel_token(),
       attribution: RunAttribution::new(),
       checkpoint: None,
+      budget: BudgetConfig::default(),
+      usage: session.usage().clone(),
     }
   }
 
@@ -240,6 +248,14 @@ impl LoopConfig {
   /// 时兜底关闭，保持「回合级批量写」的默认主路径。
   pub fn with_checkpoint(mut self, sink: CheckpointSink) -> Self {
     self.checkpoint = Some(sink);
+    self
+  }
+
+  /// 注入预算限额（builder 风格，消费并返回自身）。
+  ///
+  /// 由装配层从 `[budget]` 段构造；未注入时全 0 = 不限额，保持旧行为。
+  pub fn with_budget(mut self, budget: BudgetConfig) -> Self {
+    self.budget = budget;
     self
   }
 }

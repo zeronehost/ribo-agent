@@ -405,6 +405,10 @@ impl App {
         );
         input_view::clear_editor(&self.state);
       }
+      Ok(Command::Usage) => {
+        self.set_overlay("/usage 仅 CLI 可用——用量聚合请在 CLI REPL 中执行。");
+        input_view::clear_editor(&self.state);
+      }
       // CliOnly 的快照 / 回滚命令（44 号）在 TUI 中同样降级为指引
       Ok(Command::Snapshot(_) | Command::Snapshots | Command::Rollback(_)) => {
         self.set_overlay(

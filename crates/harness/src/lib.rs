@@ -728,6 +728,17 @@ impl Harness {
     Ok(self.provider.get_or_create(key).await?.snapshot())
   }
 
+  /// 会话用量快照（第 18 项，`/usage` 展示入口）。
+  ///
+  /// 读的是 `BaseAgent` 会话内账本：跨回合累计、重启清零；会话不存在
+  /// 返回 `None`。账本在循环执行路径上写入，此处只读。
+  pub async fn usage_snapshot(
+    &self,
+    key: &str,
+  ) -> Option<ra_agent::usage::UsageSnapshot> {
+    self.agent.usage_snapshot(key).await
+  }
+
   /// 读取最近一次上下文装配的压缩三态统计。
   ///
   /// 未装配且未由 estimator 回填（如未绑定估算器的内存 provider）时

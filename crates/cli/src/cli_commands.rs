@@ -621,6 +621,32 @@ fn check_credentials(
 }
 
 /// 静态检查 5：fs 只读挂载（直接复用装配期校验，不重复实现）。
+/// 预算段提示（第 18 项）：未配置限额时提示默认不限额（非故障）。
+fn check_budget(report: &mut DoctorReport, outcome: &LoadOutcome) {
+  let budget = &outcome.budget;
+  if budget.session_max_tokens <= 0
+    && budget.session_max_cost <= 0.0
+    && budget.model_max_tokens <= 0
+  {
+    report.add(
+      DoctorSection::Config,
+      CheckStatus::Skip,
+      "预算：未配置 [budget]，默认不限额".to_string(),
+    );
+    return;
+  }
+  report.add(
+    DoctorSection::Config,
+    CheckStatus::Ok,
+    format!(
+      "预算：session_tokens={} session_cost={} model_tokens={}",
+      budget.session_max_tokens,
+      budget.session_max_cost,
+      budget.model_max_tokens
+    ),
+  );
+}
+
 fn check_fs_mounts(report: &mut DoctorReport, outcome: &LoadOutcome) {
   match crate::config::assemble::validate_fs_mounts(outcome) {
     Ok(mounts) => report.add(
@@ -842,6 +868,7 @@ fn execute_doctor(
   check_config_parse(&mut report, outcome, config_path);
   check_config_origin(&mut report, outcome);
   check_model_routing(&mut report, outcome);
+  check_budget(&mut report, outcome);
   check_credentials(&mut report, outcome, global_dir, config_path);
   check_fs_mounts(&mut report, outcome);
   check_plugins(&mut report, outcome);
@@ -1029,6 +1056,49 @@ id = "m"
     .expect("doctor");
     assert!(out.contains("[WARN]"), "缺少告警: {out}");
     assert!(out.contains("ribo auth login"), "缺少登录建议: {out}");
+  }
+
+  /// 场景：预算提示（18 号）——未配置给 Skip（非故障），
+  /// 配置限额后给 OK 并回显三档数值。
+  #[test]
+  fn doctor_hints_on_budget() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let cfg = dir.path().join("ribo.toml");
+    std::fs::write(&cfg, "").expect("write empty config");
+
+    let out = execute(
+      &SubCommand::Doctor { live: false },
+      Some(&cfg),
+      Some(dir.path()),
+      Some(dir.path()),
+    )
+    .expect("doctor succeeds");
+    assert!(
+      out.contains("预算：未配置 [budget]，默认不限额"),
+      "缺少预算 Skip 提示: {out}"
+    );
+
+    std::fs::write(
+      &cfg,
+      r#"
+[budget]
+session_max_tokens = 500000
+session_max_cost = 10.0
+model_max_tokens = 300000
+"#,
+    )
+    .expect("write budget config");
+    let out = execute(
+      &SubCommand::Doctor { live: false },
+      Some(&cfg),
+      Some(dir.path()),
+      Some(dir.path()),
+    )
+    .expect("doctor succeeds");
+    assert!(
+      out.contains("session_tokens=500000"),
+      "缺少预算 OK 回显: {out}"
+    );
   }
 
   /// 场景：compat 提示（43 号）——openai 系 provider 未声明 compat

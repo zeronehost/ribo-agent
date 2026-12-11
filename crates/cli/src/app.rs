@@ -270,6 +270,7 @@ impl<S: LineSource + Send + 'static> Repl<S> {
       Command::Snapshots => self.handle_snapshots().await,
       Command::Rollback(target) => self.handle_rollback(target).await,
       Command::Status => self.print_status().await,
+      Command::Usage => self.print_usage().await,
       Command::History(n) => self.print_history(n).await,
       Command::Exit => unreachable!("Exit 已在主循环分流"),
     }
@@ -430,6 +431,38 @@ impl<S: LineSource + Send + 'static> Repl<S> {
         );
       }
       None => println!("ctx: —"),
+    }
+  }
+
+  /// `/usage`：会话三维用量聚合（总量 / 模型 / 工具）。
+  async fn print_usage(&mut self) {
+    tracing::info!(
+      session_key = %self.current_key,
+      "usage command invoked"
+    );
+    let Some(snapshot) =
+      self.session.harness.usage_snapshot(&self.current_key).await
+    else {
+      println!("usage: —（会话尚无用量）");
+      return;
+    };
+    println!(
+      "session: tokens={} cost={:.6} USD",
+      snapshot.total.context_tokens(),
+      snapshot.total.cost.total
+    );
+    for (model, usage) in &snapshot.by_model {
+      println!(
+        "  model {model}: tokens={} cost={:.6}",
+        usage.context_tokens(),
+        usage.cost.total
+      );
+    }
+    for (tool, usage) in &snapshot.by_tool {
+      println!(
+        "  tool {tool}: calls={} ok={} failed={}",
+        usage.calls, usage.succeeded, usage.failed
+      );
     }
   }
 

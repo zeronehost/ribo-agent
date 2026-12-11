@@ -29,6 +29,8 @@ pub enum Command {
   Snapshots,
   /// `/rollback <name|node-id>`：回滚到目标节点，旧分支保留（44 号）。
   Rollback(String),
+  /// `/usage`：三维用量聚合快照（18 号）。
+  Usage,
   /// `/exit` / `/quit`：退出。
   Exit,
 }
@@ -124,6 +126,13 @@ pub const COMMANDS: &[CommandMeta] = &[
     target: Target::CliOnly,
   },
   CommandMeta {
+    name: "/usage",
+    aliases: &[],
+    args: "",
+    description: "会话用量聚合（总量/模型/工具）",
+    target: Target::CliOnly,
+  },
+  CommandMeta {
     name: "/exit",
     aliases: &["/quit"],
     args: "",
@@ -183,6 +192,7 @@ pub fn parse_line(line: &str) -> Result<Command, ParseError> {
     "/rollback" => {
       Err(ParseError::BadArgs("用法：/rollback <name|node-id>".into()))
     }
+    "/usage" => Ok(Command::Usage),
     "/exit" | "/quit" => Ok(Command::Exit),
     other => Err(ParseError::UnknownCommand(other.to_string())),
   }
@@ -194,7 +204,7 @@ mod tests {
 
   /// 场景：全部命令解析（CMD-01）。
   ///
-  /// 预期：12 命令含参数形态、非命令行直通 Chat、未知命令报错、
+  /// 预期：13 命令含参数形态、非命令行直通 Chat、未知命令报错、
   /// /history 缺省与非法参数分支、/snapshot 与 /rollback 缺参分支。
   #[test]
   fn parse_line_parses_all_commands() {
@@ -211,6 +221,7 @@ mod tests {
     assert_eq!(parse_line("/skills"), Ok(Command::Skills));
     assert_eq!(parse_line("/sessions"), Ok(Command::Sessions(None)));
     assert_eq!(parse_line("/status"), Ok(Command::Status));
+    assert_eq!(parse_line("/usage"), Ok(Command::Usage));
     assert_eq!(parse_line("/quit"), Ok(Command::Exit));
     assert_eq!(parse_line("/exit"), Ok(Command::Exit));
     // /sessions：带参切换/新建（合并原 /new）

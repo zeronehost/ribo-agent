@@ -267,6 +267,7 @@ async fn assemble_full_agent_loop_invokes_plugin_tool() {
     retry: RetrySchema::default(),
     compression: CompressionSchema::default(),
     session: SessionSchema::default(),
+    budget: Default::default(),
     tools: ToolsSchema::default(),
     plugins: PluginsSchema {
       enabled: true,

@@ -22,6 +22,8 @@ pub const SESSION_BUSY: &str = "agent.session_busy";
 
 /// 超过最大迭代轮数。
 pub const MAX_ITERATIONS: &str = "agent.max_iterations";
+/// 预算超限（第 18 项）：轮首检查会话 / 模型 / 费用累计触限。
+pub const BUDGET_EXCEEDED: &str = "agent.budget_exceeded";
 /// 请求被取消。
 pub const CANCELLED: &str = "agent.cancelled";
 
@@ -86,6 +88,26 @@ pub fn max_iterations(turns: usize, limit: usize) -> RiboError {
   .with_severity(Severity::Debug)
   .with_context("turns", turns.to_string())
   .with_context("limit", limit.to_string())
+}
+
+/// 构造「预算超限」错误（Debug：循环保护触发，已产出消息保留在转录）。
+///
+/// `detail` 形如 `session tokens 512000/500000`，只含维度与数值，
+/// 不携带账单正文。
+pub fn budget_exceeded(
+  session_key: impl Into<String>,
+  detail: impl Into<String>,
+) -> RiboError {
+  let key = session_key.into();
+  let detail = detail.into();
+  RiboError::new(
+    DOMAIN,
+    BUDGET_EXCEEDED,
+    format!("budget exceeded: {detail}"),
+  )
+  .with_severity(Severity::Debug)
+  .with_context("session_key", key)
+  .with_context("detail", detail)
 }
 
 /// 构造「运行被取消」错误（Debug：取消不是故障路径）。
@@ -183,6 +205,28 @@ mod tests {
     let context = err.context().expect("应携带 context");
     assert_eq!(context.get("turns").map(String::as_str), Some("3"));
     assert_eq!(context.get("limit").map(String::as_str), Some("2"));
+  }
+
+  // 场景：budget_exceeded 构造——预算熔断。
+  // 预期：码为 agent.budget_exceeded、严重程度 Debug，context 携带
+  // session_key 与 detail（只有维度数值，不含账单正文）。
+  #[test]
+  fn budget_exceeded_sets_code_severity_and_context() {
+    let err = budget_exceeded("s1", "session tokens 512000/500000");
+
+    assert_eq!(err.domain(), DOMAIN);
+    assert_eq!(err.code(), BUDGET_EXCEEDED);
+    assert_eq!(err.severity(), &Severity::Debug);
+    assert_eq!(
+      err.message(),
+      "budget exceeded: session tokens 512000/500000"
+    );
+    let context = err.context().expect("应携带 context");
+    assert_eq!(context.get("session_key").map(String::as_str), Some("s1"));
+    assert_eq!(
+      context.get("detail").map(String::as_str),
+      Some("session tokens 512000/500000")
+    );
   }
 
   // 场景：cancelled 构造——运行被取消。

@@ -8,6 +8,31 @@ use serde::Deserialize;
 /// global 层：全局域开关与目录（对应设计）。
 ///
 /// `enabled` 默认 `true`，但全局目录不存在时自动禁用（非致命，不主动创建）。
+/// budget 层（第 18 项）：按会话 / 模型限额熔断，0 = 不限额。
+///
+/// 单独成层（而非塞进 `[session]`）：预算是独立策略维度，后续可加维度
+/// 而不牵动会话配置。缺省全 0 与旧配置行为一致。
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct BudgetSchema {
+  /// 会话累计 token 上限；0 = 不限额。
+  pub session_max_tokens: i64,
+  /// 会话累计费用上限（美元）；0 = 不限额。
+  pub session_max_cost: f64,
+  /// 单模型累计 token 上限；0 = 不限额。
+  pub model_max_tokens: i64,
+}
+
+impl Default for BudgetSchema {
+  fn default() -> Self {
+    Self {
+      session_max_tokens: 0,
+      session_max_cost: 0.0,
+      model_max_tokens: 0,
+    }
+  }
+}
+
 /// `dir` 由 `--global-dir` 覆盖；未设置时用平台默认配置目录 + `/ribo`。
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 #[serde(default)]
@@ -874,5 +899,26 @@ checkpoint_max_turns = 7
     assert_eq!(session.max_iterations, 200);
     assert_eq!(session.checkpoint_max_bytes, 0);
     assert_eq!(session.checkpoint_max_turns, 7);
+  }
+
+  /// 场景：`[budget]` 段缺省时全 0（不限额），显式值原样加载。
+  /// 预期：空表 → Default 与 serde 默认值一致；显式三值逐项生效。
+  #[test]
+  fn budget_defaults_and_explicit_values() {
+    let empty: BudgetSchema = toml::from_str("").expect("空 budget 合法");
+    assert_eq!(empty, BudgetSchema::default());
+    assert!(empty.session_max_tokens == 0 && empty.session_max_cost == 0.0);
+
+    let explicit: BudgetSchema = toml::from_str(
+      r#"
+session_max_tokens = 500000
+session_max_cost = 10.5
+model_max_tokens = 300000
+"#,
+    )
+    .expect("explicit budget is valid");
+    assert_eq!(explicit.session_max_tokens, 500000);
+    assert_eq!(explicit.session_max_cost, 10.5);
+    assert_eq!(explicit.model_max_tokens, 300000);
   }
 }

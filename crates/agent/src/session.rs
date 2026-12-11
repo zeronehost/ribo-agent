@@ -13,6 +13,7 @@ use ra_core::{error::RiboResult, message::Message, utils::time::now_ms};
 
 use crate::{
   abort::AbortHandle, queue::PendingMessageQueue, traits::SessionProvider,
+  usage::UsageLedger,
 };
 
 /// 会话（内存版）：转录 + 串行锁 + 取消根。
@@ -43,6 +44,10 @@ pub struct Session {
   /// 最近活跃时间（Unix 毫秒，`cleanup_expired` 依据；读经
   /// [`Session::last_active_at`]）。
   last_active_at: AtomicI64,
+  /// 会话用量账本（第 18 项）：跨回合累计、重启清零（内存态）。
+  /// 挂会话而非循环，使多轮工具调用与多次 prompt 共享同一份总量；
+  /// `Arc` 供 `LoopConfig` 与展示端（Harness）只读访问。
+  usage: Arc<UsageLedger>,
 }
 
 /// 最近一次上下文装配的压缩三态统计（token 估算）。
@@ -95,7 +100,13 @@ impl Session {
       created_at: now,
       compaction_stats: Mutex::new(None),
       last_active_at: AtomicI64::new(now),
+      usage: Arc::new(UsageLedger::new()),
     }
+  }
+
+  /// 会话用量账本的只读句柄（记账由循环在执行路径上写入）。
+  pub fn usage(&self) -> &Arc<UsageLedger> {
+    &self.usage
   }
 
   /// 写入最近一次上下文装配的压缩三态统计（`ContextProvider::build` 调用）。
