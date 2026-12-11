@@ -11,7 +11,10 @@ license.workspace = true
 
 [dependencies]
 ra-plug-pdk-macro = { workspace = true }
-# serde = { workspace = true }
 serde_json = { workspace = true }
-# 组件 guest 绑定（wit-bindgen generate! 生成 Guest trait / host import）
+
+# 组件 guest 绑定（wit-bindgen generate! 生成 Guest trait / host import）。
+# 仅 wasm32 目标使用（bindings 模块带 cfg(target_arch = "wasm32")），
+# 按 target 声明避免宿主构建时报 unused dependency。
+[target.'cfg(target_arch = "wasm32")'.dependencies]
 wit-bindgen = { workspace = true }

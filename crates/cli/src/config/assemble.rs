@@ -8,8 +8,10 @@ use std::{
 };
 
 use ra_agent::{
-  adapter::ToolManagerAdapter, agent::BaseAgent, traits::ContextProvider,
-  types::LoopDeps,
+  adapter::ToolManagerAdapter,
+  agent::BaseAgent,
+  traits::ContextProvider,
+  types::{CheckpointPolicy, LoopDeps},
 };
 use ra_core::{
   error::RiboResult,
@@ -108,6 +110,69 @@ pub struct CliSession {
 /// 解析示例用模型 ID。
 fn mid(raw: &str) -> ModelId {
   ModelId::parse(raw).expect("valid model id")
+}
+
+/// 把配置阈值归一化为 checkpoint 策略值：`0` 表示禁用该维度，映射为
+/// `usize::MAX` 使 `>=` 判定永不成立；其余值原样返回。
+fn normalize_threshold(value: usize) -> usize {
+  if value == 0 { usize::MAX } else { value }
+}
+
+/// 把 `[tools.output]` 的字符串策略解析为枚举；非法值回退 Head 并告警。
+fn parse_truncate_strategy(
+  raw: &str,
+) -> ra_tools::output_limit::TruncateStrategy {
+  match raw {
+    "tail" => ra_tools::output_limit::TruncateStrategy::Tail,
+    "head" => ra_tools::output_limit::TruncateStrategy::Head,
+    other => {
+      tracing::warn!(
+        strategy = other,
+        "unknown tools.output strategy, falling back to head"
+      );
+      ra_tools::output_limit::TruncateStrategy::Head
+    }
+  }
+}
+
+/// 由 schema 的单个 output 子段构造 ToolOutputLimit。
+fn output_limit_from(
+  raw: &crate::config::schema::ToolOutputSchema,
+) -> ra_tools::output_limit::ToolOutputLimit {
+  ra_tools::output_limit::ToolOutputLimit {
+    max_lines: raw.max_lines,
+    max_bytes: raw.max_bytes,
+    strategy: parse_truncate_strategy(&raw.strategy),
+  }
+}
+
+/// 装配工具管理器配置：插件白名单基础上注入输出截断配置。
+fn tool_manager_config_from(
+  outcome: &LoadOutcome,
+) -> ra_tools::manager::ToolManagerConfig {
+  let mut config = plugin_aware_tool_manager_config();
+  let output = &outcome.tools.output;
+  config.default_output_limit = ra_tools::output_limit::ToolOutputLimit {
+    max_lines: output.max_lines,
+    max_bytes: output.max_bytes,
+    strategy: parse_truncate_strategy(&output.strategy),
+  };
+  config.per_tool_limits = output
+    .per_tool
+    .iter()
+    .map(|(name, raw)| (name.clone(), output_limit_from(raw)))
+    .collect();
+  config
+}
+
+/// 由 session schema 的两个阈值构造 checkpoint 策略，装配与测试共用同一路径。
+fn checkpoint_policy_from(
+  session: &crate::config::schema::SessionSchema,
+) -> CheckpointPolicy {
+  CheckpointPolicy {
+    max_bytes: normalize_threshold(session.checkpoint_max_bytes),
+    max_turns: normalize_threshold(session.checkpoint_max_turns),
+  }
 }
 
 /// 按装配期同一套解析规则构造技能扫描根（Project → Global）。
@@ -1349,8 +1414,9 @@ fn assemble_impl(
   // 沙箱恒位于工作空间之内。
   // 工具面熔断配置统一走插件感知白名单：插件未
   // 启用时白名单多余但无害（内置工具不会产生 plugin.plugin_* 错误码）。
+  // 同时注入 `[tools.output]` 的截断配置（默认与内置工具上限对齐）。
   let manager =
-    Arc::new(ToolManager::with_config(plugin_aware_tool_manager_config()));
+    Arc::new(ToolManager::with_config(tool_manager_config_from(outcome)));
   if outcome.tools.builtin_enabled {
     // fs 只读挂载点（取代资源域）
     let mounts = validate_fs_mounts(outcome)?;
@@ -1416,7 +1482,19 @@ fn assemble_impl(
   };
   let agent = BaseAgent::new(deps, provider.clone())
     .with_max_iterations(outcome.session.max_iterations);
-  let mut harness = Harness::new(agent, provider, store);
+  // checkpoint 软阈值：0 表示该维度禁用（映射 usize::MAX），其余原样注入。
+  let checkpoint_policy = checkpoint_policy_from(&outcome.session);
+  tracing::info!(
+    checkpoint_max_bytes = checkpoint_policy.max_bytes,
+    checkpoint_max_turns = checkpoint_policy.max_turns,
+    "checkpoint policy configured"
+  );
+  let mut harness = Harness::new_with_checkpoint_policy(
+    agent,
+    provider,
+    store,
+    checkpoint_policy,
+  );
   // 写后投影与注入共享同一 Store；extractor 本期固定规则版（§8）。
   if let Some(memory) = &memory_store {
     harness = harness.with_memory_projection(
@@ -1686,5 +1764,112 @@ mod mount_tests {
       outcome_with_mounts(vec![("my-mount".into(), dir.path().to_path_buf())]);
     let err = validate_fs_mounts(&outcome).expect_err("invalid name");
     assert_eq!(err.code(), "mount_invalid");
+  }
+}
+
+#[cfg(test)]
+mod checkpoint_threshold_tests {
+  use super::*;
+  use crate::config::schema::SessionSchema;
+
+  /// 场景：`0` 映射为 `usize::MAX` 禁用该维度，正数原样返回。
+  #[test]
+  fn zero_threshold_disables_that_dimension() {
+    assert_eq!(normalize_threshold(0), usize::MAX);
+    assert_eq!(normalize_threshold(50), 50);
+    assert_eq!(normalize_threshold(1), 1);
+  }
+
+  /// 场景：只把字节阈值设为 0，另一维度保持默认，策略构造不 panic。
+  #[test]
+  fn zero_byte_threshold_keeps_turn_threshold() {
+    let session = SessionSchema {
+      checkpoint_max_bytes: 0,
+      ..SessionSchema::default()
+    };
+    let policy = checkpoint_policy_from(&session);
+    assert_eq!(policy.max_bytes, usize::MAX);
+    assert_eq!(
+      policy.max_turns,
+      ra_agent::types::CheckpointPolicy::DEFAULT_MAX_TURNS
+    );
+  }
+
+  /// 场景：两个阈值都为 0 时装配层仍构造出合法策略（全量落盘逻辑不受影响）。
+  #[test]
+  fn both_zero_thresholds_still_assemble() {
+    let session = SessionSchema {
+      checkpoint_max_bytes: 0,
+      checkpoint_max_turns: 0,
+      ..SessionSchema::default()
+    };
+    let policy = checkpoint_policy_from(&session);
+    assert_eq!(policy.max_bytes, usize::MAX);
+    assert_eq!(policy.max_turns, usize::MAX);
+  }
+
+  /// 场景：显式正数阈值经装配函数原样进入策略。
+  #[test]
+  fn explicit_threshold_reaches_policy() {
+    let session = SessionSchema {
+      checkpoint_max_bytes: 1024,
+      checkpoint_max_turns: 7,
+      ..SessionSchema::default()
+    };
+    let policy = checkpoint_policy_from(&session);
+    assert_eq!(policy.max_bytes, 1024);
+    assert_eq!(policy.max_turns, 7);
+  }
+}
+
+#[cfg(test)]
+mod output_limit_config_tests {
+  use super::*;
+  use crate::config::schema::{ToolOutputLimitsSchema, ToolOutputSchema};
+
+  #[test]
+  fn strategy_parsing_head_tail_and_fallback() {
+    use ra_tools::output_limit::TruncateStrategy;
+    assert_eq!(parse_truncate_strategy("head"), TruncateStrategy::Head);
+    assert_eq!(
+      parse_truncate_strategy("tail"),
+      ra_tools::output_limit::TruncateStrategy::Tail
+    );
+    // 非法值回退 Head，不 panic。
+    assert_eq!(parse_truncate_strategy("bogus"), TruncateStrategy::Head);
+  }
+
+  /// 场景：`[tools.output]` 显式阈值经装配进入 ToolManagerConfig。
+  #[test]
+  fn output_config_reaches_manager_config() {
+    let mut outcome = LoadOutcome::load(None, None);
+    outcome.tools = crate::config::schema::ToolsSchema {
+      builtin_enabled: true,
+      output: ToolOutputLimitsSchema {
+        max_lines: 50,
+        max_bytes: 4096,
+        strategy: "tail".to_string(),
+        per_tool: [(
+          "verbose".to_string(),
+          ToolOutputSchema {
+            max_lines: 5,
+            max_bytes: 128,
+            strategy: "head".to_string(),
+          },
+        )]
+        .into_iter()
+        .collect(),
+      },
+    };
+    let config = tool_manager_config_from(&outcome);
+    assert_eq!(config.default_output_limit.max_lines, 50);
+    assert_eq!(config.default_output_limit.max_bytes, 4096);
+    assert_eq!(
+      config.default_output_limit.strategy,
+      ra_tools::output_limit::TruncateStrategy::Tail
+    );
+    let per = &config.per_tool_limits["verbose"];
+    assert_eq!(per.max_lines, 5);
+    assert_eq!(per.strategy, ra_tools::output_limit::TruncateStrategy::Head);
   }
 }

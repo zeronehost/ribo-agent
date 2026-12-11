@@ -116,6 +116,7 @@ tracing::info!(provider = %provider, "provider init");
 - **只记录被 git 跟踪的文件变更**：不得出现 `.gitignore` 忽略的文件或目录的改动，也不得以路径形式引用它们（当前忽略项包括 `todo/`、`.ribo/`、`.workbuddy/`、`tmp/`、`tmps/`、`docs/book/`、`target/`、`debug/`、`internals/docs/reports/`、`ribo*.toml` 等；以实际 `.gitignore` 为准）。被忽略目录中的设计过程文档不进入 CHANGELOG，仅保留其对已跟踪代码变更的影响描述。
 - 完成用户交付的改动后，按上述规则同步更新当前版本段落。
 - 破坏性变更与安全修复必须显式标注，不得混入普通条目。
+- 编辑前必须查看当前tag，不能修改已有tag对应的changelog内容。
 
 ## 代理工作约定
 

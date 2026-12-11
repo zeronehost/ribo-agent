@@ -72,3 +72,21 @@ ribo trust add /path/to/proj
 再次启动即可加载插件。TUI 会在启动时弹出 y/n 确认框，按 `y` 等效于执行 `trust add`，按 `n` 则跳过插件继续启动。
 
 插件的扫描目录、ACL 与签名校验如何配置，见[插件配置](./plugins.md)；信任模型见[两级信任域与两档信任](./trust.md)。
+
+## 跑通示例插件
+
+仓库自带一个完整的 WASM 插件端到端示例 `examples/plugin-demo`（guest 侧 echo / greet / spin 三个工具与宿主全链路集成测试），是动手写插件前最直接的参照。前置一步：
+
+```bash
+rustup target add wasm32-unknown-unknown
+```
+
+然后两条命令分别构建插件组件与跑通宿主执行：
+
+```bash
+cargo build --manifest-path examples/plugin-demo/Cargo.toml \
+  --target wasm32-unknown-unknown
+cargo test --manifest-path examples/plugin-demo/Cargo.toml
+```
+
+只想要最小插件时，照 `echo` 工具的形状复制即可；`greet` 和 `spin` 分别演示 config + storage 与超时。全部示例的清单见[示例导览](./examples.md)。

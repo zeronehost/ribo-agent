@@ -32,6 +32,14 @@ description: 审阅代码并给出改进建议
 
 frontmatter 解析失败、空正文、重名等问题只产生诊断（不致命），其余技能照常加载。诊断可通过 `/skills` 查看。
 
+想看「写一个 SKILL.md 就能被加载」的最短路径，跑零密钥示例：
+
+```bash
+cargo run -p ra-harness --example hello_skill
+```
+
+示例读取仓库内的静态样例 `crates/harness/examples/hello_skill/hello/SKILL.md`（与 `.ribo/skills/hello/SKILL.md` 同构），演示技能加载、描述注入系统提示与一次 mock 对话。
+
 ### 多域来源与优先级
 
 技能按来源域聚合，优先级为 **Project > Global > Plugin**（Plugin 按声明序，先声明优先）。同名技能按优先级取首个，被覆盖者产生诊断提示。

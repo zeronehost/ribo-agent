@@ -3,6 +3,20 @@
 > 本项目所有值得注意的变更都会记录在本文件中。
 > 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## \[0.0.9] — 2026-12-10
+
+### 新增（Added）
+
+- **checkpoint 阈值配置入口**：`[session]` 新增 `checkpoint_max_bytes` / `checkpoint_max_turns`，把已有的软阈值兜底写盘开放给用户调节，可按工作负载控制快照频率。默认值直接引用 `CheckpointPolicy` 常量，缺省行为与接线前一致；阈值 `0` 表示禁用该维度（装配层映射为 `usize::MAX`），两个都为 `0` 即关闭兜底但保留回合结束的全量落盘。旧配置文件无需修改，缺字段自动取默认。`docs/src/configuration.md` 与 `docs/src/appendix.md` 同步说明。
+- **工具输出统一截断层**：所有工具（内置与插件）的文本输出在回灌模型前经一道「行 + 字节」双限截断，防止单条超长结果撑爆上下文。默认 1000 行 / 256 KiB 与内置 fs 工具上限对齐，常规行为不变；`[tools.output]` 可配 `max_lines` / `max_bytes` / `strategy`（head/tail）及按工具名精确覆盖的 `per_tool`，两个上限都为 0 即逃生舱口。截断按 UTF-8 字符边界切分，中文 / emoji 不切坏，末尾追加对模型可见的截断提示；错误结果同样截断但保留错误码与 context，原始全文仍在日志。图片块不参与。`docs/src/tools.md` 新增说明，`configuration.md` / `appendix.md` 同步字段。
+
+- **结构化输出强校验与修复重试**：请求选项新增 `ResponseFormat`（JSON Schema 约束，仅对显式声明的请求生效，普通对话零行为变化）。`ra_provider::structured::structured_call` 在流聚合后剥代码围栏、解析 JSON 并按 schema 校验；失败时把只含字段路径与约束类型的错误摘要作为临时 user 消息追加到本次请求上下文重试（默认额度 2 次，`max_format_repair_attempts` 可配且与网络重试独立计数），额度耗尽返回 `provider.invalid_response`。OpenAI chat 下发原生 `response_format`，Responses API 下发 `text.format`，Anthropic 以系统提示软约束 + 本地校验兜底。日志不记模型原文与字段值。
+- **入门示例与示例导览**：新增零密钥示例 `hello_skill`（`cargo run -p ra-harness --example hello_skill`，静态 SKILL.md 样例 + mock 对话，新用户最短入门路径）与 `structured_output`（演示结构化输出校验失败后自动修复重试）。新建文档「示例导览」页，按零密钥 / 需要真实密钥 / 需要编译 wasm 三组索引全部示例；快速开始补「跑通示例插件」条目，技能与插件开发文档各加示例指引。
+
+### 修复（Fixed）
+
+- **消除未使用依赖的清单告警**：`ra-plug-pdk` 的 `wit-bindgen` 仅被 `cfg(target_arch = "wasm32")` 的 bindings 模块使用，改为在 `[target.'cfg(target_arch = "wasm32")'.dependencies]` 按 target 声明；`plugin-demo` 的 `serde_json`（仅 e2e 测试与 guest 宏展开使用）同样按 target 声明并移入 dev-dependencies。宿主目标构建不再产生 `unused dependency` 告警，wasm32 目标编译与插件端到端测试不受影响。
+
 ## \[0.0.8] — 2026-12-10
 
 ### 新增（Added）

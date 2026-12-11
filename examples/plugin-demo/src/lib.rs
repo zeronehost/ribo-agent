@@ -8,6 +8,9 @@
 //! - [`spin`](mod@plugin)：死循环，演示 epoch 超时 →
 //!   `plugin.plugin_timeout`（不打开工具面熔断）。
 //!
+//! 只想要最小插件时，照 `echo` 的形状复制即可；`greet` 和 `spin`
+//! 分别演示 config + storage 与超时，按需参考。
+//!
 //! 宿主 target 上本 crate 为空 lib（纯逻辑归 `ra-plug-pdk` 单测覆盖）；
 //! guest 代码整体 `cfg(wasm32)` 门控。
 //!

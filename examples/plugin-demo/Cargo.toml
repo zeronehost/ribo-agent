@@ -14,15 +14,15 @@ license.workspace = true
 # （rlib 不会生成 wasm 文件），rustc 对 wasm cdylib 默认导出 memory
 crate-type = ["cdylib"]
 
-[dependencies]
-serde_json.workspace = true
-
 [target.'cfg(target_arch = "wasm32")'.dependencies]
+# guest 宏展开代码引用 ::serde_json，wasm32 构建必需（e2e 以 --target wasm32 构建本 crate）
+serde_json.workspace = true
 ra-plug-pdk.workspace = true
 # export! 生成代码在插件 crate 展开，需解析 wit_bindgen::rt 路径
 wit-bindgen.workspace = true
 
 [dev-dependencies]
+serde_json.workspace = true
 # 把 wit-bindgen 产出的 core module 封装为组件二进制（e2e 测试用）
 wit-component.workspace = true
 ra-plugins.workspace = true

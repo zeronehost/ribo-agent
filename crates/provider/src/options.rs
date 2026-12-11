@@ -53,6 +53,26 @@ pub struct StreamOptions {
   /// token × 1.1」；`0` = 不过滤（默认）。候选 `context_window < 该值`
   /// 会在降级解析时被滤除（防"降级到装不下当前对话的小模型"）。
   pub min_context_window: usize,
+  /// 本次调用期望的响应结构约束；`None` 表示不做结构化校验，
+  /// 所有 adapter 行为与未引入本字段前完全一致。
+  pub response_format: Option<ResponseFormat>,
+  /// 结构化输出的格式修复重试额度（不含首次请求）；
+  /// `None` 表示沿用默认值 2，`Some(0)` 表示校验失败立即报错不重试。
+  /// 与 [`RetryOptions::max_retries`]（网络/限流重试）独立计数，互不消耗。
+  pub max_format_repair_attempts: Option<u32>,
+}
+
+/// 本次调用期望的响应结构约束。
+///
+/// 仅对显式声明了 schema 的请求生效：adapter 建流时按线格式能力下发
+/// （OpenAI 系走原生 `json_schema`，Anthropic 走系统提示软约束），
+/// 响应聚合后由调用方（见 `structured` 模块）做本地校验与有限次修复重试。
+#[derive(Debug, Clone)]
+pub struct ResponseFormat {
+  /// JSON Schema 的 `schema` 字段内容，调用方保证是合法对象 schema。
+  pub schema: serde_json::Value,
+  /// 是否要求严格模式（adapter 支持时下发；Anthropic 无原生字段，忽略）。
+  pub strict: bool,
 }
 
 impl Default for StreamOptions {
@@ -67,6 +87,8 @@ impl Default for StreamOptions {
       extra_headers: Vec::new(),
       labels: BTreeMap::new(),
       min_context_window: 0,
+      response_format: None,
+      max_format_repair_attempts: None,
     }
   }
 }

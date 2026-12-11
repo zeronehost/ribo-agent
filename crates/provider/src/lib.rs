@@ -13,6 +13,7 @@
 //! - [`options`]：流式请求入参封装（超时、重试、采样与取消令牌）。
 //! - [`retry`]：请求级重试设施（退避策略、首包超时守卫）。
 //! - [`gateway`]：多提供方网关（路由、熔断、重试与降级编排）。
+//! - [`structured`]：结构化输出强校验与有限次修复重试。
 
 pub mod adapters;
 pub mod context;
@@ -23,6 +24,7 @@ pub mod model;
 pub mod options;
 pub mod retry;
 pub mod stream;
+pub mod structured;
 pub mod traits;
 
 /// 测试辅助工具（仅测试构建启用）。
