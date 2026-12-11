@@ -47,7 +47,7 @@ pub struct StructuredOutput {
 /// 以结构化输出约束发起一次流式调用，校验失败时自动修复重试。
 ///
 /// 流程：`gateway.stream` → 聚合取终态消息 → 提取文本（允许
-/// ```json 围栏包裹）→ 解析并按 schema 校验 → 失败且有额度则把
+/// 围栏包裹）→ 解析并按 schema 校验 → 失败且有额度则把
 /// 错误摘要拼成一条临时 user 消息追加到上下文末尾重试。
 ///
 /// 取消令牌在每次重试前检查；网络/限流重试（[`crate::options::RetryOptions`]）
@@ -56,16 +56,16 @@ pub struct StructuredOutput {
 /// # Examples
 ///
 /// ```no_run
-/// use ra_core::message::Message;
+/// use ra_core::message::{Message, UserContent, UserMessage};
 /// use ra_provider::{
 ///   context::Context,
 ///   ids::ModelId,
 ///   options::{ResponseFormat, StreamOptions},
 /// };
 ///
-/// # async fn demo(
-/// #   gateway: &ra_provider::gateway::Gateway,
-/// # ) -> ra_core::error::RiboResult<()> {
+/// async fn demo(
+///   gateway: &ra_provider::gateway::Gateway,
+/// ) -> ra_core::error::RiboResult<()> {
 /// let model = ModelId::parse("main").expect("valid model id");
 /// let schema = serde_json::json!({
 ///   "type": "object",
@@ -77,7 +77,10 @@ pub struct StructuredOutput {
 ///   ..StreamOptions::default()
 /// };
 /// let context = Context {
-///   message: vec![Message::from("给我一个执行计划")],
+///   message: vec![Message::User(UserMessage {
+///     content: UserContent::Text("给我一个执行计划".to_string()),
+///     timestamp: 0,
+///   })],
 ///   ..Context::default()
 /// };
 /// let out = ra_provider::structured::structured_call(
@@ -85,8 +88,8 @@ pub struct StructuredOutput {
 /// ).await?;
 /// // out.value 已按 schema 校验通过，无需再解析
 /// println!("plan = {}", out.value.unwrap()["plan"]);
-/// # Ok(())
-/// # }
+/// Ok(())
+/// }
 /// ```
 ///
 /// # Errors
