@@ -39,6 +39,7 @@ use ra_provider::{
     openai::completion::OpenAiCompatibleAdapter,
     openai::responses::OpenAiResponsesAdapter,
   },
+  compat::{CompatConfig, MaxTokensField},
   gateway::{
     FallbackMatch, FallbackRule, FallbackTarget, Gateway, GatewayConfig,
     RouteMap,
@@ -50,7 +51,7 @@ use ra_provider::{
 use ra_tools::manager::ToolManager;
 
 use super::{ConfigMode, LoadOutcome, PluginAclSchema};
-use crate::config::schema::FallbackTargetSchema;
+use crate::config::schema::{FallbackTargetSchema, ProviderEntry};
 
 use ra_tools::builtin::FsRoot;
 
@@ -469,6 +470,57 @@ fn validate_routing_refs(outcome: &LoadOutcome) -> RiboResult<()> {
   Ok(())
 }
 
+/// per-provider 兼容开关校验与映射（43 号）。
+///
+/// `CompatSchema` → `CompatConfig` 在装配期按 adapter 做合法性校验，
+/// 非法组合启动即报 `config.invalid_compat`——避免「配置合法、
+/// 运行期 400」的排错成本。校验独立成函数，不藏在 adapter 构造里。
+///
+/// per-adapter 规则：
+/// - `openai-chat`：全部变体合法（显式值覆盖字段名，`none` 不下发）；
+/// - `openai-responses`：全部变体合法（统一映射为 `max_output_tokens`）；
+/// - `anthropic`：`max_tokens` 是 API 必填字段——仅 `auto`（含缺省）
+///   与显式 `max_tokens` 合法，`none` / 其他变体报配置错误。
+fn compat_config_for(entry: &ProviderEntry) -> RiboResult<CompatConfig> {
+  const CODE: &str = "config.invalid_compat";
+  let schema = entry.compat.clone().unwrap_or_default();
+  let field =
+    MaxTokensField::parse(&schema.max_tokens_field).ok_or_else(|| {
+      ra_core::error::RiboError::new(
+        "config",
+        CODE,
+        format!(
+          "provider `{}` ({}): unknown compat.max_tokens_field `{}` \
+         (expected auto | max_tokens | max_completion_tokens | \
+         max_output_tokens | none)",
+          entry.provider_id, entry.adapter, schema.max_tokens_field
+        ),
+      )
+    })?;
+
+  if entry.adapter == "anthropic"
+    && !matches!(field, MaxTokensField::Auto | MaxTokensField::MaxTokens)
+  {
+    return Err(ra_core::error::RiboError::new(
+      "config",
+      CODE,
+      format!(
+        "provider `{}` (anthropic): compat.max_tokens_field = `{}` is \
+         invalid — max_tokens is a required Anthropic API field and must \
+         stay (auto or max_tokens)",
+        entry.provider_id,
+        field.as_str()
+      ),
+    ));
+  }
+
+  Ok(CompatConfig {
+    supports_usage_in_streaming: schema.supports_usage_in_streaming,
+    max_tokens_field: field,
+    supports_strict_mode: schema.supports_strict_mode,
+  })
+}
+
 /// 真实模式网关：逐条构造适配器注册 + 降级路由 + retry 参数。
 fn build_real_gateway(
   outcome: &LoadOutcome,
@@ -498,27 +550,38 @@ fn build_real_gateway(
       })
       .collect();
     let api_key = Some(entry.api_key.clone());
+    // 兼容开关（43 号）：装配期校验 + 注入；缺省段 = 现行为
+    let compat = compat_config_for(entry)?;
     // 三个分支构造签名一致（id/models/http/api_key），差异在协议端点与
     // 请求/响应编解码——按 adapter 声明走各自的适配器
     let adapter = match entry.adapter.as_str() {
-      "openai-chat" => Arc::new(OpenAiCompatibleAdapter::new(
-        pid(&entry.provider_id),
-        adapter_models.clone(),
-        reqwest::Client::new(),
-        api_key,
-      )) as Arc<dyn ra_provider::traits::Provider>,
-      "openai-responses" => Arc::new(OpenAiResponsesAdapter::new(
-        pid(&entry.provider_id),
-        adapter_models.clone(),
-        reqwest::Client::new(),
-        api_key,
-      )) as Arc<dyn ra_provider::traits::Provider>,
-      "anthropic" => Arc::new(AnthropicProvider::new(
-        pid(&entry.provider_id),
-        adapter_models,
-        reqwest::Client::new(),
-        api_key,
-      )) as Arc<dyn ra_provider::traits::Provider>,
+      "openai-chat" => Arc::new(
+        OpenAiCompatibleAdapter::new(
+          pid(&entry.provider_id),
+          adapter_models.clone(),
+          reqwest::Client::new(),
+          api_key,
+        )
+        .with_compat(compat),
+      ) as Arc<dyn ra_provider::traits::Provider>,
+      "openai-responses" => Arc::new(
+        OpenAiResponsesAdapter::new(
+          pid(&entry.provider_id),
+          adapter_models.clone(),
+          reqwest::Client::new(),
+          api_key,
+        )
+        .with_compat(compat),
+      ) as Arc<dyn ra_provider::traits::Provider>,
+      "anthropic" => Arc::new(
+        AnthropicProvider::new(
+          pid(&entry.provider_id),
+          adapter_models,
+          reqwest::Client::new(),
+          api_key,
+        )
+        .with_compat(compat),
+      ) as Arc<dyn ra_provider::traits::Provider>,
       other => unreachable!("adapter 白名单已在 load 阶段拦截：{other}"),
     };
     gateway.register(adapter)?;
@@ -1889,5 +1952,92 @@ mod output_limit_config_tests {
     let per = &config.per_tool_limits["verbose"];
     assert_eq!(per.max_lines, 5);
     assert_eq!(per.strategy, ra_tools::output_limit::TruncateStrategy::Head);
+  }
+}
+
+#[cfg(test)]
+mod compat_config_tests {
+  use super::*;
+  use crate::config::schema::{CompatSchema, ModelEntry, ProviderEntry};
+
+  /// 构造带 compat 的 provider 条目。
+  fn entry(adapter: &str, compat: Option<CompatSchema>) -> ProviderEntry {
+    ProviderEntry {
+      provider_id: "gw".into(),
+      adapter: adapter.into(),
+      base_url: "https://gw.internal/v1".into(),
+      api_key: "k".into(),
+      models: vec![ModelEntry {
+        id: "m".into(),
+        context_window: 8192,
+      }],
+      compat,
+    }
+  }
+
+  /// 场景：compat 整体缺省 → 现行为默认值（防漂移核心断言）。
+  #[test]
+  fn compat_defaults_preserve_behavior() {
+    let config = compat_config_for(&entry("openai-chat", None)).unwrap();
+    assert!(config.supports_usage_in_streaming);
+    assert_eq!(config.max_tokens_field, MaxTokensField::Auto);
+    assert!(config.supports_strict_mode);
+  }
+
+  /// 场景：openai-chat 显式映射（字段名覆盖与 none 下发省略）。
+  #[test]
+  fn chat_explicit_mapping_passes_through() {
+    let schema = CompatSchema {
+      supports_usage_in_streaming: false,
+      max_tokens_field: "max_completion_tokens".into(),
+      supports_strict_mode: false,
+    };
+    let config = compat_config_for(&entry("openai-chat", Some(schema)))
+      .expect("chat accepts all variants");
+    assert!(!config.supports_usage_in_streaming);
+    assert_eq!(config.max_tokens_field, MaxTokensField::MaxCompletionTokens);
+    assert!(!config.supports_strict_mode);
+  }
+
+  /// 场景：anthropic + `max_tokens_field = "none"` → 装配期报
+  /// `config.invalid_compat`（max_tokens 是必填字段，不进运行期）。
+  #[test]
+  fn anthropic_none_rejected_at_assembly() {
+    for value in ["none", "max_completion_tokens", "max_output_tokens"] {
+      let schema = CompatSchema {
+        supports_usage_in_streaming: true,
+        max_tokens_field: value.into(),
+        supports_strict_mode: true,
+      };
+      let err = compat_config_for(&entry("anthropic", Some(schema)))
+        .expect_err("anthropic must reject incompatible field names");
+      assert_eq!(err.code(), "config.invalid_compat");
+    }
+    // auto 与显式 max_tokens 合法
+    for value in ["", "auto", "max_tokens"] {
+      let schema = CompatSchema {
+        supports_usage_in_streaming: true,
+        max_tokens_field: value.into(),
+        supports_strict_mode: true,
+      };
+      assert!(
+        compat_config_for(&entry("anthropic", Some(schema))).is_ok(),
+        "anthropic must accept `{value}`"
+      );
+    }
+  }
+
+  /// 场景：未认识的字段名 → `config.invalid_compat`，不静默忽略。
+  #[test]
+  fn unknown_field_name_rejected() {
+    let schema = CompatSchema {
+      supports_usage_in_streaming: true,
+      max_tokens_field: "bogus".into(),
+      supports_strict_mode: true,
+    };
+    let err =
+      compat_config_for(&entry("openai-chat", Some(schema))).unwrap_err();
+    assert_eq!(err.code(), "config.invalid_compat");
+    assert!(err.to_string().contains("bogus"));
   }
 }

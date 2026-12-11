@@ -73,6 +73,48 @@ pub struct ProviderEntry {
   /// 该通道可用的模型清单（必填非空）：声明顺序 = same_provider
   /// 隐式备选序；第一个为该通道默认模型。
   pub models: Vec<ModelEntry>,
+  /// per-provider 兼容开关（43 号）。`None` 表示配置整体缺省
+  ///（doctor 用来给「未显式声明」提示）；装配期按
+  /// `unwrap_or_default()` 取现行为默认值，旧配置零变化。
+  #[serde(default)]
+  pub compat: Option<CompatSchema>,
+}
+
+/// `[providers.compat]` 兼容开关声明（43 号）。
+///
+/// 字段名解析与 per-adapter 合法性校验在装配期完成
+///（`config.invalid_compat`），schema 层只收原始值——TOML 解析期
+/// 报错会让 provider 整条被静默跳过，排错成本高于启动即报。
+///
+/// `Default` 手写而非派生：缺省值必须与 serde `default = ...` 一致
+///（布尔开关缺省 `true`，派生 Default 会给出 `false`）。
+#[derive(Debug, Clone, Deserialize)]
+pub struct CompatSchema {
+  /// 流式请求是否下发 `stream_options.include_usage`，默认 `true`。
+  #[serde(default = "default_true")]
+  pub supports_usage_in_streaming: bool,
+  /// 输出上限字段名：`auto`（默认）| `max_tokens` |
+  /// `max_completion_tokens` | `max_output_tokens` | `none`。
+  #[serde(default)]
+  pub max_tokens_field: String,
+  /// 结构化输出是否下发 strict 语义，默认 `true`。
+  #[serde(default = "default_true")]
+  pub supports_strict_mode: bool,
+}
+
+impl Default for CompatSchema {
+  fn default() -> Self {
+    Self {
+      supports_usage_in_streaming: true,
+      max_tokens_field: String::new(),
+      supports_strict_mode: true,
+    }
+  }
+}
+
+/// serde 缺省 true（compat 布尔开关的默认值语义）。
+fn default_true() -> bool {
+  true
 }
 
 /// 单模型声明：窗口随模型走。
@@ -709,6 +751,7 @@ id = "m"
         id: "m".into(),
         context_window: 8192,
       }],
+      compat: None,
     };
     // 占位 base_url
     assert!(!validate_provider_entry(&entry, &mut warnings));

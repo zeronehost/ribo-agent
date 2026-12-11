@@ -12,6 +12,7 @@ use ra_core::error::RiboResult;
 
 use crate::{
   adapters::common::ProviderCore,
+  compat::CompatConfig,
   ids::ProviderId,
   model::Model,
   options::ProviderOptions,
@@ -29,6 +30,10 @@ pub struct AnthropicProvider {
   core: ProviderCore,
   /// Anthropic API 版本（默认 `2023-06-01`）。
   api_version: &'static str,
+  /// per-provider 兼容开关（43 号）：三分支构造签名一致，anthropic
+  /// 收下但请求体不用——`max_tokens` 是 API 必填字段（无开关语义），
+  /// 流式 usage 与结构化输出机制也不同；非法组合由装配期校验拒绝。
+  compat: CompatConfig,
 }
 
 impl AnthropicProvider {
@@ -45,7 +50,16 @@ impl AnthropicProvider {
     Self {
       core: ProviderCore::new(id, models, http, api_key),
       api_version: "2023-06-01",
+      compat: CompatConfig::default(),
     }
+  }
+
+  /// 覆盖兼容开关（43 号，与另两个 adapter 签名一致）。anthropic
+  /// 请求体不消费此字段；保留入口是为了装配层三分支统一写法，
+  /// 非法 compat 组合在装配期由 `config.invalid_compat` 拒绝。
+  pub fn with_compat(mut self, compat: CompatConfig) -> Self {
+    self.compat = compat;
+    self
   }
 }
 

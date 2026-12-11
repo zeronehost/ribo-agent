@@ -16,6 +16,7 @@
 //! - [`structured`]：结构化输出强校验与有限次修复重试。
 
 pub mod adapters;
+pub mod compat;
 pub mod context;
 pub mod error;
 pub mod gateway;

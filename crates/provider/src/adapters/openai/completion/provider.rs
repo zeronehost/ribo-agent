@@ -1,5 +1,5 @@
 use super::{build_params, sse};
-use crate::adapters::common::ProviderCore;
+use crate::{adapters::common::ProviderCore, compat::CompatConfig};
 use ra_core::error::RiboResult;
 
 use crate::{
@@ -17,6 +17,9 @@ use crate::{
 pub struct OpenAiCompatibleAdapter {
   /// 适配器公共骨架：身份、模型目录、HTTP 客户端与鉴权密钥。
   core: ProviderCore,
+  /// per-provider 兼容开关（43 号）：默认值即现行为，
+  /// 经 [`Self::with_compat`] 覆盖。
+  compat: CompatConfig,
 }
 
 impl OpenAiCompatibleAdapter {
@@ -56,7 +59,19 @@ impl OpenAiCompatibleAdapter {
   ) -> Self {
     Self {
       core: ProviderCore::new(id, models, http, api_key),
+      compat: CompatConfig::default(),
     }
+  }
+
+  /// 覆盖兼容开关（43 号）。默认值为现行为，仅在网关有小差异时使用。
+  ///
+  /// # 参数
+  ///
+  /// - `compat`：per-provider 兼容开关集合（stream_options 下发与否、
+  ///   输出上限字段名、结构化输出 strict 语义）。
+  pub fn with_compat(mut self, compat: CompatConfig) -> Self {
+    self.compat = compat;
+    self
   }
 }
 
@@ -89,7 +104,7 @@ impl Provider for OpenAiCompatibleAdapter {
     // 端点取自模型快照（支持按模型代理）；请求体由 build_params 模块负责。
     let endpoint =
       format!("{}/chat/completions", model.base_url.trim_end_matches('/'));
-    let body = build_params::build(model, context, options);
+    let body = build_params::build(model, context, options, &self.compat);
 
     // 发送并等待响应头（PreStream，受 timeout 约束）
     let response = self

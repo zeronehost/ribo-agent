@@ -817,6 +817,48 @@ mod tests {
     }
   }
 
+  /// 场景：流中完全没有 usage 帧（43 号：`supports_usage_in_streaming`
+  /// = false 时网关不回 usage）。
+  ///
+  /// 预期：聚合结果 usage 全 0，回合正常完成不判错（宽松兜底）。
+  #[tokio::test]
+  async fn stream_without_usage_frames_yields_zero_usage() {
+    let (producer, mut stream) = ProviderEventStreamProducer::build();
+    let mut producer = Some(producer);
+    let mut aggregator = crate::test_support::aggregator("p1", "m1");
+    producer
+      .as_ref()
+      .expect("alive")
+      .push(ProviderEvent::Start {
+        partial: aggregator.snapshot(),
+      });
+
+    for data in [
+      r#"{"id":"resp-1","choices":[{"delta":{"content":"hi"}}]}"#,
+      r#"{"id":"resp-1","choices":[{"delta":{},"finish_reason":"stop"}]}"#,
+      "[DONE]",
+    ] {
+      dispatch_frame(
+        &SseFrame {
+          event: None,
+          data: data.to_string(),
+        },
+        &mut aggregator,
+        &mut producer,
+      );
+    }
+
+    let events = collect_events(&mut stream).await;
+    match events.last().expect("terminal event") {
+      ProviderEvent::Done { message, .. } => {
+        assert_eq!(message.usage.input, 0);
+        assert_eq!(message.usage.output, 0);
+        assert_eq!(message.usage.cache_read, 0);
+      }
+      other => panic!("expected Done event, got {other:?}"),
+    }
+  }
+
   /// 场景：工具调用参数聚合结果不是合法 JSON。
   ///
   /// 预期：宽松兜底为空对象 `{}`，不判错。

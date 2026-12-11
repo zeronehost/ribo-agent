@@ -526,6 +526,35 @@ fn check_model_routing(report: &mut DoctorReport, outcome: &LoadOutcome) {
       ),
     );
   }
+  // 43 号：compat 兼容开关提示。只提示不判定网关好坏——这是建议
+  // 不是故障，避免 doctor 输出被误读为配置错误。anthropic 无此痛点
+  //（max_tokens 必填、usage 与结构化输出机制不同），不提示。
+  for entry in &outcome.provider.providers {
+    match entry.adapter.as_str() {
+      "openai-chat" | "openai-responses" => {
+        if entry.compat.is_none() {
+          report.add(
+            DoctorSection::Config,
+            CheckStatus::Warn,
+            format!(
+              "兼容开关：provider {} 未显式声明 [providers.compat]（网关不支持 stream_options / strict 时请在配置中关闭）",
+              entry.provider_id
+            ),
+          );
+        } else {
+          report.add(
+            DoctorSection::Config,
+            CheckStatus::Ok,
+            format!(
+              "兼容开关：provider {} compat 已显式声明",
+              entry.provider_id
+            ),
+          );
+        }
+      }
+      _ => {}
+    }
+  }
 }
 
 /// 静态检查 4：凭证存在性。只读 auth.toml 的 id 列表，不读取任何密钥值。
@@ -1000,6 +1029,75 @@ id = "m"
     .expect("doctor");
     assert!(out.contains("[WARN]"), "缺少告警: {out}");
     assert!(out.contains("ribo auth login"), "缺少登录建议: {out}");
+  }
+
+  /// 场景：compat 提示（43 号）——openai 系 provider 未声明 compat
+  /// 给 WARN，已声明给 OK；anthropic 不提示。
+  #[test]
+  fn doctor_hints_on_missing_compat() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let cfg = dir.path().join("ribo.toml");
+    std::fs::write(
+      &cfg,
+      r#"
+[routing]
+default = { provider = "gw", model = "m" }
+
+[[providers]]
+provider_id = "gw"
+adapter = "openai-chat"
+base_url = "https://gw.internal/v1"
+api_key = "sk-gw"
+
+[providers.compat]
+supports_usage_in_streaming = false
+
+[[providers.models]]
+id = "m"
+
+[[providers]]
+provider_id = "bare"
+adapter = "openai-responses"
+base_url = "https://bare.internal/v1"
+api_key = "sk-bare"
+
+[[providers.models]]
+id = "m"
+
+[[providers]]
+provider_id = "anthropic-official"
+adapter = "anthropic"
+base_url = "https://api.anthropic.com"
+api_key = "sk-anthropic"
+
+[[providers.models]]
+id = "m"
+"#,
+    )
+    .expect("write config");
+    let global = dir.path().join("global");
+    std::fs::create_dir_all(&global).expect("global dir");
+    let out = execute(
+      &SubCommand::Doctor { live: false },
+      Some(&cfg),
+      Some(dir.path()),
+      Some(&global),
+    )
+    .expect("doctor");
+
+    // 已声明 → OK；未声明 → WARN；anthropic 不出现在提示里
+    assert!(
+      out.contains("provider gw compat 已显式声明"),
+      "声明过的 provider 应 OK: {out}"
+    );
+    assert!(
+      out.contains("provider bare 未显式声明"),
+      "未声明的 provider 应 WARN: {out}"
+    );
+    assert!(
+      !out.contains("provider anthropic-official 未显式声明"),
+      "anthropic 不提示: {out}"
+    );
   }
 
   /// 场景：坏 frontmatter 的技能标 FAIL，其余检查仍执行。

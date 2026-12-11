@@ -87,6 +87,51 @@ API 端点。
 
 模型上下文窗口（token）。
 
+### providers.compat
+
+- 类型：`[providers.compat]` 表（可选）
+- 默认值：缺省（全部字段等于现行为）
+
+per-provider 兼容开关（43 号），给「号称 OpenAI 兼容」的内网网关关掉
+小差异用，不改代码。不写此段配置零行为变化。
+
+```toml
+[[providers]]
+provider_id = "intranet-gw"
+adapter     = "openai-chat"
+base_url    = "https://gw.internal/v1"
+api_key     = "$GW_KEY"
+
+[providers.compat]
+supports_usage_in_streaming = false   # 默认 true；网关不认 stream_options 直接 400 时关闭
+max_tokens_field = "none"             # auto | max_tokens | max_completion_tokens | max_output_tokens | none
+supports_strict_mode = false          # 默认 true；网关不支持 strict 时关闭（schema 约束仍下发，靠本地校验兜底）
+
+[[providers.models]]
+id = "your-model-name"
+```
+
+字段说明（per-adapter）：
+
+- `supports_usage_in_streaming`：`false` 时流式请求不下发
+  `stream_options.include_usage`；usage 缺失按 0 记，不判错。
+  只对 `openai-chat` 有意义。
+- `max_tokens_field`：输出上限字段名。`auto`（默认）维持各 adapter
+  现状；显式值覆盖字段名；`none` 不下发输出上限。
+  `openai-responses` 无 `max_tokens` 字段——任何显式值都映射为
+  `max_output_tokens`。**anthropic 的 `max_tokens` 是必填字段**：
+  `none` 与其他变体会在启动时报 `config.invalid_compat`（不是
+  静默忽略）。
+- `supports_strict_mode`：`false` 时 `response_format`（chat）与
+  `text.format`（responses）仍下发 schema 约束，但省略 `strict`
+  键，强校验靠本地修复重试兜底。anthropic 本就是软约束，无操作。
+
+排查建议：网关返回 400 且报文提到 `stream_options` / `strict` /
+`max_completion_tokens` 等不认识的字段时，按上面三项逐个关闭。
+`ribo doctor` 会对未显式声明 compat 的 openai 系 provider 给一条
+`[WARN]` 提示——这是提示不是故障，不影响判定。不做网关能力自动
+探测（内网探测请求本身可能被拒），显式声明更可靠。
+
 ## routing 层
 
 ### routing.default

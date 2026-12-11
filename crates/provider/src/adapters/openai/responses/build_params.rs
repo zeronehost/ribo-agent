@@ -16,8 +16,8 @@ use ra_core::message::{
 };
 
 use crate::{
-  adapters::common::join_text, context::Context, model::Model,
-  options::StreamOptions,
+  adapters::common::join_text, compat::CompatConfig, context::Context,
+  model::Model, options::StreamOptions,
 };
 
 /// Responses API 对 `max_output_tokens` 的最小值要求。
@@ -29,7 +29,8 @@ const MIN_OUTPUT_TOKENS: u32 = 16;
 ///
 /// - `model`：本次调用的模型元信息（取 `id` 作为模型名）；
 /// - `context`：系统提示、历史消息与工具声明；
-/// - `options`：采样参数与输出上限等可选覆盖项。
+/// - `options`：采样参数与输出上限等可选覆盖项；
+/// - `compat`：per-provider 兼容开关（43 号）。
 ///
 /// # 返回
 ///
@@ -38,6 +39,7 @@ pub fn build(
   model: &Model,
   context: &Context,
   options: &StreamOptions,
+  compat: &CompatConfig,
 ) -> serde_json::Value {
   // input 项序列
   let mut input: Vec<serde_json::Value> =
@@ -73,13 +75,18 @@ pub fn build(
 
   // 输出上限（API 要求 >= 16）
   // 显式覆盖优先；u64 → u32 转换前先夹取上限，防止极端值截断。
-  let max = match options.max_tokens {
-    Some(v) => v.min(u64::from(u32::MAX)) as u32,
-    None => model.max_tokens,
-  };
-  if max > 0 {
-    body["max_output_tokens"] =
-      serde_json::Value::from(max.max(MIN_OUTPUT_TOKENS));
+  // 兼容开关（43 号）：Responses API 无 max_tokens 字段——`auto` 与
+  // 全部显式变体统一映射为 `max_output_tokens`（换名规则写死）；
+  // `none` 时不下发。
+  if !matches!(compat.max_tokens_field, crate::compat::MaxTokensField::None) {
+    let max = match options.max_tokens {
+      Some(v) => v.min(u64::from(u32::MAX)) as u32,
+      None => model.max_tokens,
+    };
+    if max > 0 {
+      body["max_output_tokens"] =
+        serde_json::Value::from(max.max(MIN_OUTPUT_TOKENS));
+    }
   }
 
   // 采样参数（Responses 不支持 stop / seed）
@@ -91,15 +98,18 @@ pub fn build(
   }
 
   // 结构化输出约束（仅在显式声明 schema 时下发；Responses API 走 text.format）
+  // strict 键按兼容开关：supports_strict_mode = false 时省略
+  //（格式仍下发，靠 structured_call 本地校验兜底）。
   if let Some(format) = options.response_format.as_ref() {
-    body["text"] = serde_json::json!({
-      "format": {
-        "type": "json_schema",
-        "name": "response",
-        "schema": format.schema,
-        "strict": format.strict
-      }
+    let mut wire = serde_json::json!({
+      "type": "json_schema",
+      "name": "response",
+      "schema": format.schema,
     });
+    if compat.supports_strict_mode {
+      wire["strict"] = serde_json::json!(format.strict);
+    }
+    body["text"] = serde_json::json!({ "format": wire });
   }
 
   // 工具声明
@@ -206,6 +216,7 @@ mod tests {
 
   use super::*;
   use crate::{
+    compat::{CompatConfig, MaxTokensField},
     ids::{ModelId, ProviderId},
     options::SamplingOptions,
   };
@@ -285,7 +296,7 @@ mod tests {
       ..StreamOptions::default()
     };
 
-    let body = build(&model, &context, &options);
+    let body = build(&model, &context, &options, &CompatConfig::default());
 
     assert_eq!(body["model"], "gpt-4o");
     assert_eq!(body["stream"], true);
@@ -360,7 +371,12 @@ mod tests {
       tool_choice: ToolChoice::Auto,
     };
 
-    let body = build(&model, &context, &StreamOptions::default());
+    let body = build(
+      &model,
+      &context,
+      &StreamOptions::default(),
+      &CompatConfig::default(),
+    );
 
     assert!(body.get("instructions").is_none());
     assert!(body.get("tools").is_none());
@@ -387,7 +403,12 @@ mod tests {
       max_tokens: Some(4),
       ..StreamOptions::default()
     };
-    let body = build(&model, &Context::default(), &options);
+    let body = build(
+      &model,
+      &Context::default(),
+      &options,
+      &CompatConfig::default(),
+    );
     assert_eq!(body["max_output_tokens"], 16);
     assert_eq!(body["input"], serde_json::json!([]));
   }
@@ -404,7 +425,12 @@ mod tests {
       }),
       ..StreamOptions::default()
     };
-    let body = build(&model, &Context::default(), &with_format);
+    let body = build(
+      &model,
+      &Context::default(),
+      &with_format,
+      &CompatConfig::default(),
+    );
     assert_eq!(
       body["text"]["format"],
       serde_json::json!({
@@ -415,7 +441,12 @@ mod tests {
       })
     );
 
-    let body = build(&model, &Context::default(), &StreamOptions::default());
+    let body = build(
+      &model,
+      &Context::default(),
+      &StreamOptions::default(),
+      &CompatConfig::default(),
+    );
     assert!(body.get("text").is_none());
   }
 
@@ -445,8 +476,101 @@ mod tests {
           ..context.clone()
         },
         &StreamOptions::default(),
+        &CompatConfig::default(),
       );
       assert_eq!(body["tool_choice"], expected);
     }
+  }
+
+  // 43 号兼容开关
+
+  /// 构造开关集合。
+  fn compat(field: MaxTokensField, strict: bool) -> CompatConfig {
+    CompatConfig {
+      supports_usage_in_streaming: true,
+      max_tokens_field: field,
+      supports_strict_mode: strict,
+    }
+  }
+
+  /// 场景：换名规则——Responses API 无 `max_tokens` 字段，显式
+  /// `max_tokens` / `max_completion_tokens` / `max_output_tokens` /
+  /// `auto` 全部映射为线格式 `max_output_tokens`。
+  #[test]
+  fn responses_max_tokens_renamed() {
+    let model = test_model();
+    let options = StreamOptions {
+      max_tokens: Some(128),
+      ..StreamOptions::default()
+    };
+
+    for field in [
+      MaxTokensField::Auto,
+      MaxTokensField::MaxTokens,
+      MaxTokensField::MaxCompletionTokens,
+      MaxTokensField::MaxOutputTokens,
+    ] {
+      let body =
+        build(&model, &Context::default(), &options, &compat(field, true));
+      assert_eq!(body["max_output_tokens"], 128, "field = {}", field.as_str());
+      assert!(
+        body.get("max_tokens").is_none(),
+        "换名后不得出现 max_tokens"
+      );
+      assert!(
+        body.get("max_completion_tokens").is_none(),
+        "换名后不得出现 max_completion_tokens"
+      );
+    }
+  }
+
+  /// 场景：`max_tokens_field = none` → 不下发输出上限字段。
+  #[test]
+  fn responses_max_tokens_none_omitted() {
+    let model = test_model();
+    let options = StreamOptions {
+      max_tokens: Some(128),
+      ..StreamOptions::default()
+    };
+    let body = build(
+      &model,
+      &Context::default(),
+      &options,
+      &compat(MaxTokensField::None, true),
+    );
+    assert!(body.get("max_output_tokens").is_none());
+  }
+
+  /// 场景：`supports_strict_mode = false` → `text.format` 仍下发
+  ///（schema 约束保留），但 strict 键省略。
+  #[test]
+  fn responses_strict_respects_switch() {
+    let model = test_model();
+    let with_format = StreamOptions {
+      response_format: Some(crate::options::ResponseFormat {
+        schema: serde_json::json!({"type": "object"}),
+        strict: true,
+      }),
+      ..StreamOptions::default()
+    };
+
+    let body = build(
+      &model,
+      &Context::default(),
+      &with_format,
+      &compat(MaxTokensField::Auto, false),
+    );
+    let format = &body["text"]["format"];
+    assert!(format.get("strict").is_none(), "strict 键应省略: {format}");
+    assert_eq!(format["schema"], serde_json::json!({"type": "object"}));
+
+    // 默认开关：strict 键保留（现行为）
+    let body = build(
+      &model,
+      &Context::default(),
+      &with_format,
+      &CompatConfig::default(),
+    );
+    assert_eq!(body["text"]["format"]["strict"], true);
   }
 }
