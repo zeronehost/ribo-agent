@@ -1,4 +1,4 @@
-//! 日志投影管线（33 号 §6）：从会话 JSONL 提取闭合回合写入长期记忆 Store。
+//! 日志投影管线：从会话 JSONL 提取闭合回合写入长期记忆 Store。
 //!
 //! 单向投影、不回写会话日志；续投排序唯一键是 JSONL 物理行号，
 //! `run_id` 只作幂等身份校验。
@@ -113,7 +113,7 @@ pub async fn project_run(
       } else {
         projection.messages.clone()
       };
-    // ts 升序，同 ts 按行号 tie-break（与 §4.2 ordinal 定义一致）。
+    // ts 升序，同 ts 按行号 tie-break。
     ordered.sort_by(|left, right| {
       left.1.cmp(&right.1).then_with(|| left.0.cmp(&right.0))
     });

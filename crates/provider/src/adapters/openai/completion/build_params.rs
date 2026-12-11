@@ -7,7 +7,7 @@
 //! 2. 固定开启流式输出，并按兼容开关决定是否要求末尾 usage 统计；
 //! 3. 采样参数、输出上限与工具声明仅在调用方显式提供时写入，
 //!    避免用默认值覆盖提供方自身的默认行为；输出上限字段名受
-//!    兼容开关 [`CompatConfig::max_tokens_field`] 控制（43 号）。
+//!    兼容开关 [`CompatConfig::max_tokens_field`] 控制。
 
 use ra_core::message::{Content, Message, ToolChoice, ToolSchema, UserContent};
 
@@ -23,7 +23,7 @@ use crate::{
 /// - `model`：本次调用的模型元信息（取其中 `id` 作为模型名）；
 /// - `context`：系统提示、历史消息与工具声明；
 /// - `options`：采样参数与输出上限等可选覆盖项；
-/// - `compat`：per-provider 兼容开关（43 号）。
+/// - `compat`：per-provider 兼容开关。
 ///
 /// # 返回
 ///
@@ -521,7 +521,7 @@ mod tests {
     }
   }
 
-  // 43 号兼容开关
+  // 兼容开关
 
   /// 构造开关集合（显式指定三个字段）。
   fn compat(usage: bool, field: MaxTokensField, strict: bool) -> CompatConfig {

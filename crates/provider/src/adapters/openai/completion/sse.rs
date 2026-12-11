@@ -817,7 +817,7 @@ mod tests {
     }
   }
 
-  /// 场景：流中完全没有 usage 帧（43 号：`supports_usage_in_streaming`
+  /// 场景：流中完全没有 usage 帧（`supports_usage_in_streaming`
   /// = false 时网关不回 usage）。
   ///
   /// 预期：聚合结果 usage 全 0，回合正常完成不判错（宽松兜底）。

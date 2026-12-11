@@ -218,7 +218,7 @@ pub async fn run_agent_loop(
       })
     }
     Err(err) => {
-      // 失败路径填充产出归集器（28 号 §4.2 Phase 2）：调用方据此按
+      // 失败路径填充产出归集器：调用方据此按
       // run_id 精确补写落盘，替代「调用前后快照长度切片」。mem::take
       // 移动全部产出，无复制；成功路径归集器保持为空，调用方直接
       // 消费返回值。锁中毒仅告警——调用方读锁时同样中毒并跳过补写，
@@ -233,9 +233,8 @@ pub async fn run_agent_loop(
       }
       // 带 error 文本：max_iterations 等错误在 message 中携带「N > M」
       // 轮次，失败日志单条即可读到耗尽点，无需逐行回数 turn start。
-      // 字段清单与 29 号合并设计（28 号 §4.2）：run_id / error_code /
-      // error 在此，turn / last_phase / 工具计数 / elapsed 由
-      // log_turn_finish 的同回合告警补齐。
+      // run_id / error_code / error 在此，turn / last_phase /
+      // 工具计数 / elapsed 由 log_turn_finish 的同回合告警补齐。
       tracing::warn!(
         session_key = %session.key,
         run_id = %config.attribution.run_id,
@@ -288,7 +287,7 @@ async fn run_loop(
   let mut turns: usize = 0;
   let mut tracker = TurnTracker::new(turns);
 
-  // 软阈值 checkpoint 统计（28 号 §4.3 Phase 3）：自上次快照以来的
+  // 软阈值 checkpoint 统计：自上次快照以来的
   // 轮次与未落盘差量字节（含 JSON 序列化开销的近似）。轮首触发后清零。
   let mut checkpoint_turns = 0usize;
   let mut checkpoint_bytes = 0usize;
@@ -299,8 +298,8 @@ async fn run_loop(
     while has_more_tool_calls || !pending.is_empty() {
       // 软阈值 checkpoint 兜底：触发点位于上一轮 CheckingCancellation
       // 判定续跑之后、本轮 BuildingRequest 之前——写盘的几毫秒 IO 与
-      // 「准备下一轮」的阶段语义一致（29 号 phase 无需改动）。快照写
-      // 「截至当前的全部回合产出」（28 号 §4.6 约束 4），回放侧以
+      // 「准备下一轮」的阶段语义一致。快照写「截至当前的全部回合产出」，
+      // 回放侧以
       // message 记录为权威、仅在回合中断无任何 message 记录时以
       // partial 恢复，因此多次快照不会造成重复。checkpoint 是尽力
       // 而为的兜底（回合收尾仍全量落盘），写失败仅告警并放弃本次
@@ -373,9 +372,9 @@ async fn run_loop(
         return Err(max_iterations(turns, config.max_iterations));
       }
 
-      // 预算熔断（第 18 项）：轮首查会话账本累计，语义与 max_iterations
-      // 一致——已产出消息保留在转录（入口收尾写回），可续跑。这里用
-      // 本轮请求目标模型（deps.model）作单模型维度检查键；第 17 项切模型
+      // 预算熔断：轮首查会话账本累计，语义与 max_iterations 一致——
+      // 已产出消息保留在转录（入口收尾写回），可续跑。这里用本轮请求
+      // 目标模型（deps.model）作单模型维度检查键；后续模型路由切换
       // 落地后由路由解析的实际模型替换该取值，检查语义不变。
       if !config.budget.is_unlimited() {
         let snapshot = config.usage.snapshot();
@@ -442,7 +441,7 @@ async fn run_loop(
         progress.events_processed += stream_events;
       });
       tracker.note_usage(&assistant.usage);
-      // 第 18 项：每次助手消息即并入账本（不等回合收尾），归因到实际
+      // 助手消息产生时即并入账本（不等回合收尾），归因到实际
       // 执行模型——fallback / override 后 `response_model` 才有值。
       let actual_model = assistant
         .response_model
@@ -451,6 +450,15 @@ async fn run_loop(
       config
         .usage
         .record_assistant(&assistant.usage, actual_model);
+      tracing::debug!(
+        session_key = %session_key,
+        run_id = %config.attribution.run_id,
+        model = %actual_model,
+        input = assistant.usage.input,
+        output = assistant.usage.output,
+        cost = assistant.usage.cost.total,
+        "assistant usage recorded"
+      );
       let assistant_message = Message::from(assistant.clone());
       checkpoint_bytes += estimate_message_bytes(&assistant_message);
       context.messages.push(assistant_message.clone());
@@ -535,7 +543,7 @@ async fn run_loop(
       let batch =
         execute_tool_batch(deps, &calls, truncated, config, emitter).await;
 
-      // 第 18 项：工具维度只记调用数与成败（不记 token——无法可靠归因）。
+      // 工具维度只记调用数与成败（不记 token——无法可靠归因）。
       for result in &batch.messages {
         config.usage.record_tool(&result.tool_name, result.is_error);
       }
@@ -689,7 +697,7 @@ fn enter_and_emit(
 ///
 /// 工具计数取运行级总计 `totals`（跨轮求和），避免长运行末轮无工具
 /// 时被误读为「整次运行没有工具」；轮级计数不再进日志。
-/// `run_id` 为本次回合唯一标识（28 号 §4.2 Phase 2 合并字段清单）：
+/// `run_id` 为本次回合唯一标识：
 /// 与 JSONL 消息记录、Harness 补写日志共用同一 ID，单条日志即可
 /// 关联「哪次回合、哪个阶段、多少产出」。
 fn log_turn_finish(
@@ -1223,7 +1231,7 @@ mod tests {
   use ra_tools::manager::ToolManager;
 
   /// checkpoint 桩：记录 persist_partial 调用（run_id + 快照条数），
-  /// 可注入失败（28 号 §4.3 Phase 3 触发语义测试）。
+  /// 可注入失败以覆盖写盘异常分支。
   #[derive(Default)]
   struct RecordingPersister {
     calls: std::sync::Mutex<Vec<PartialCall>>,
@@ -1604,7 +1612,7 @@ mod tests {
     assert_eq!(result.tool_call_id, "c1");
     assert!(!result.is_error);
 
-    // 失败路径填充产出归集器（28 号 §4.2 Phase 2）：调用方据此补写
+    // 失败路径填充产出归集器：调用方据此补写
     assert_eq!(
       run
         .config
@@ -2822,7 +2830,7 @@ mod tests {
     assert!(matches!(events.last(), Some(AgentEvent::AgentEnd { .. })));
   }
 
-  // 场景：软阈值 checkpoint——字节阈值触发（28 号 §4.3 Phase 3）。
+  // 场景：软阈值 checkpoint——字节阈值触发。
   // 预期：第一轮产出超过 1 字节 → 第二轮轮首触发一次 persist_partial，
   // 快照为「截至当时的全部回合产出」且 run_id 归属本回合；触发后计数
   // 清零，本回合不再重复触发；回合最终正常收敛。
@@ -2861,7 +2869,7 @@ mod tests {
     );
   }
 
-  // 场景：软阈值 checkpoint——轮次阈值触发（28 号 §4.3 Phase 3）。
+  // 场景：软阈值 checkpoint——轮次阈值触发。
   // 预期：max_turns=1 时第二轮轮首触发一次；回合完成。
   #[tokio::test]
   async fn checkpoint_partial_triggered_by_turn_threshold() {
@@ -2938,7 +2946,7 @@ mod tests {
   }
 
   // 场景：账本三维聚合——一次回合内助手用量按实际模型归因，
-  // 工具调用计入 by_tool（18 号验收：三个维度都能出数）。
+  // 工具调用计入 by_tool（三个维度都能出数）。
   // 预期：total token 与 by_model 项相等，by_tool 记录 echo 调用 1 次成功。
   #[tokio::test]
   async fn ledger_records_three_dimensions_in_loop() {
@@ -2980,7 +2988,7 @@ mod tests {
   }
 
   // 场景：compat 关 usage 的 provider 上报全 0——账本如实累计为 0。
-  // 预期：total 非负、非 NaN，不产生熔断（18 号衔接第 11 项）。
+  // 预期：total 非负、非 NaN，不产生熔断。
   #[tokio::test]
   async fn zero_reported_usage_accumulates_to_zero() {
     let run = test_run_tuned(
@@ -3080,7 +3088,7 @@ mod tests {
   }
 
   // 场景：费用未上报（累计 0）+ 小额 cost 限额不熔断。
-  // 预期：回合正常完成（18 号验收：cost 0 视为未超）。
+  // 预期：回合正常完成（cost 0 视为未超）。
   #[tokio::test]
   async fn budget_cost_zero_reported_never_fuses() {
     let run = test_run_tuned(

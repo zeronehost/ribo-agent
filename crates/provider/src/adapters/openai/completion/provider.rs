@@ -17,7 +17,7 @@ use crate::{
 pub struct OpenAiCompatibleAdapter {
   /// 适配器公共骨架：身份、模型目录、HTTP 客户端与鉴权密钥。
   core: ProviderCore,
-  /// per-provider 兼容开关（43 号）：默认值即现行为，
+  /// per-provider 兼容开关：默认值即现行为，
   /// 经 [`Self::with_compat`] 覆盖。
   compat: CompatConfig,
 }
@@ -63,7 +63,7 @@ impl OpenAiCompatibleAdapter {
     }
   }
 
-  /// 覆盖兼容开关（43 号）。默认值为现行为，仅在网关有小差异时使用。
+  /// 覆盖兼容开关。默认值为现行为，仅在网关有小差异时使用。
   ///
   /// # 参数
   ///

@@ -276,10 +276,10 @@ impl<S: LineSource + Send + 'static> Repl<S> {
     }
   }
 
-  /// `/snapshot <name>`：给当前活跃叶打命名快照标签（44 号）。
+  /// `/snapshot <name>`：给当前活跃叶打命名快照标签。
   ///
   /// 运行中拒绝——快照指向的「会话末尾」随回合产出漂移，分支操作
-  /// 串行化的落地形态（44 号 §REPL 命令）。
+  /// 串行化的落地形态。
   async fn handle_snapshot(&mut self, name: String) {
     if matches!(self.turn, TurnState::Running { .. }) {
       println!("回合进行中：/stop 取消后再打快照。");
@@ -338,7 +338,7 @@ impl<S: LineSource + Send + 'static> Repl<S> {
     }
   }
 
-  /// `/rollback <name|node-id>`：回滚到目标节点，旧分支保留（44 号）。
+  /// `/rollback <name|node-id>`：回滚到目标节点，旧分支保留。
   ///
   /// 运行中拒绝 + `Harness::rollback` 内 `session_busy` 双重门禁；
   /// 摘要文本直接展示（结构化六段或降级占位）。
@@ -613,7 +613,7 @@ fn summarize_message(message: &ra_core::message::Message) -> String {
   }
 }
 
-/// 快照列表单行摘要：节点末消息截断 80 字符 + 打标时间（44 号）。
+/// 快照列表单行摘要：节点末消息截断 80 字符 + 打标时间。
 fn snapshot_preview(message: &ra_core::message::Message) -> String {
   let summary = summarize_message(message);
   let mut truncated: String = summary.chars().take(80).collect();

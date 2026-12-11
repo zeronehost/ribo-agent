@@ -27,10 +27,9 @@ pub struct BaseAgent {
   emitter: BroadcastEmitter,
   /// 单回合最大迭代轮数（由配置注入，默认取 LoopConfig::DEFAULT_MAX_ITERATIONS）。
   max_iterations: usize,
-  /// 软阈值 checkpoint 兜底（28 号 §4.3 Phase 3）；由装配层注入，
-  /// `None` = 关闭（默认）。
+  /// 软阈值 checkpoint 兜底；由装配层注入，`None` = 关闭（默认）。
   checkpoint: Option<CheckpointSink>,
-  /// 预算限额（第 18 项）；由装配层从 `[budget]` 注入，默认不限额。
+  /// 预算限额；由装配层从 `[budget]` 注入，默认不限额。
   budget: BudgetConfig,
 }
 
@@ -87,7 +86,7 @@ impl BaseAgent {
 
   /// 提交一批消息并驱动循环跑完，返回本次新增消息。
   ///
-  /// `attribution` 由调用方生成（28 号 §4.2 Phase 2）：`run_id` 进入
+  /// `attribution` 由调用方生成：`run_id` 进入
   /// 循环 tracing 与 JSONL 记录；失败路径循环把产出移入归集器，调用方
   /// 据此精确补写落盘。
   ///

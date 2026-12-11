@@ -126,7 +126,7 @@ impl plugin::http::Host for HostState {
 
 impl plugin::events::Host for HostState {
   fn emit_event(&mut self, tag: plugin::events::EventTag) {
-    // 本期宿主不向组件 guest 派发事件；guest 主动 emit 的标签只落
+    // 当前宿主不向组件 guest 派发事件；guest 主动 emit 的标签只落
     // 诊断日志（脱敏契约由 WIT variant 形状保证，无 payload 泄露）。
     tracing::debug!(plugin = %self.plugin_id, event = ?tag, "component event emitted");
   }

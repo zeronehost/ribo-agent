@@ -471,7 +471,7 @@ fn validate_routing_refs(outcome: &LoadOutcome) -> RiboResult<()> {
   Ok(())
 }
 
-/// per-provider 兼容开关校验与映射（43 号）。
+/// per-provider 兼容开关校验与映射。
 ///
 /// `CompatSchema` → `CompatConfig` 在装配期按 adapter 做合法性校验，
 /// 非法组合启动即报 `config.invalid_compat`——避免「配置合法、
@@ -551,7 +551,7 @@ fn build_real_gateway(
       })
       .collect();
     let api_key = Some(entry.api_key.clone());
-    // 兼容开关（43 号）：装配期校验 + 注入；缺省段 = 现行为
+    // 兼容开关：装配期校验 + 注入；缺省段 = 现行为
     let compat = compat_config_for(entry)?;
     // 三个分支构造签名一致（id/models/http/api_key），差异在协议端点与
     // 请求/响应编解码——按 adapter 声明走各自的适配器
@@ -1377,7 +1377,7 @@ fn assemble_impl(
   let skill_origins: Vec<String> =
     skills.iter().map(|s| s.origin.clone()).collect();
 
-  // 技能索引快照（42 号懒加载）：loader 成功集合 → skill_read 工具
+  // 技能索引快照（懒加载）：loader 成功集合 → skill_read 工具
   // 的内存快照；诊断技能不进索引（诊断责任在 loader）。运行期不重读盘。
   let skill_index = Arc::new(ra_tools::builtin::SkillIndex::from_entries(
     skills.iter().map(|s| {
@@ -1430,10 +1430,10 @@ fn assemble_impl(
     },
     include_environment: outcome.harness.include_environment,
   };
-  // 44 号：分支摘要复用同一 Compactor 与摘要模型；未配置摘要模型时
+  // 分支摘要复用同一 Compactor 与摘要模型；未配置摘要模型时
   // 回滚降级占位文本（与摘要失败同路径）。
   let branch_summary_model = ctx_cfg.compaction.summarizer_model.clone();
-  // 长期记忆（33 号 F3 / F2）：Store 在注入（HarnessContext）与
+  // 长期记忆：Store 在注入（HarnessContext）与
   // 写后投影（Harness）之间共享同一 Arc；默认关闭（`[memory] enabled`）。
   // Store 初始化失败只降级为禁用，不阻断启动。
   let memory_config = MemoryConfig {
@@ -1507,7 +1507,7 @@ fn assemble_impl(
         "read-only mounts injected into fs"
       );
     }
-    // 42 号懒加载：skill_read 随内置工具族注册（索引恒可构造，
+    // 懒加载：skill_read 随内置工具族注册（索引恒可构造，
     // 空技能集时工具仍存在、执行报 skill_not_found）
     ra_tools::builtin::register_builtin_with_root_and_skills(
       &manager,
@@ -1592,7 +1592,7 @@ fn assemble_impl(
     store,
     checkpoint_policy,
   );
-  // 写后投影与注入共享同一 Store；extractor 本期固定规则版（§8）。
+  // 写后投影与注入共享同一 Store；extractor 当前固定规则版。
   if let Some(memory) = &memory_store {
     harness = harness.with_memory_projection(
       memory.clone(),
@@ -1600,7 +1600,7 @@ fn assemble_impl(
       memory_config,
     );
   }
-  // 44 号：回滚分支摘要与上下文压缩共享同一 Compactor（仅消费渲染文本）。
+  // 回滚分支摘要与上下文压缩共享同一 Compactor（仅消费渲染文本）。
   harness = harness.with_compactor(compactor, branch_summary_model);
   let harness = Arc::new(harness);
   let events = harness.subscribe(); // 透传

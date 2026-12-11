@@ -2,7 +2,7 @@
 //!
 //! 技能段只携带**清单**（name / description / origin，属性值与
 //! 文本一律 XML 转义），正文由模型按需经 `skill_read` 工具读取
-//!（42 号懒加载）；清单段尾附使用指令。
+//!（懒加载）；清单段尾附使用指令。
 
 #[cfg(test)]
 use std::path::Path;
@@ -119,7 +119,7 @@ impl SystemPromptBuilder {
       ));
     }
 
-    // 3. 技能清单（懒加载，42 号：只带元信息，正文经 skill_read 按需读取）
+    // 3. 技能清单（懒加载：只带元信息，正文经 skill_read 按需读取）
     if !skills.is_empty() {
       let mut list = "<available-skills>\n".to_string();
       for skill in skills {
@@ -190,7 +190,7 @@ impl SystemPromptBuilder {
   }
 }
 
-/// 技能清单段尾的懒加载使用指令（42 号）：
+/// 技能清单段尾的懒加载使用指令：
 /// 说清用哪个工具、传什么参数、何时读。
 const SKILL_READ_INSTRUCTION: &str = "\
 To use a skill listed above, read its full instructions first with the \

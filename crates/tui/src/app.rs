@@ -409,7 +409,7 @@ impl App {
         self.set_overlay("/usage 仅 CLI 可用——用量聚合请在 CLI REPL 中执行。");
         input_view::clear_editor(&self.state);
       }
-      // CliOnly 的快照 / 回滚命令（44 号）在 TUI 中同样降级为指引
+      // CliOnly 的快照 / 回滚命令在 TUI 中同样降级为指引
       Ok(Command::Snapshot(_) | Command::Snapshots | Command::Rollback(_)) => {
         self.set_overlay(
           "/snapshot、/snapshots、/rollback 仅 CLI 可用——快照回滚操作请在 CLI REPL 中执行。",
@@ -596,7 +596,7 @@ impl App {
               error: None,
             })
           });
-          // let-chains 合并双重判断（AGENTS.md 工程惯例）
+          // let-chains 合并双重判断
           if let Some(bubble) = self.state.chat.bubble_mut(id)
             && let ChatBubbleBody::Assistant {
               text,
@@ -677,7 +677,7 @@ impl App {
           self.state.chat.invalidate_cache(id);
         }
       }
-      // 部分结果通道预留（本期不发射）：无状态更新
+      // 部分结果通道预留（当前不发射）：无状态更新
       AgentEvent::ToolExecutionUpdate { .. } => {}
       AgentEvent::TurnEnd {
         message,
@@ -721,7 +721,7 @@ impl App {
       })
       .collect::<Vec<_>>()
       .join("\n");
-    // let-chains 合并双重判断（AGENTS.md 工程惯例）
+    // let-chains 合并双重判断
     if let Some(bubble) = self.state.chat.bubble_mut(id)
       && let ChatBubbleBody::Assistant {
         text: bubble_text,
@@ -768,7 +768,7 @@ impl App {
           }
           // (c) 第二次 Ctrl-C → 显式恢复终端后强退（退出码 1）
           input = self.key_rx.recv() => {
-            // let-chains 合并双重判断（AGENTS.md 工程惯例）
+            // let-chains 合并双重判断
             if let Some(AppInput::Key(k)) = input
               && keybindings::is_ctrl_c(&k)
             {

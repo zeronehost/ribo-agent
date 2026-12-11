@@ -38,7 +38,7 @@ pub fn builtin_tools_with_root(fs_root: FsRoot) -> Vec<Arc<dyn AgentTool>> {
 /// 构造全部内置工具实例，可附带技能索引（不注册）。
 ///
 /// - `skills`：`Some(index)` 时额外注册 `skill_read`（技能正文
-///   懒加载，42 号）；`None` 时工具集与 [`builtin_tools_with_root`]
+///   懒加载）；`None` 时工具集与 [`builtin_tools_with_root`]
 ///   完全一致。
 pub fn builtin_tools_with_root_and_skills(
   fs_root: FsRoot,
@@ -85,7 +85,7 @@ pub fn register_builtin_with_root(
 
 /// 用已构造的 [`FsRoot`] 注册全部内置工具，可附带技能索引。
 ///
-/// `skills = Some(index)` 时注册 `skill_read` 工具（42 号懒加载）。
+/// `skills = Some(index)` 时注册 `skill_read` 工具（懒加载）。
 pub fn register_builtin_with_root_and_skills(
   manager: &ToolManager,
   fs_root: FsRoot,
@@ -161,7 +161,7 @@ mod tests {
     );
   }
 
-  /// 场景：附带技能索引时额外注册 skill_read（42 号懒加载）。
+  /// 场景：附带技能索引时额外注册 skill_read（懒加载）。
   ///
   /// 预期：工具集 9 + 1，skill_read 可按 name 取正文。
   #[tokio::test]

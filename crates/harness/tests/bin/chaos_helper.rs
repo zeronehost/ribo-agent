@@ -1,11 +1,11 @@
-//! 混沌测试子进程（第 22 项）：按环境变量里的 JSON 步骤写会话文件。
+//! 混沌测试子进程：按环境变量里的 JSON 步骤写会话文件。
 //!
 //! 每写一步就向 stdout 打一行 `PROGRESS <tag>` 并 flush，随后阻塞读 stdin
 //! 一行。父进程据此对齐 kill 时机——不靠 sleep 猜窗口。
 //!
 //! 进程被强杀后不留子进程（helper 自身不 spawn 任何东西），父进程仅需
 //! `Child::kill` + `wait` 即可收尸；Unix 上等价于 SIGKILL，Windows 上是
-//! TerminateProcess，均为设计允许的「真实中断」。
+//! TerminateProcess，均属于测试要覆盖的「真实中断」。
 
 use std::{
   fs::OpenOptions,

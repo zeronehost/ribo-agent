@@ -104,7 +104,7 @@ const SUMMARY_INPUT_WINDOW_RATIO: f64 = 0.7;
 /// 首次 build 的 overhead 基准（约 200 token；模板 + 环境段初始长度）。
 const INITIAL_OVERHEAD_TOKENS: usize = 200;
 
-/// 结构化摘要的 JSON Schema（41 号六字段模板；`structured_call` 据此校验）。
+/// 结构化摘要的 JSON Schema（六字段模板；`structured_call` 据此校验）。
 ///
 /// 用函数而非常量：`json!` 展开含运行时构造，不能进 `const`。
 fn summary_schema() -> serde_json::Value {
@@ -157,8 +157,8 @@ Merge new facts into the existing structure; do not drop still-relevant entries.
 /// 增量摘要时，上次摘要前置文本块的包裹标签。
 const PREVIOUS_SUMMARY_TAG: &str = "previous-summary";
 
-/// 分支摘要指令（44 号）：输入是回滚放弃的分叉段，模板与第 9 项
-/// 全量摘要同一 schema，只改取材侧重（尝试过什么、为何放弃）。
+/// 分支摘要指令：输入是回滚放弃的分叉段，模板与全量摘要
+/// 同一 schema，只改取材侧重（尝试过什么、为何放弃）。
 const BRANCH_SUMMARY_INSTRUCTION: &str = "\
 Summarize the abandoned branch of this conversation for a coding agent as a JSON object \
 with exactly these fields: goal (string), constraints (array of strings), \
@@ -401,7 +401,7 @@ impl Compactor {
       "compaction summary requested"
     );
 
-    // 文件变更跟踪（41 号）：每次压缩尝试（含摘要失败的尝试）都先更新
+    // 文件变更跟踪：每次压缩尝试（含摘要失败的尝试）都先更新
     // 跟踪再走摘要流程；摘要失败回退不清空。返回的提示文本随指令下发。
     let tracked_hint = self.update_tracked_files(session_key, prefix);
 
@@ -457,7 +457,7 @@ impl Compactor {
         drop(state);
 
         // 写摘要旁路记录（失败只告警，不影响产出）；结构化 JSON 随记录落盘。
-        // 保留集随记录写入（52 号）：压缩对比视图据此精确重建当时送入
+        // 保留集随记录写入：压缩对比视图据此精确重建当时送入
         // 模型的序列；拿不到 id（旧会话 / 无 store）时为 `None` → 视图
         // 标注 approximate。
         self
@@ -616,9 +616,9 @@ impl Compactor {
 
   /// 写摘要旁路记录（失败只告警）。
   ///
-  /// `summary_json` 是结构化摘要原始 JSON（41 号可选字段）；`None`
+  /// `summary_json` 是结构化摘要原始 JSON（可选字段）；`None`
   /// 时不写入该字段（保持旧记录形态，两侧兼容已核实）。
-  /// `recent` 是本次压缩保留的近期消息：其节点 id（52 号可选字段
+  /// `recent` 是本次压缩保留的近期消息：其节点 id（可选字段
   /// `kept_message_ids`）在能定位时随记录写入，否则不写。
   async fn write_compaction_record(
     &self,
@@ -652,14 +652,14 @@ impl Compactor {
     }
   }
 
-  /// 计算保留集的节点 id（52 号 `kept_message_ids` 的写入来源）。
+  /// 计算保留集的节点 id（`kept_message_ids` 记录的写入来源）。
   ///
   /// 活跃叶 = 最后一条 message 记录，沿 `parent_id` 回溯构建叶路径；
   /// 保留集（`recent`）必须与叶路径尾部逐条一致才做位置映射——
   /// 上下文消息来自该叶路径的转录，正常流程恒一致；不一致（边界
   /// 场景）返回 `None`，视图退化为 approximate 重建，不写错误 id。
   /// 旧会话（记录无 id，按行号合成 `legacy-*`）一律不写：不得对旧
-  /// 记录写出引用不存在 id 的字段（54 号 §7 同口径）。
+  /// 记录写出引用不存在 id 的字段。
   async fn kept_message_ids(
     &self,
     key: &str,
@@ -736,7 +736,7 @@ impl Compactor {
     }
   }
 
-  /// 从被移出 prefix 的消息中采集文件变更（41 号文件变更跟踪）。
+  /// 从被移出 prefix 的消息中采集文件变更。
   ///
   /// 按 `tool_call_id` 把 `ToolCall` 与 `ToolResultMessage` 配对，判定
   /// 成功必须以结果消息为准：结果成功（`is_error == false`）且工具名在
@@ -932,7 +932,7 @@ impl Compactor {
       match checkpoint_index {
         Some(index) if index < cut => {
           let mut incremental = Vec::new();
-          // 上次摘要优先以结构化 JSON 下发（41 号：模型输出完整更新后的
+          // 上次摘要优先以结构化 JSON 下发（模型输出完整更新后的
           // 结构）；JSON 缺失（旧记录 / 渲染失败兜底）时退化为渲染文本块，
           // 等价于结构化改造前的行为。
           let previous_block = match &state.last_summary_json {
@@ -1001,7 +1001,7 @@ impl Compactor {
 
   /// 向网关发起结构化摘要请求，返回（渲染文本，结构化 JSON）。
   ///
-  /// 走 [`structured_call`]（41 号）：schema 校验失败自动修复重试
+  /// 走 [`structured_call`]：schema 校验失败自动修复重试
   /// （额度在 `StreamOptions::max_format_repair_attempts`，与网络重试
   /// 独立计数），额度耗尽或校验不过返回 `Err` → 滑窗回退。渲染文本
   /// 与 JSON 同源（渲染失败同样按摘要失败处理），渲染是唯一落盘文本。
@@ -1044,10 +1044,10 @@ impl Compactor {
     Ok((text, value))
   }
 
-  /// 分支摘要（44 号）：对回滚放弃的分叉段做一次性结构化摘要。
+  /// 分支摘要：对回滚放弃的分叉段做一次性结构化摘要。
   ///
-  /// 复用第 9 项的结构化模板与 [`run_summarize`](Self::run_summarize)
-  /// 管线（schema 校验 + 修复重试），只返回渲染文本——44 号接口约定
+  /// 复用结构化模板与 [`run_summarize`](Self::run_summarize)
+  /// 管线（schema 校验 + 修复重试），只返回渲染文本——调用方
   /// 不消费 `summary_json`（分支摘要无增量更新需求）。不读不写
   /// per-session 状态、不落盘（落盘由 `Harness::rollback` 负责）。
   /// 失败由调用方降级为占位文本，不阻断回滚。
@@ -1065,7 +1065,7 @@ impl Compactor {
 
 // 估算与切分辅助
 
-/// 工具名 → 文件跟踪状态（41 号白名单）；白名单外返回 `None` 不采集。
+/// 工具名 → 文件跟踪状态（白名单）；白名单外返回 `None` 不采集。
 fn track_status_for(tool: &str) -> Option<FileTrackStatus> {
   match tool {
     "write" | "edit" => Some(FileTrackStatus::Modified),
@@ -1111,7 +1111,7 @@ fn append_tracked_files_hint(instruction: &str, hint: &str) -> String {
 
 /// 把结构化摘要 JSON 渲染为六段英文文本（与落盘 `summary` 字段同源）。
 ///
-/// 六段标题即 41 号验收的六个字段；缺段或类型不符返回 `Err` →
+/// 六段标题即摘要 JSON 的六个字段；缺段或类型不符返回 `Err` →
 /// `SummaryFailed` 回退滑窗，不产出残缺文本。`schema` 已在
 /// `structured_call` 校验过一轮，此处是防御性二次检查（校验器与渲染
 /// 不共享实现，失败路径必须收敛）。
@@ -1987,11 +1987,11 @@ mod tests {
     );
   }
 
-  // ---- 41 号：结构化摘要 / 可逆保存 / 文件变更跟踪 ----
+  // ---- 结构化摘要 / 可逆保存 / 文件变更跟踪 ----
 
   /// 场景：mock 按 schema 输出全部字段。
   ///
-  /// 预期：渲染文本含六个字段的段标题（41 号验收核心）。
+  /// 预期：渲染文本含六个字段的段标题。
   #[tokio::test]
   async fn summary_contains_all_six_fields() {
     let body = serde_json::json!({
@@ -2292,7 +2292,7 @@ mod tests {
     );
   }
 
-  /// 场景：失败的 write 结果（41 号失败不升级语义）。
+  /// 场景：失败的 write 结果（失败不升级语义）。
   ///
   /// 预期：路径此前不存在则不新增条目；此前为 `seen` 则保持 `seen`
   /// （失败路径只可能保留或不动，无二选一）。
@@ -2359,7 +2359,7 @@ mod tests {
     assert!(state.tracked_files.contains_key("f512.rs"));
   }
 
-  /// 场景（44 号）：summarize_divergence 成功 → 返回渲染文本；
+  /// 场景：summarize_divergence 成功 → 返回渲染文本；
   /// mock 输出非法 JSON → Err 字符串（调用方降级占位文本）。
   #[tokio::test]
   async fn summarize_divergence_renders_or_fails() {
@@ -2389,7 +2389,7 @@ mod tests {
     );
   }
 
-  /// 场景：`kept_message_ids` 计算（52 号）——保留集与叶路径尾部
+  /// 场景：`kept_message_ids` 计算——保留集与叶路径尾部
   /// 逐条对齐时做位置映射取 id；不对齐返回 `None`；旧会话（记录无
   /// id）一律不写。
   #[tokio::test]

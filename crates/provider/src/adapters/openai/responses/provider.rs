@@ -21,7 +21,7 @@ use crate::{
 pub struct OpenAiResponsesAdapter {
   /// 适配器公共骨架：身份、模型目录、HTTP 客户端与鉴权密钥。
   core: ProviderCore,
-  /// per-provider 兼容开关（43 号）：输出上限字段换名与 strict 语义。
+  /// per-provider 兼容开关：输出上限字段换名与 strict 语义。
   compat: CompatConfig,
 }
 
@@ -63,7 +63,7 @@ impl OpenAiResponsesAdapter {
     }
   }
 
-  /// 覆盖兼容开关（43 号）。responses 侧生效项：`max_tokens_field`
+  /// 覆盖兼容开关。responses 侧生效项：`max_tokens_field`
   /// 的换名规则（显式 `max_tokens` 等均映射为 `max_output_tokens`）
   /// 与 `supports_strict_mode`（`text.format` 的 strict 键省略）。
   pub fn with_compat(mut self, compat: CompatConfig) -> Self {

@@ -30,7 +30,7 @@ const MIN_OUTPUT_TOKENS: u32 = 16;
 /// - `model`：本次调用的模型元信息（取 `id` 作为模型名）；
 /// - `context`：系统提示、历史消息与工具声明；
 /// - `options`：采样参数与输出上限等可选覆盖项；
-/// - `compat`：per-provider 兼容开关（43 号）。
+/// - `compat`：per-provider 兼容开关。
 ///
 /// # 返回
 ///
@@ -75,7 +75,7 @@ pub fn build(
 
   // 输出上限（API 要求 >= 16）
   // 显式覆盖优先；u64 → u32 转换前先夹取上限，防止极端值截断。
-  // 兼容开关（43 号）：Responses API 无 max_tokens 字段——`auto` 与
+  // 兼容开关：Responses API 无 max_tokens 字段——`auto` 与
   // 全部显式变体统一映射为 `max_output_tokens`（换名规则写死）；
   // `none` 时不下发。
   if !matches!(compat.max_tokens_field, crate::compat::MaxTokensField::None) {
@@ -482,7 +482,7 @@ mod tests {
     }
   }
 
-  // 43 号兼容开关
+  // 兼容开关
 
   /// 构造开关集合。
   fn compat(field: MaxTokensField, strict: bool) -> CompatConfig {

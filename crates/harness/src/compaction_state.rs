@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 /// 跨重启持久化的摘要缓存（JSONL `compaction` 记录承载的字段）。
 ///
-/// `summary_json` 是 41 号新增的可选字段：旧记录没有该字段（反序列化为
+/// `summary_json` 是新增的可选字段：旧记录没有该字段（反序列化为
 /// `None`），旧程序读新记录时 serde 默认忽略未知字段——两侧兼容已核实
 /// （读侧 `CompactionRecord` 未启用 `deny_unknown_fields`）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -31,7 +31,7 @@ pub struct CompactionCache {
   pub summary_json: Option<serde_json::Value>,
 }
 
-/// 文件跟踪状态（41 号文件变更跟踪）。
+/// 文件变更跟踪状态。
 ///
 /// `modified` 不降级：write/edit 成功后即使后续只有 read，状态保持。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,7 +89,7 @@ pub struct CompactionState {
   pub last_overhead: usize,
   /// 自上次摘要以来的 build 轮数（过期提示的 N；摘要成功时归零）。
   pub summary_age_turns: u32,
-  /// 文件变更跟踪表（41 号）：路径 → 状态与淘汰序。
+  /// 文件变更跟踪表：路径 → 状态与淘汰序。
   ///
   /// 不落盘，跨重启从零累积；每个 `CompactionState` 持有自己的
   /// seq 计数器（与 `tracked_files` 同生命周期），不做进程内全局计数器。

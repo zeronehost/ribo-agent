@@ -56,7 +56,7 @@ pub enum SubCommand {
     #[arg(long)]
     live: bool,
   },
-  /// 调试回放（52 号）：只读回放历史 run，逐步推进停在工具调用边界
+  /// 调试回放：只读回放历史 run，逐步推进停在工具调用边界
   Replay {
     /// 会话键
     #[arg(long, value_name = "KEY")]
@@ -442,7 +442,7 @@ impl DoctorReport {
   }
 }
 
-/// `ribo replay` 的解析结果与配置定位（52 号）。
+/// `ribo replay` 的解析结果与配置定位。
 ///
 /// 参数打包避免函数签名超长；三个路径原样透传
 /// `LoadOutcome::load_with_global`。
@@ -458,7 +458,7 @@ struct ReplayArgs {
   global_dir: Option<PathBuf>,
 }
 
-/// 调试回放（52 号）：只读回放历史 run。
+/// 调试回放：只读回放历史 run。
 ///
 /// 流程：配置定位 sessions 目录 → `load_timeline` 解析 → 无 `--run`
 /// 列出全部 run（单 run 自动选中）→ 事件重建 → `--json` NDJSON 输出
@@ -754,7 +754,7 @@ fn check_model_routing(report: &mut DoctorReport, outcome: &LoadOutcome) {
       ),
     );
   }
-  // 43 号：compat 兼容开关提示。只提示不判定网关好坏——这是建议
+  // compat 兼容开关提示。只提示不判定网关好坏——这是建议
   // 不是故障，避免 doctor 输出被误读为配置错误。anthropic 无此痛点
   //（max_tokens 必填、usage 与结构化输出机制不同），不提示。
   for entry in &outcome.provider.providers {
@@ -848,8 +848,7 @@ fn check_credentials(
   }
 }
 
-/// 静态检查 5：fs 只读挂载（直接复用装配期校验，不重复实现）。
-/// 预算段提示（第 18 项）：未配置限额时提示默认不限额（非故障）。
+/// 预算段提示：未配置限额时提示默认不限额（非故障）。
 fn check_budget(report: &mut DoctorReport, outcome: &LoadOutcome) {
   let budget = &outcome.budget;
   if budget.session_max_tokens <= 0
@@ -1286,7 +1285,7 @@ id = "m"
     assert!(out.contains("ribo auth login"), "缺少登录建议: {out}");
   }
 
-  /// 场景：预算提示（18 号）——未配置给 Skip（非故障），
+  /// 场景：预算提示——未配置给 Skip（非故障），
   /// 配置限额后给 OK 并回显三档数值。
   #[test]
   fn doctor_hints_on_budget() {
@@ -1329,7 +1328,7 @@ model_max_tokens = 300000
     );
   }
 
-  /// 场景：compat 提示（43 号）——openai 系 provider 未声明 compat
+  /// 场景：compat 提示——openai 系 provider 未声明 compat
   /// 给 WARN，已声明给 OK；anthropic 不提示。
   #[test]
   fn doctor_hints_on_missing_compat() {

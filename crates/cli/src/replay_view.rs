@@ -1,16 +1,16 @@
-//! `ribo replay` 的终端视图（52 号第 21 项）。
+//! `ribo replay` 的终端视图。
 //!
 //! 渲染与交互单步从装配解耦：输入经 `Iterator<Item = String>` 注入、
 //! 输出经 `io::Write`，测试用假 stdin / 内存 buffer 驱动停点序列。
-//! 键位最小化（设计 §单步交互）：回车推进、`t` 看全文、`q` 退出。
+//! 键位最小化：回车推进、`t` 看全文、`q` 退出。
 
 use std::io::Write;
 
 use ra_harness::{ReplayEvent, truncate_chars};
 
-/// 交互推进单位：停在工具调用边界（设计验收口径）。
+/// 交互推进单位：每步停在工具调用边界。
 ///
-/// 回放连续打印到下一个 `ToolExecutionEnd`（含）后暂停；回车推进到
+/// 回放连续打印到下一个工具结束事件（`ToolEnd`，含）后暂停；回车推进到
 /// 下一边界，`t` 显示当前边界完整内容，`q` 提前退出。`--no-pause`
 /// 时不暂停、连续播放。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -242,7 +242,7 @@ mod tests {
     }
   }
 
-  /// 场景：交互单步停在工具调用边界——停点序列与边界数一致（设计 TP-5）。
+  /// 场景：交互单步停在工具调用边界——停点序列与边界数一致。
   #[test]
   fn replay_stops_at_tool_boundary() {
     let events = vec![

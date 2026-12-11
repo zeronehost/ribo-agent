@@ -32,8 +32,7 @@ use crate::{
   system_prompt::SystemPromptBuilder,
 };
 
-/// 注入路径固定的记忆类型过滤（33 号 §7.2：Episodic + Semantic；
-/// `MemoryQuery.kinds` 借用 `'static` 数组，避免临时值跨 `.await`）。
+/// 注入路径固定的记忆类型过滤。
 const MEMORY_INJECT_KINDS: [MemoryKind; 2] =
   [MemoryKind::Episodic, MemoryKind::Semantic];
 
@@ -51,7 +50,7 @@ pub struct HarnessContext {
   skills: Vec<Skill>,
   /// 唯一配置入口：压缩 + env 注入开关。
   config: ContextConfig,
-  /// 长期记忆 Store（33 号 F3）；默认 `None`，由 `with_memory` 装配。
+  /// 长期记忆 Store；默认 `None`，由 `with_memory` 装配。
   memory: Option<Arc<dyn MemoryStore>>,
   /// 长期记忆注入配置（与 `memory` 成对装配）。
   memory_config: MemoryConfig,
@@ -88,7 +87,7 @@ impl HarnessContext {
     }
   }
 
-  /// 装配长期记忆注入（33 号 §7.1）。
+  /// 装配长期记忆注入。
   ///
   /// `enabled` 为 false 时注入路径短路，与未装配等价；Store 通常与
   /// [`Harness::with_memory_projection`](crate::Harness::with_memory_projection)
@@ -103,7 +102,7 @@ impl HarnessContext {
     self
   }
 
-  /// 检索长期记忆并格式化为系统提示段（33 号 §7.2）。
+  /// 检索长期记忆并格式化为系统提示段。
   ///
   /// 流程：未装配 / 未启用 → `None`；query 取最近一条 user 消息文本，
   /// 截断到 [`MAX_QUERY_CHARS`]，截断后空白 → 不调 `search`；
@@ -197,7 +196,7 @@ impl ContextProvider for HarnessContext {
       }
     };
 
-    // 长期记忆检索与注入（33 号 §7.2）：只进系统提示 custom 段，
+    // 长期记忆检索与注入：只进系统提示 custom 段，
     // 不进 ctx.messages（记忆是提示的一部分，不伪装成对话历史）。
     let memory_section = self.memory_section(&session.key, &messages).await;
     let prompt = match &memory_section {

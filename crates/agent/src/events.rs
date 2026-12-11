@@ -69,7 +69,7 @@ pub enum AgentEvent {
     /// 模型生成的调用参数。
     args: serde_json::Value,
   },
-  /// 工具部分结果（预留：工具 `on_update` 通道实现后触发，本期不发射）。
+  /// 工具部分结果（预留：工具 `on_update` 通道实现后触发，当前不发射）。
   ToolExecutionUpdate {
     /// 对应的 `ToolCall::id`。
     tool_call_id: String,

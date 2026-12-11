@@ -146,12 +146,12 @@ pub struct LoadOutcome {
   pub retry: RetrySchema,
   pub compression: CompressionSchema,
   pub session: SessionSchema,
-  /// budget 层：预算限额与熔断（第 18 项；默认全 0 = 不限额）。
+  /// budget 层：预算限额与熔断（默认全 0 = 不限额）。
   pub budget: BudgetSchema,
   pub tools: ToolsSchema,
   pub plugins: PluginsSchema,
   pub harness: HarnessLayerSchema,
-  /// memory 层：长期记忆（33 号 F3；默认关闭）。
+  /// memory 层：长期记忆（默认关闭）。
   pub memory: MemorySchema,
   /// 运行模式。
   pub mode: ConfigMode,

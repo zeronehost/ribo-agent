@@ -356,7 +356,7 @@ mod tests {
     assert_eq!(estimate_context_tokens(&messages), 6);
   }
 
-  // 场景：中文消息不再系统性低估（验收标准 2 的边界样本）。
+  // 场景：中文消息不再系统性低估（100 个汉字的边界样本）。
   // 预期：100 个汉字 → 100 token，远大于旧口径的 25。
   #[test]
   fn estimate_context_tokens_cjk_not_underestimated() {

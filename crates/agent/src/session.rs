@@ -44,7 +44,7 @@ pub struct Session {
   /// 最近活跃时间（Unix 毫秒，`cleanup_expired` 依据；读经
   /// [`Session::last_active_at`]）。
   last_active_at: AtomicI64,
-  /// 会话用量账本（第 18 项）：跨回合累计、重启清零（内存态）。
+  /// 会话用量账本：跨回合累计、重启清零（内存态）。
   /// 挂会话而非循环，使多轮工具调用与多次 prompt 共享同一份总量；
   /// `Arc` 供 `LoopConfig` 与展示端（Harness）只读访问。
   usage: Arc<UsageLedger>,
@@ -169,7 +169,7 @@ impl Session {
     self.touch();
   }
 
-  /// 整体替换转录（分支切换用，28 号 §5.2）。
+  /// 整体替换转录（分支切换用）。
   ///
   /// 调用方必须保证会话当前无活动运行：典型流程是先 `try_lock` 住
   /// `run_lock` 再替换，随后释放锁交还主循环。运行期间调用会直接

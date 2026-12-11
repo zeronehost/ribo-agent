@@ -1,4 +1,4 @@
-//! 分支拓扑辅助（44 号）：祖先链回溯与最近公共祖先（LCA）。
+//! 分支拓扑辅助：祖先链回溯与最近公共祖先（LCA）。
 //!
 //! harness 内私有模块：[`rollback`](crate::Harness::rollback) 与
 //! `prompt_messages_from` 的叶切换共用同一套祖先链逻辑，避免两处

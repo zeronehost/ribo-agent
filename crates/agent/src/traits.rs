@@ -70,7 +70,7 @@ pub trait ToolProvider: Send + Sync {
   fn execution_mode(&self, name: &str) -> ToolExecutionMode;
 }
 
-/// 上下文构建边界（TODO_02 `ContextProvider` 收敛版）。
+/// 上下文构建边界：由会话转录与输入消息装配请求前上下文。
 #[async_trait::async_trait]
 pub trait ContextProvider: Send + Sync {
   /// 由会话转录 + 本轮输入消息构建请求前上下文。
@@ -85,7 +85,7 @@ pub trait ContextProvider: Send + Sync {
   ) -> RiboResult<AgentContext>;
 }
 
-/// 会话容器边界（TODO_02 `SessionProvider` 的 ra 化）。
+/// 会话容器边界：按键取会话，不存在则创建。
 #[async_trait::async_trait]
 pub trait SessionProvider: Send + Sync {
   /// 取会话，不存在则创建。
@@ -119,7 +119,7 @@ pub trait AgentEmitter: Send + Sync {
   fn try_emit(&self, _event: AgentEvent) {}
 }
 
-/// 回合持久化边界（28 号 §4.3 Phase 3）：软阈值 checkpoint 的写盘出口。
+/// 回合持久化边界：软阈值 checkpoint 的写盘出口。
 ///
 /// 循环在轮次边界触发超阈值兜底快照（`type=partial`），但不感知存储形态；
 /// 生产实现为 `ra-harness` 的 `JsonlSessionStore` 适配层。`ra-agent`

@@ -1,4 +1,4 @@
-//! 第 22 项：真实进程中断后的会话恢复混沌测试。
+//! 真实进程中断后的会话恢复混沌测试。
 //!
 //! 子进程 helper 按脚本写会话，每步输出进度行后阻塞读 stdin；父进程据此
 //! 对齐 kill 时机（不靠 sleep）。断言恢复点、文件完整性、撕裂行自愈与
@@ -6,7 +6,7 @@
 //!
 //! 窗口确定性靠「进度行 + 暂停点」协议：父进程读到目标进度行时才 kill，
 //! 此刻写盘已由 helper 完成并 flush。OOM 场景 Unix 用 `ulimit -v` 触发，
-//! Windows 下按设计 `cfg` 跳过（kill 类场景已覆盖「进程骤死」语义）。
+//! Windows 下 `cfg` 跳过（kill 类场景已覆盖「进程骤死」语义）。
 
 use std::{
   fs,
@@ -396,7 +396,7 @@ async fn chaos_repeated_kill_recovery_chain() {
       let size = fs::metadata(session_file(&dir, key))
         .expect("session file meta")
         .len();
-      assert!(size > 0, "会话文件单调增长且非空");
+      assert!(size > 0, "恢复后的会话文件非空");
     }
   }
 

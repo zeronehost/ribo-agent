@@ -1,6 +1,6 @@
 //! `skill_read` 工具：按 name 从技能索引快照读取技能正文。
 //!
-//! 技能描述懒加载（42 号）的读取侧：系统提示只带清单，
+//! 技能描述懒加载的读取侧：系统提示只带清单，
 //! 正文由模型按需经本工具获取。索引在装配期由 [`SkillIndex`]
 //! 一次性构造（内存快照，运行期不重读盘），本 crate 不感知
 //! `Skill` 类型与 harness 依赖方向。
@@ -147,7 +147,7 @@ impl AgentTool for SkillReadTool {
     "SkillRead"
   }
 
-  /// 执行模式：轻量内存读，串行执行（42 号设计约定）。
+  /// 执行模式：轻量内存读，串行执行。
   fn execution_mode(&self) -> crate::types::ToolExecutionMode {
     crate::types::ToolExecutionMode::Sequential
   }
@@ -168,7 +168,7 @@ impl AgentTool for SkillReadTool {
       .get(name)
       .ok_or_else(|| skill_not_found(name, &self.index.names()))?;
 
-    // 空正文照常返回，附一行提示（与 43 号空内容口径一致）
+    // 空正文照常返回，附一行提示（与其他工具空内容口径一致）
     let mut text = entry.content.clone();
     if text.trim().is_empty() {
       text.push_str("\n\n(This skill has an empty body.)");

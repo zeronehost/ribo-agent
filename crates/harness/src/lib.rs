@@ -16,7 +16,7 @@ pub mod skills;
 pub mod system_prompt;
 pub mod test_util;
 
-/// 私有模块：分支拓扑辅助（44 号，LCA / 祖先链）。
+/// 私有模块：分支拓扑辅助（LCA / 祖先链）。
 mod branch;
 
 use std::sync::Arc;
@@ -55,8 +55,8 @@ pub use self::memory::{
 };
 pub use self::replay::{
   CompactionDiff, Landmark, LandmarkView, ReplayEvent, ReplayTimeline,
-  RunSummary, TimelineDiagnostic, TimelineMessage, ToolCallView, build_events,
-  parse_timeline, truncate_chars,
+  RunSummary, TimelineMessage, ToolCallView, build_events, parse_timeline,
+  truncate_chars,
 };
 pub use self::session_provider::PersistentSessionProvider;
 pub use self::session_store::{
@@ -69,7 +69,7 @@ pub use self::skills::{
 };
 pub use self::system_prompt::{SystemPromptBuilder, escape_xml};
 
-/// `JsonlSessionStore` 的 checkpoint 写盘适配（28 号 §4.3 Phase 3）：
+/// `JsonlSessionStore` 的 checkpoint 写盘适配：
 /// 实现 [`RunPersister`]，把循环在轮次边界触发的兜底快照写入会话
 /// JSONL（`type=partial`）。`ra-agent` 只依赖 trait，不感知存储形态。
 struct StoreRunPersister {
@@ -91,7 +91,7 @@ impl RunPersister for StoreRunPersister {
   }
 }
 
-/// 写后投影配置（33 号 §6.1）：`write_run_end` 成功后按开关 spawn 投影。
+/// 写后投影配置：`write_run_end` 成功后按开关 spawn 投影。
 #[derive(Clone)]
 struct MemoryProjection {
   store: Arc<dyn MemoryStore>,
@@ -111,7 +111,7 @@ impl MemoryProjection {
   }
 }
 
-/// 回滚结果（44 号）：REPL / 未来 HTTP 入口的展示载荷。
+/// 回滚结果：REPL / 未来 HTTP 入口的展示载荷。
 #[derive(Debug, Clone, PartialEq)]
 pub struct RollbackOutcome {
   /// 解析后的目标节点 id（node-id 优先于快照名）。
@@ -135,9 +135,9 @@ pub struct Harness {
   agent: BaseAgent,
   provider: Arc<PersistentSessionProvider>,
   store: Arc<JsonlSessionStore>,
-  /// 长期记忆投影（33 号 F2）；默认 `None`，由 `with_memory_projection` 装配。
+  /// 长期记忆投影；默认 `None`，由 `with_memory_projection` 装配。
   memory: Option<MemoryProjection>,
-  /// 分支摘要压缩器（44 号）；默认 `None`，由 `with_compactor` 装配。
+  /// 分支摘要压缩器；默认 `None`，由 `with_compactor` 装配。
   /// 与上下文装配（HarnessContext）共享同一 `Arc<Compactor>`；回滚只
   /// 调用其一次性 `summarize_divergence`，不读写 per-session 压缩状态。
   compactor: Option<Arc<Compactor>>,
@@ -165,7 +165,7 @@ impl Harness {
     )
   }
 
-  /// 组装门面并自定义软阈值 checkpoint 策略（28 号 §4.3 Phase 3）。
+  /// 组装门面并自定义软阈值 checkpoint 策略。
   ///
   /// 循环在轮次边界（上一轮 `CheckingCancellation` 判定续跑之后、本轮
   /// `BuildingRequest` 之前）触发兜底快照，经 [`StoreRunPersister`] 写入
@@ -194,7 +194,7 @@ impl Harness {
     }
   }
 
-  /// 装配写后长期记忆投影（33 号 §6.1）。
+  /// 装配写后长期记忆投影。
   ///
   /// 仅当 `config.enabled` 时，回合闭合标记写成功后才 spawn 后台投影；
   /// `write_run_end` 本身无条件调用，memory 关闭期间仍积累可补投的闭合回合。
@@ -214,12 +214,12 @@ impl Harness {
     self
   }
 
-  /// 装配分支摘要能力（44 号）。
+  /// 装配分支摘要能力。
   ///
   /// `compactor` 与上下文装配（[`HarnessContext`]）共享同一
   /// `Arc<Compactor>`；`summarizer_model` 取压缩配置的
   /// `summarizer_model`——`None` 时回滚不生成结构化摘要，直接用
-  /// 占位文本（与摘要失败降级同路径）。44 号只消费第 9 项的
+  /// 占位文本（与摘要失败降级同路径）。回滚只消费
   /// 「渲染文本」产物，不消费 `summary_json`（分支摘要无增量更新需求）。
   pub fn with_compactor(
     mut self,
@@ -276,7 +276,7 @@ impl Harness {
     self.prompt_messages_from(key, None, messages).await
   }
 
-  /// 从指定历史节点分支并驱动完整回合（28 号 §5.2）。
+  /// 从指定历史节点分支并驱动完整回合。
   ///
   /// `parent_id = None` 等价于 [`prompt_messages`](Self::prompt_messages)
   /// （线性尾部）；`Some(id)` 时先按该叶节点回溯重置内存转录，再跑循环，
@@ -362,7 +362,7 @@ impl Harness {
     }
   }
 
-  /// 写回合闭合标记（28 号 §4.3 Phase 3）：仅在产出实际落盘后调用。
+  /// 写回合闭合标记：仅在产出实际落盘后调用。
   ///
   /// 失败仅告警——回放侧以 message 记录为权威（未闭合回合若已有
   /// message 记录则忽略 partial），闭合标记缺失最多导致回放把本回合
@@ -414,8 +414,7 @@ impl Harness {
   ///
   /// `run_agent_loop` 在成功与失败路径都会把产出写回内存转录；失败时
   /// 上层用 `?` 提前返回跳过落盘，导致轮次耗尽等错误的产出只存在于
-  /// 内存、重启即丢。产出归集器由循环在失败路径收尾时填充（28 号 §4.2
-  /// Phase 2），归属精确到本调用，替代此前的「调用前后快照长度切片」——
+  /// 内存、重启即丢。产出归集器由循环在失败路径收尾时填充，归属精确到本调用，替代此前的「调用前后快照长度切片」——
   /// 切片在重入门禁拒绝的调用上会把并发运行方的产出误归属本调用
   /// （`session_busy` 已短路，其余错误路径持运行权、切片恰为本回合产出，
   /// 但该不变式是隐式的；归集器把它变成结构性保证）。落盘失败仅告警、
@@ -500,7 +499,7 @@ impl Harness {
     Ok(self.store.load_leaf(key, leaf_id).await?.messages)
   }
 
-  /// 给当前活跃叶（文件序最后一条消息记录）打命名快照标签（44 号）。
+  /// 给当前活跃叶（文件序最后一条消息记录）打命名快照标签。
   ///
   /// 快照只是节点标签，不进转录；重名允许，展示方取同名最后一条
   /// 为最新。快照写入走 store 的逐键写锁，与回合落盘天然互斥。
@@ -532,7 +531,7 @@ impl Harness {
     self.store.list_snapshots(key).await
   }
 
-  /// 回滚到指定节点或命名快照（44 号）。
+  /// 回滚到指定节点或命名快照。
   ///
   /// 解析规则：参数先按 node-id 精确匹配（优先于快照名，避免重名
   /// 快照遮蔽节点），未命中再按快照名匹配，重名取文件序最新。
@@ -544,15 +543,15 @@ impl Harness {
   /// 只落盘一次，内存视图重建不再写盘。分叉段为空（目标即当前叶或其
   /// 祖先延伸）时只重置内存转录，不落盘任何消息。旧分支记录原样保留。
   ///
-  /// 摘要复用第 9 项的结构化模板（只消费渲染文本）；压缩器或摘要模型
+  /// 摘要复用结构化模板（只消费渲染文本）；压缩器或摘要模型
   /// 未装配、或摘要调用失败时降级为「N 条消息被放弃」占位文本，不阻断
   /// 回滚。摘要落盘不写 `run_end` 闭合标记、不触发长期记忆投影
   /// （系统生成内容不进记忆；无 partial 记录，回放以 message 为权威）。
   ///
   /// 串行化：`is_running` + `run_lock` 双重门禁（与
   /// [`prompt_messages_from`](Self::prompt_messages_from) 同一口径），
-  /// 摘要调用期间持锁；HTTP / RPC 入口（第 14 / 15 项）复用本方法即
-  /// 继承该约定。28 号 §5.2 的窄竞态在本方法内不触发（持锁完成
+  /// 摘要调用期间持锁；未来的 HTTP / RPC 入口复用本方法即
+  /// 继承该约定。切换转录类的窄竞态在本方法内不触发（持锁完成
   /// 全部读写）。
   ///
   /// # Errors
@@ -662,7 +661,7 @@ impl Harness {
       });
     }
 
-    // 分支摘要：结构化模板复用第 9 项；失败 / 未装配降级占位文本
+    // 分支摘要：结构化模板复用全量摘要 schema；失败 / 未装配降级占位文本
     let placeholder = format!(
       "{} messages were abandoned on this branch (rolled back); \
        no structured summary available.",
@@ -734,7 +733,7 @@ impl Harness {
     Ok(self.provider.get_or_create(key).await?.snapshot())
   }
 
-  /// 会话用量快照（第 18 项，`/usage` 展示入口）。
+  /// 会话用量快照（`/usage` 展示入口）。
   ///
   /// 读的是 `BaseAgent` 会话内账本：跨回合累计、重启清零；会话不存在
   /// 返回 `None`。账本在循环执行路径上写入，此处只读。

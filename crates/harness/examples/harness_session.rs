@@ -146,7 +146,7 @@ async fn main() -> ra_core::error::RiboResult<()> {
   assert_eq!(system_prompt.len(), 1, "single text content");
   tracing::info!("system prompt built");
 
-  // 技能懒加载（42 号）：清单进系统提示，正文由模型经 skill_read
+  // 技能懒加载：清单进系统提示，正文由模型经 skill_read
   // 工具按需读取——不再提供"显式注入正文"的示例路径。
   tracing::info!(
     "system prompt lists {} skills for lazy loading via skill_read",

@@ -1,9 +1,9 @@
-//! 调试回放（52 号第 21 项）：从会话 JSONL 重建循环事件序列。
+//! 调试回放：从会话 JSONL 重建循环事件序列。
 //!
 //! 纯只读诊断：解析记录 → 时间线 → 事件序列，供 `ribo replay` 子命令
 //! 逐步推进。不重放模型调用、不写盘、不物化 Session。
 //!
-//! 重建口径（设计 §回放模型）：
+//! 重建口径：
 //! - 事件由消息序列确定性推导，不依赖真实事件流；
 //! - 工具配对键是 `tool_call_id`（并行批的结果完成序与源顺序解耦）；
 //! - `compaction` 记录不带 `run_id`，界标按「位于该 run 消息区间内」
@@ -54,7 +54,7 @@ pub struct TimelineMessage {
 /// 界标记录：run 的起止与摘要事件，回放视图的分隔线。
 #[derive(Debug, Clone, PartialEq)]
 pub enum Landmark {
-  /// 摘要旁路记录。不带 run_id——归属按消息区间近似（设计已确认口径）。
+  /// 摘要旁路记录。不带 run_id——归属按消息区间近似标注。
   Compaction {
     line: usize,
     ts: i64,
@@ -195,15 +195,8 @@ pub struct RunSummary {
   pub closed: bool,
 }
 
-/// 解析时跳过的单行诊断（不中断解析）。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TimelineDiagnostic {
-  pub line: usize,
-  pub reason: String,
-}
-
 impl JsonlSessionStore {
-  /// 解析会话文件的完整时间线（52 号）。
+  /// 解析会话文件的完整时间线。
   ///
   /// 只读：不改文件、不触发模型调用。会话不存在返回空时间线，
   /// 由调用方决定报错口径。同步实现：`ribo replay` 是一次性子命令
@@ -224,11 +217,19 @@ impl JsonlSessionStore {
     let content = std::fs::read_to_string(&path).map_err(|err| {
       context_build_error(key, format!("read session file: {err}"))
     })?;
-    Ok(parse_timeline(&content))
+    let timeline = parse_timeline(&content);
+    tracing::debug!(
+      session_key = %key,
+      messages = timeline.messages.len(),
+      landmarks = timeline.landmarks.len(),
+      legacy = timeline.legacy,
+      "replay timeline loaded"
+    );
+    Ok(timeline)
   }
 }
 
-/// 从文件内容解析时间线。破损行跳过并记诊断，不中断。
+/// 从文件内容解析时间线。破损行跳过（计入 `skipped`，debug 日志汇总），不中断。
 pub fn parse_timeline(content: &str) -> ReplayTimeline {
   let mut messages = Vec::new();
   let mut landmarks = Vec::new();
@@ -434,7 +435,7 @@ impl ReplayTimeline {
       .collect();
     let start_index = match leaf {
       Some(id) => by_index.get(id).copied().unwrap_or(self.messages.len() - 1),
-      // 未知名按活跃叶兜底（与 44 号回滚解析同口径）
+      // 未知名按活跃叶兜底（与回滚解析同口径）
       None => self.messages.len() - 1,
     };
     let mut path = Vec::new();
@@ -477,7 +478,7 @@ impl ReplayTimeline {
   }
 }
 
-/// 从选定的消息集重建回放事件序列（52 号 §回放模型）。
+/// 从选定的消息集重建回放事件序列。
 ///
 /// `selected` 是叶路径（未按 run 过滤）的消息；`run` 有值时只保留该
 /// run 的消息，界标归属规则：
@@ -486,7 +487,7 @@ impl ReplayTimeline {
 /// - 区间末尾延伸到该 run 的 `run_end` 行（闭合标记在末条消息之后）。
 ///
 /// 工具配对键是 `tool_call_id`：并行批的结果完成序与源顺序解耦，
-/// 按 id 配对才能还原正确对应（设计确认的语义）。
+/// 按 id 配对才能还原正确对应。
 pub fn build_events(
   timeline: &ReplayTimeline,
   selected: &[&TimelineMessage],
@@ -528,7 +529,7 @@ pub fn build_events(
         // - 无 run 过滤 → 全部界标（会话级分隔线）；
         // - 带 run_id 的界标（run_end / partial）→ run 匹配才收；
         // - compaction 无 run_id → 位于区间内，或紧邻该 run 首条消息
-        //   之前（压缩记录写在上一个 run_end 与本次请求之间，按设计
+        //   之前（压缩记录写在上一个 run_end 与本次请求之间，
         //   标注 approximate）。
         let include = match run {
           None => true,
@@ -655,7 +656,7 @@ fn landmark_view(landmark: &Landmark) -> LandmarkView {
   }
 }
 
-/// 压缩前后对比视图（52 号 §压缩前后对比）。
+/// 压缩前后对比视图。
 ///
 /// 原始视图 = 界标之前的全部 message 记录（当时的完整历史）；
 /// 压缩视图 = 摘要文本 + 保留的近期消息（当时实际送入模型的序列）。
@@ -834,7 +835,7 @@ mod tests {
     })
   }
 
-  /// 场景：事件重建与写入顺序一致、工具配对完整（设计 TP-1）。
+  /// 场景：事件重建与写入顺序一致、工具配对完整。
   #[tokio::test]
   async fn replay_reconstructs_run_events() {
     let store =
@@ -881,7 +882,7 @@ mod tests {
     ));
   }
 
-  /// 场景：并行批结果顺序打乱，仍按 `tool_call_id` 正确配对（设计 TP-2）。
+  /// 场景：并行批结果顺序打乱，仍按 `tool_call_id` 正确配对。
   #[tokio::test]
   async fn parallel_tool_results_paired_by_call_id() {
     let store = JsonlSessionStore::new(test_dir(
@@ -925,7 +926,7 @@ mod tests {
     );
   }
 
-  /// 场景：多 run 会话按 run 过滤，互不串（设计 TP-3）。
+  /// 场景：多 run 会话按 run 过滤，互不串。
   #[tokio::test]
   async fn replay_filters_by_run_id() {
     let store = JsonlSessionStore::new(test_dir("replay_filters_by_run_id"));
@@ -974,7 +975,7 @@ mod tests {
   }
 
   /// 场景：compaction 界标无 run_id，紧邻 run 首条消息之前时归属到该
-  /// run 并标注 approximate（设计 TP-4 与 §run_id 覆盖范围的近似口径）。
+  /// run 并标注 approximate。
   #[tokio::test]
   async fn replay_boundary_landmarks_attributed() {
     let store =
@@ -1025,7 +1026,7 @@ mod tests {
     );
   }
 
-  /// 场景：旧格式（无 id）会话线性回放并标注 legacy，不报错（设计 TP-8）。
+  /// 场景：旧格式（无 id）会话线性回放并标注 legacy，不报错。
   #[test]
   fn replay_legacy_session_is_linear() {
     let content = concat!(
@@ -1049,7 +1050,7 @@ mod tests {
   }
 
   /// 场景：有 `kept_message_ids` 的记录精确重建对比视图；无该字段的
-  /// 旧记录标注 approximate（设计 TP-6）。
+  /// 旧记录标注 approximate。
   #[tokio::test]
   async fn compaction_view_matches_summary_record() {
     let store = JsonlSessionStore::new(test_dir(
@@ -1101,7 +1102,7 @@ mod tests {
   }
 
   /// 场景：回放全程只读——解析 / 重建 / 对比后文件内容逐字节不变
-  /// （设计 TP-9）。
+  /// 。
   #[tokio::test]
   async fn replay_is_read_only() {
     let dir = test_dir("replay_is_read_only");

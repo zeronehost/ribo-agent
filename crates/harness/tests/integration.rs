@@ -140,7 +140,7 @@ fn build_harness_full(
   (Harness::new(agent, provider.clone(), store), provider)
 }
 
-/// 自定义软阈值 checkpoint 策略的构造器（28 号 §4.3 Phase 3）。
+/// 自定义软阈值 checkpoint 策略的构造器。
 fn build_harness_with_checkpoint(
   store: Arc<JsonlSessionStore>,
   steps: Vec<MockStep>,
@@ -300,7 +300,7 @@ async fn max_iterations_output_persists_and_can_continue() {
   let replayed = harness2.session_messages("s1").await.unwrap();
   assert_eq!(replayed.len(), 3, "超限产出应在重启后回放保留");
 
-  // 错误路径补写记录携带统一 run_id（28 号 §4.2 Phase 2）：归集器
+  // 错误路径补写记录携带统一 run_id：归集器
   // 补写与本回合绑定，日志、记录可互相关联
   let file = config.sessions_dir().join("s1.jsonl");
   let content = std::fs::read_to_string(file).unwrap();
@@ -374,7 +374,7 @@ impl ToolProvider for GatedTools {
   }
 }
 
-/// `session_busy` 错误路径短路：被重入门禁拒绝的调用不落盘（28 号 §4.2）。
+/// `session_busy` 错误路径短路：被重入门禁拒绝的调用不落盘。
 ///
 /// 场景：A 在工具执行处挂起（持有运行权）→ B prompt 被 CAS 拒绝返回
 /// `agent.session_busy` → 此前 B 的差量补写会把 A 已写回内存的产出误
@@ -441,7 +441,7 @@ async fn session_busy_error_path_does_not_persist_concurrent_output() {
   assert_eq!(message_records, 4);
 }
 
-/// 软阈值 checkpoint（28 号 §4.3 Phase 3）：极小阈值触发 `partial` 快照，
+/// 软阈值 checkpoint：极小阈值触发 `partial` 快照，
 /// 回合正常闭合后回放忽略快照、无重复。
 ///
 /// 场景：max_bytes=1 → 第二轮轮首触发 persist_partial（写「截至当时的
@@ -485,7 +485,7 @@ async fn checkpoint_partial_written_and_closed_run_replays_clean() {
   assert_eq!(replayed.len(), 4);
 }
 
-/// 中断恢复（28 号 §4.5）：回合内已写 partial、尚未落盘 message 即
+/// 中断恢复：回合内已写 partial、尚未落盘 message 即
 /// 「进程死亡」→ 重启以快照恢复，并记 `InterruptedRunRecovered` 诊断。
 ///
 /// 场景：跑一回合触发 partial 后，手工删除文件中的 message 与 run_end
@@ -597,7 +597,7 @@ async fn branch_prompt_switches_active_leaf_and_keeps_old_leaf() {
   assert_eq!(leaves.len(), 2, "first-answer 与 branch-answer 均为叶");
 }
 
-/// 33 号 F2：回合闭合后后台投影，规则提取的记忆可被跨会话检索。
+/// 回合闭合后后台投影，规则提取的记忆可被跨会话检索。
 #[tokio::test]
 async fn run_end_triggers_background_memory_projection() {
   let dir = test_dir("run_end_triggers_background_memory_projection");
@@ -650,7 +650,7 @@ async fn run_end_triggers_background_memory_projection() {
   assert_eq!(hits[0].record.source_run_id, cursor.run_id);
 }
 
-/// 33 号 F2：memory 未装配时回合落盘照常，且不会触发投影。
+/// memory 未装配时回合落盘照常，且不会触发投影。
 #[tokio::test]
 async fn memory_disabled_does_not_project() {
   let dir = test_dir("memory_disabled_does_not_project");
@@ -663,7 +663,7 @@ async fn memory_disabled_does_not_project() {
   assert!(memory.last_projected("s1").await.expect("cursor").is_none());
 }
 
-// ============ 44 号：会话快照 / 回滚与分支摘要 ============
+// ============ 会话快照 / 回滚与分支摘要 ============
 
 use ra_harness::Compactor;
 use ra_provider::context::Context;
@@ -721,7 +721,7 @@ fn build_harness_with_branch_summary(
   )
 }
 
-/// fork → 修改 → 回滚 → 重启后复现同一段会话（验收核心）。
+/// fork → 修改 → 回滚 → 重启后复现同一段会话（核心场景）。
 ///
 /// 场景：u1 → a1（打快照 old-tip）→ 从 u1 分支 u2 → b1 → 回滚 old-tip。
 /// 预期：分叉段（u2 + b1）被摘要，摘要消息挂到 a1 并成为活跃叶；
@@ -759,7 +759,7 @@ async fn rollback_replays_same_view() {
     "占位文本应说明放弃条数：{summary}"
   );
 
-  // 重启复现同一段会话（验收核心）：u1 + a1 + 摘要消息
+  // 重启复现同一段会话（核心场景）：u1 + a1 + 摘要消息
   drop(harness);
   let (harness2, _p) = build_harness(store.clone(), Vec::new());
   let replayed = harness2.session_messages("s1").await.unwrap();

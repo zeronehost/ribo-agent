@@ -22,7 +22,7 @@ pub const SESSION_BUSY: &str = "agent.session_busy";
 
 /// 超过最大迭代轮数。
 pub const MAX_ITERATIONS: &str = "agent.max_iterations";
-/// 预算超限（第 18 项）：轮首检查会话 / 模型 / 费用累计触限。
+/// 预算超限：轮首检查会话 / 模型 / 费用累计触限。
 pub const BUDGET_EXCEEDED: &str = "agent.budget_exceeded";
 /// 请求被取消。
 pub const CANCELLED: &str = "agent.cancelled";
@@ -32,9 +32,9 @@ pub const CONTEXT_BUILD_ERROR: &str = "agent.context_build_error";
 /// 工具执行错误（聚合上报场景）。
 pub const TOOL_EXEC_ERROR: &str = "agent.tool_exec_error";
 
-/// 检索服务错误（预留，本期不产生）。
+/// 检索服务错误（预留，尚未启用）。
 pub const RETRIEVAL_ERROR: &str = "agent.retrieval_error";
-/// 子代理错误（预留，本期不产生）。
+/// 子代理错误（预留，尚未启用）。
 pub const SUBAGENT_ERROR: &str = "agent.subagent_error";
 
 /// 构造「会话不存在」错误（Warning：调用方可先建会话后重试）。

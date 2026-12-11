@@ -1,12 +1,11 @@
-//! 会话持久化性能基准（第 22 项）：四组量化基线。
+//! 会话持久化性能基准：四组量化基线。
 //!
 //! 手动跑 `cargo bench -p ra-harness --bench session_bench`，不进 CI 门禁。
-//! 首次量化不设「必须快于 X ms」的验收线，数值留档在
-//! `todo/v1/48a_首次基准数据.md`。
+//! 首次量化只记录数值基线，不设「必须快于 X ms」的硬性达标线。
 //!
-//! 设计原文写「append 含 / 不含 fsync」（假设有开关），但当前 `sync_all()`
-//! 是硬编码的（第 22 项基线过时）。本基准用对照法量出同代价：store.append
-//! （含 sync_all）对比裸 tokio 文件写（无显式 fsync），不改产品 API。
+//! 产品层 `sync_all()` 是硬编码的，无法按开关对照；本基准用对照法量出
+//! 同代价：store.append（含 sync_all）对比裸 tokio 文件写（无显式
+//! fsync），不改产品 API。
 
 use std::fs;
 
@@ -122,7 +121,9 @@ fn append_latency(c: &mut Criterion) {
   group.finish();
 }
 
-/// 组 2：checkpoint 频率与文件大小增长——不同行数下 append 一批的延迟。
+/// 组 2：文件行数增长对 append 延迟的影响（1k / 10k / 100k 行种子后
+/// 各追加一条）。组名沿用首次基准留档的口径；checkpoint 写入频率
+/// 不在本组测量范围（soft-threshold 兜底见产品层配置）。
 fn checkpoint_growth(c: &mut Criterion) {
   let rt = Runtime::new().expect("tokio runtime");
   let mut group = c.benchmark_group("checkpoint_growth");
@@ -149,7 +150,7 @@ fn checkpoint_growth(c: &mut Criterion) {
   group.finish();
 }
 
-/// 组 3：10k 行混合记录（含 message）冷启动回放耗时。
+/// 组 3：10k 行 message 记录的冷启动回放（`load` 全量解析）耗时。
 fn load_replay(c: &mut Criterion) {
   let rt = Runtime::new().expect("tokio runtime");
   let mut group = c.benchmark_group("load_replay");

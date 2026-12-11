@@ -23,13 +23,13 @@ pub enum Command {
   Status,
   /// `/history [n]`：最近 n 条历史记录（默认 10）。
   History(usize),
-  /// `/snapshot <name>`：给当前会话末尾打命名快照标签（44 号）。
+  /// `/snapshot <name>`：给当前会话末尾打命名快照标签。
   Snapshot(String),
-  /// `/snapshots`：列出命名快照（44 号）。
+  /// `/snapshots`：列出命名快照。
   Snapshots,
-  /// `/rollback <name|node-id>`：回滚到目标节点，旧分支保留（44 号）。
+  /// `/rollback <name|node-id>`：回滚到目标节点，旧分支保留。
   Rollback(String),
-  /// `/usage`：三维用量聚合快照（18 号）。
+  /// `/usage`：三维用量聚合快照。
   Usage,
   /// `/exit` / `/quit`：退出。
   Exit,

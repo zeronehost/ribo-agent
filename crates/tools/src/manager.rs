@@ -917,7 +917,7 @@ mod tests {
     assert_eq!(err.code(), NOT_FOUND);
   }
 
-  // 验收用例
+  // 测试用例
 
   /// 场景：`register_batch` 原子性——批次内第 3 个工具与已注册工具
   /// 冲突时整批拒绝，**0 个工具写入**。

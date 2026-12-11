@@ -5,10 +5,7 @@ use std::{collections::HashMap, path::PathBuf};
 
 use serde::Deserialize;
 
-/// global 层：全局域开关与目录（对应设计）。
-///
-/// `enabled` 默认 `true`，但全局目录不存在时自动禁用（非致命，不主动创建）。
-/// budget 层（第 18 项）：按会话 / 模型限额熔断，0 = 不限额。
+/// budget 层：按会话 / 模型限额熔断，0 = 不限额。
 ///
 /// 单独成层（而非塞进 `[session]`）：预算是独立策略维度，后续可加维度
 /// 而不牵动会话配置。缺省全 0 与旧配置行为一致。
@@ -33,6 +30,9 @@ impl Default for BudgetSchema {
   }
 }
 
+/// global 层：全局域开关与目录。
+///
+/// `enabled` 默认 `true`，但全局目录不存在时自动禁用（非致命，不主动创建）。
 /// `dir` 由 `--global-dir` 覆盖；未设置时用平台默认配置目录 + `/ribo`。
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 #[serde(default)]
@@ -98,14 +98,14 @@ pub struct ProviderEntry {
   /// 该通道可用的模型清单（必填非空）：声明顺序 = same_provider
   /// 隐式备选序；第一个为该通道默认模型。
   pub models: Vec<ModelEntry>,
-  /// per-provider 兼容开关（43 号）。`None` 表示配置整体缺省
+  /// per-provider 兼容开关。`None` 表示配置整体缺省
   ///（doctor 用来给「未显式声明」提示）；装配期按
   /// `unwrap_or_default()` 取现行为默认值，旧配置零变化。
   #[serde(default)]
   pub compat: Option<CompatSchema>,
 }
 
-/// `[providers.compat]` 兼容开关声明（43 号）。
+/// `[providers.compat]` 兼容开关声明。
 ///
 /// 字段名解析与 per-adapter 合法性校验在装配期完成
 ///（`config.invalid_compat`），schema 层只收原始值——TOML 解析期
@@ -412,7 +412,7 @@ pub struct FsMountsSchema {
   pub mounts: std::collections::HashMap<String, PathBuf>,
 }
 
-/// memory 层：长期记忆（33 号 V3 F / F3）。
+/// memory 层：长期记忆。
 ///
 /// 默认全部关闭 / 与 `MemoryConfig::default()` 对齐——注入改变模型输入，
 /// 属高影响行为，必须显式开启。
@@ -670,7 +670,7 @@ refs = "/opt/refs"
     );
   }
 
-  /// 场景：`[memory]` 层解析与缺省关闭（33 号 F3）。
+  /// 场景：`[memory]` 层解析与缺省关闭。
   #[test]
   fn memory_layer_parses_with_defaults() {
     // 缺省：全部默认、关闭
