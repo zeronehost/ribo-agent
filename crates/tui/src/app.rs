@@ -405,6 +405,13 @@ impl App {
         );
         input_view::clear_editor(&self.state);
       }
+      // CliOnly 的快照 / 回滚命令（44 号）在 TUI 中同样降级为指引
+      Ok(Command::Snapshot(_) | Command::Snapshots | Command::Rollback(_)) => {
+        self.set_overlay(
+          "/snapshot、/snapshots、/rollback 仅 CLI 可用——快照回滚操作请在 CLI REPL 中执行。",
+        );
+        input_view::clear_editor(&self.state);
+      }
       Ok(Command::Exit) => self.state.exiting = true,
       Err(err) => {
         self.set_overlay(err.to_string());

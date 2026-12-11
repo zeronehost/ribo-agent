@@ -34,6 +34,10 @@ fn next_record_id(ts: i64) -> String {
   format!("m{ts:x}-{seq:x}")
 }
 
+/// 快照记录的固定 `run_id`（44 号）：快照不属于任何回合，仅作溯源标记。
+/// 回放 / 投影按 `type` 过滤，该值不参与任何回合语义。
+const SNAPSHOT_RUN_ID: &str = "snapshot";
+
 /// 编码后文件名的最大字符数（超过则截断并追加摘要后缀）。
 const MAX_ENCODED_LEN: usize = 120;
 
@@ -73,6 +77,25 @@ pub struct MessageNode {
   pub message: Message,
 }
 
+/// 命名快照记录（44 号）：`type=snapshot` 行的读侧投影。
+///
+/// 快照只是给某个节点起名字的标签：不进转录、不决定读取起点，
+/// 回滚解析与 `/snapshots` 列表展示用。`line` 按文件序递增，
+/// 同名快照取最后一条为最新。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionSnapshot {
+  /// 记录所在行号（从 1 起始）。
+  pub line: usize,
+  /// 快照名（允许重名，后者覆盖展示）。
+  pub name: String,
+  /// 指向的节点 id。
+  pub node_id: String,
+  /// 打标时间（Unix 毫秒）。
+  pub ts: i64,
+  /// 固定为 `snapshot` 的溯源标记。
+  pub run_id: String,
+}
+
 /// 长期记忆投影器读取的单条会话记录（33 号 §6.2）。
 ///
 /// `line` 是 1-based 物理行号，是续投 / 排序的唯一键；不复用
@@ -106,6 +129,9 @@ struct ReplayCollection {
   partials: Vec<(usize, String, Vec<Message>)>,
   /// run_end 闭合标记集合。
   completed_runs: HashSet<String>,
+  /// 命名快照记录（44 号）：不参与转录回放，仅供
+  /// [`list_snapshots`](JsonlSessionStore::list_snapshots) 检索。
+  snapshots: Vec<SessionSnapshot>,
   diagnostics: Vec<ReplayDiagnostic>,
   compaction: Option<CompactionCache>,
   torn_tail: bool,
@@ -462,6 +488,87 @@ impl JsonlSessionStore {
       "run end marker appended"
     );
     Ok(())
+  }
+
+  /// 追加一条命名快照记录（44 号）。
+  ///
+  /// 快照是节点标签，不进转录：`load` 回放忽略该记录（本程序按已知
+  /// 类型静默跳过；旧程序记 `UnknownRecordType` 诊断不中断回放）。
+  /// 重名允许——[`list_snapshots`](Self::list_snapshots) 按文件序返回，
+  /// 展示方取同名最后一条为最新。文件不存在时自动补 meta 首行。
+  ///
+  /// # Errors
+  ///
+  /// 键编码 / 目录创建 / 序列化 / 写入失败 → `agent.session_create_failed`。
+  pub async fn append_snapshot(
+    &self,
+    key: &str,
+    name: &str,
+    node_id: &str,
+  ) -> RiboResult<()> {
+    let encoded = SessionKeyCodec::encode(key)?;
+    let lock = self.write_lock(&encoded);
+    let _guard = lock.lock().await;
+
+    let (mut file, needs_meta) = self.open_for_append(key, &encoded).await?;
+
+    let record = WriteRecord {
+      v: RECORD_VERSION,
+      body: WriteBody::Snapshot {
+        name,
+        node_id,
+        ts: now_ms(),
+        run_id: SNAPSHOT_RUN_ID,
+      },
+    };
+    let line = serde_json::to_string(&record).map_err(|err| {
+      session_create_failed(key, format!("serialize snapshot record: {err}"))
+    })?;
+
+    let mut buffer = String::new();
+    if needs_meta {
+      buffer.push_str(&self.render_meta(key)?);
+    }
+    buffer.push_str(&line);
+    buffer.push('\n');
+
+    file.write_all(buffer.as_bytes()).await.map_err(|err| {
+      session_create_failed(key, format!("append snapshot record: {err}"))
+    })?;
+    file.sync_all().await.map_err(|err| {
+      session_create_failed(key, format!("sync snapshot record: {err}"))
+    })?;
+
+    tracing::info!(
+      session_key = %key,
+      snapshot = %name,
+      node_id = %node_id,
+      "snapshot record appended"
+    );
+    Ok(())
+  }
+
+  /// 列出会话的全部命名快照（文件序，`line` 递增）。
+  ///
+  /// 复用回放解析（损坏行容错口径与 [`load`](Self::load) 一致）；
+  /// 文件不存在返回空列表。
+  ///
+  /// # Errors
+  ///
+  /// 文件读取失败 → `agent.context_build_error`。
+  pub async fn list_snapshots(
+    &self,
+    key: &str,
+  ) -> RiboResult<Vec<SessionSnapshot>> {
+    let encoded = SessionKeyCodec::encode(key)?;
+    let path = self.root.join(format!("{encoded}.jsonl"));
+    if !fs::try_exists(&path).await.unwrap_or(false) {
+      return Ok(Vec::new());
+    }
+    let content = fs::read_to_string(&path).await.map_err(|err| {
+      context_build_error(key, format!("read session file: {err}"))
+    })?;
+    Ok(Self::collect_replay(key, &content).snapshots)
   }
 
   /// 打开会话文件并判断是否需要补 meta 首行（逐键锁由调用方持有）。
@@ -1100,6 +1207,33 @@ impl JsonlSessionStore {
             }
           }
         }
+        Some("snapshot") => {
+          // 44 号：节点标签，不进转录、不决定读取起点；解析失败与
+          // run_end 同口径记 CorruptLine，不中断回放。
+          match serde_json::from_value::<SnapshotRecord>(value.clone()) {
+            Ok(record) => {
+              collection.snapshots.push(SessionSnapshot {
+                line,
+                name: record.name,
+                node_id: record.node_id,
+                ts: record.ts,
+                run_id: record.run_id,
+              });
+            }
+            Err(err) => {
+              tracing::warn!(
+                session_key = %key,
+                line,
+                error = %err,
+                "corrupt snapshot record ignored during replay"
+              );
+              collection.diagnostics.push(ReplayDiagnostic {
+                line,
+                code: ReplayDiagnosticCode::CorruptLine,
+              });
+            }
+          }
+        }
         _ => collection.diagnostics.push(ReplayDiagnostic {
           line,
           code: ReplayDiagnosticCode::UnknownRecordType,
@@ -1392,6 +1526,15 @@ enum WriteBody<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     summary_json: Option<&'a serde_json::Value>,
   },
+  /// 命名快照记录（44 号）：给节点起名字的标签，不进转录。
+  /// 旧程序遇到该类型按 `UnknownRecordType` 诊断跳过，不中断回放。
+  Snapshot {
+    name: &'a str,
+    node_id: &'a str,
+    ts: i64,
+    /// 固定 `snapshot`（不参与回合语义，仅溯源）。
+    run_id: &'a str,
+  },
 }
 
 /// 读侧摘要记录载荷：与 `WriteBody::Compaction` 字段一一对应。
@@ -1419,6 +1562,18 @@ struct PartialRecord {
 /// 读侧回合闭合标记载荷：与 `WriteBody::RunEnd` 字段一一对应。
 #[derive(Deserialize)]
 struct RunEndRecord {
+  run_id: String,
+}
+
+/// 读侧命名快照载荷：与 `WriteBody::Snapshot` 字段一一对应。
+/// `ts` / `run_id` 带默认值：手写或半成品的快照行仍可解析出核心字段。
+#[derive(Deserialize)]
+struct SnapshotRecord {
+  name: String,
+  node_id: String,
+  #[serde(default)]
+  ts: i64,
+  #[serde(default)]
   run_id: String,
 }
 
@@ -2177,5 +2332,62 @@ mod tests {
     assert_eq!(nodes[0].id, "legacy-2");
     assert_eq!(nodes[1].id, "legacy-3");
     assert_eq!(nodes[1].parent_id.as_deref(), Some("legacy-2"));
+  }
+
+  // 场景（44 号）：打标 → 重启（新 store 实例）→ list_snapshots 可见。
+  // 预期：快照记录落盘、指向正确节点、load 回放无 UnknownRecordType
+  // 诊断（本程序把 snapshot 当已知类型静默跳过）。
+  #[tokio::test]
+  async fn snapshot_roundtrip_survives_restart_without_diagnostics() {
+    let dir = crate::test_util::test_dir(
+      "snapshot_roundtrip_survives_restart_without_diagnostics",
+    );
+    let store = JsonlSessionStore::new(dir.clone());
+    store.append("s1", "r1", &[user_msg("hi")]).await.unwrap();
+
+    let nodes = store.list_nodes("s1").await.unwrap();
+    store
+      .append_snapshot("s1", "before-edit", &nodes[0].id)
+      .await
+      .unwrap();
+
+    // 重启：新实例同目录
+    let store2 = JsonlSessionStore::new(dir);
+    let snapshots = store2.list_snapshots("s1").await.unwrap();
+    assert_eq!(snapshots.len(), 1);
+    assert_eq!(snapshots[0].name, "before-edit");
+    assert_eq!(snapshots[0].node_id, nodes[0].id);
+    assert_eq!(snapshots[0].run_id, SNAPSHOT_RUN_ID);
+
+    // 回放不受快照行影响：无未知类型诊断，消息照常
+    let replay = store2.load("s1").await.unwrap();
+    assert_eq!(replay.messages, vec![user_msg("hi")]);
+    assert!(replay.diagnostics.is_empty());
+  }
+
+  // 场景（44 号）：无快照的会话 list_snapshots 返回空；重名允许且
+  // 文件序保留（展示方取最后一条为最新）。
+  #[tokio::test]
+  async fn snapshots_empty_for_unknown_key_and_duplicates_preserved() {
+    let dir = crate::test_util::test_dir(
+      "snapshots_empty_for_unknown_key_and_duplicates_preserved",
+    );
+    let store = JsonlSessionStore::new(dir);
+    assert!(store.list_snapshots("ghost").await.unwrap().is_empty());
+
+    store.append("s1", "r1", &[user_msg("hi")]).await.unwrap();
+    let nodes = store.list_nodes("s1").await.unwrap();
+    store
+      .append_snapshot("s1", "same-name", &nodes[0].id)
+      .await
+      .unwrap();
+    store
+      .append_snapshot("s1", "same-name", &nodes[0].id)
+      .await
+      .unwrap();
+
+    let snapshots = store.list_snapshots("s1").await.unwrap();
+    assert_eq!(snapshots.len(), 2);
+    assert_eq!(snapshots[0].line + 1, snapshots[1].line);
   }
 }

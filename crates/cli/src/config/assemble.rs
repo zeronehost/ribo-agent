@@ -1429,6 +1429,9 @@ fn assemble_impl(
     },
     include_environment: outcome.harness.include_environment,
   };
+  // 44 号：分支摘要复用同一 Compactor 与摘要模型；未配置摘要模型时
+  // 回滚降级占位文本（与摘要失败同路径）。
+  let branch_summary_model = ctx_cfg.compaction.summarizer_model.clone();
   // 长期记忆（33 号 F3 / F2）：Store 在注入（HarnessContext）与
   // 写后投影（Harness）之间共享同一 Arc；默认关闭（`[memory] enabled`）。
   // Store 初始化失败只降级为禁用，不阻断启动。
@@ -1469,7 +1472,7 @@ fn assemble_impl(
     SystemPromptBuilder::new()
       .with_template(DEFAULT_CLI_TEMPLATE)
       .with_instructions(instructions),
-    Some(compactor),
+    Some(compactor.clone()),
     skills,
     ctx_cfg,
   );
@@ -1584,6 +1587,8 @@ fn assemble_impl(
       memory_config,
     );
   }
+  // 44 号：回滚分支摘要与上下文压缩共享同一 Compactor（仅消费渲染文本）。
+  harness = harness.with_compactor(compactor, branch_summary_model);
   let harness = Arc::new(harness);
   let events = harness.subscribe(); // 透传
 

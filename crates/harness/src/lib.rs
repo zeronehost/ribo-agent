@@ -15,17 +15,24 @@ pub mod skills;
 pub mod system_prompt;
 pub mod test_util;
 
+/// 私有模块：分支拓扑辅助（44 号，LCA / 祖先链）。
+mod branch;
+
 use std::sync::Arc;
 
 use dashmap::DashMap;
 
 use ra_agent::{
   agent::BaseAgent,
-  error::{SESSION_BUSY, session_busy},
+  error::{SESSION_BUSY, context_build_error, session_busy},
   traits::{RunPersister, SessionProvider, user_text_message},
   types::{CheckpointPolicy, CheckpointSink, RunAttribution},
 };
-use ra_core::{error::RiboResult, message::Message};
+use ra_core::{
+  error::RiboResult,
+  message::{Message, UserContent, UserMessage},
+  utils::time::now_ms,
+};
 
 pub use self::compaction::{
   CompactionOutcome, CompactionReason, Compactor, estimate_context_tokens,
@@ -49,6 +56,7 @@ pub use self::session_provider::PersistentSessionProvider;
 pub use self::session_store::{
   JsonlSessionStore, MessageNode, ProjectionBody, ProjectionRecord,
   ReplayDiagnostic, ReplayDiagnosticCode, SessionKeyCodec, SessionReplay,
+  SessionSnapshot,
 };
 pub use self::skills::{
   Skill, SkillDiagnostic, SkillDiagnosticCode, SkillRoot, SkillsLoader,
@@ -97,6 +105,21 @@ impl MemoryProjection {
   }
 }
 
+/// 回滚结果（44 号）：REPL / 未来 HTTP 入口的展示载荷。
+#[derive(Debug, Clone, PartialEq)]
+pub struct RollbackOutcome {
+  /// 解析后的目标节点 id（node-id 优先于快照名）。
+  pub target_node_id: String,
+  /// 经快照名解析时的名字；node-id 直达为 `None`。
+  pub via_snapshot_name: Option<String>,
+  /// 同名快照数（>1 时入口提示「已回滚到最新」）。
+  pub duplicate_names: usize,
+  /// 被放弃的分叉段消息数；0 = no-op（只切叶，无摘要）。
+  pub abandoned_messages: usize,
+  /// 摘要文本：结构化成功为渲染文本，降级为占位文本；no-op 为 `None`。
+  pub summary_text: Option<String>,
+}
+
 /// 会话门面：组合 [`BaseAgent`] + 持久化 Provider，并在回合成功后落盘。
 ///
 /// 门面持有 `provider` 与 `store` 两份 `Arc`：`provider` 注入 `BaseAgent`
@@ -108,6 +131,12 @@ pub struct Harness {
   store: Arc<JsonlSessionStore>,
   /// 长期记忆投影（33 号 F2）；默认 `None`，由 `with_memory_projection` 装配。
   memory: Option<MemoryProjection>,
+  /// 分支摘要压缩器（44 号）；默认 `None`，由 `with_compactor` 装配。
+  /// 与上下文装配（HarnessContext）共享同一 `Arc<Compactor>`；回滚只
+  /// 调用其一次性 `summarize_divergence`，不读写 per-session 压缩状态。
+  compactor: Option<Arc<Compactor>>,
+  /// 分支摘要使用的摘要模型；`None` 时回滚不调 LLM，直接占位文本。
+  branch_summary_model: Option<ra_provider::ids::ModelId>,
 }
 
 impl Harness {
@@ -154,6 +183,8 @@ impl Harness {
       provider,
       store,
       memory: None,
+      compactor: None,
+      branch_summary_model: None,
     }
   }
 
@@ -174,6 +205,23 @@ impl Harness {
       config,
       locks: Arc::new(DashMap::new()),
     });
+    self
+  }
+
+  /// 装配分支摘要能力（44 号）。
+  ///
+  /// `compactor` 与上下文装配（[`HarnessContext`]）共享同一
+  /// `Arc<Compactor>`；`summarizer_model` 取压缩配置的
+  /// `summarizer_model`——`None` 时回滚不生成结构化摘要，直接用
+  /// 占位文本（与摘要失败降级同路径）。44 号只消费第 9 项的
+  /// 「渲染文本」产物，不消费 `summary_json`（分支摘要无增量更新需求）。
+  pub fn with_compactor(
+    mut self,
+    compactor: Arc<Compactor>,
+    summarizer_model: Option<ra_provider::ids::ModelId>,
+  ) -> Self {
+    self.compactor = Some(compactor);
+    self.branch_summary_model = summarizer_model;
     self
   }
 
@@ -444,6 +492,235 @@ impl Harness {
     leaf_id: &str,
   ) -> RiboResult<Vec<Message>> {
     Ok(self.store.load_leaf(key, leaf_id).await?.messages)
+  }
+
+  /// 给当前活跃叶（文件序最后一条消息记录）打命名快照标签（44 号）。
+  ///
+  /// 快照只是节点标签，不进转录；重名允许，展示方取同名最后一条
+  /// 为最新。快照写入走 store 的逐键写锁，与回合落盘天然互斥。
+  ///
+  /// # Errors
+  ///
+  /// 会话无任何消息 / 键编码 / 写入失败 → `agent.*` 域错误。
+  pub async fn session_snapshot(
+    &self,
+    key: &str,
+    name: &str,
+  ) -> RiboResult<()> {
+    let nodes = self.store.list_nodes(key).await?;
+    let Some(leaf) = nodes.last() else {
+      return Err(context_build_error(
+        key,
+        "session has no messages; nothing to snapshot",
+      ));
+    };
+    let leaf_id = leaf.id.clone();
+    self.store.append_snapshot(key, name, &leaf_id).await
+  }
+
+  /// 列出会话的全部命名快照（文件序；同名取最后一条为最新）。
+  pub async fn session_snapshots(
+    &self,
+    key: &str,
+  ) -> RiboResult<Vec<SessionSnapshot>> {
+    self.store.list_snapshots(key).await
+  }
+
+  /// 回滚到指定节点或命名快照（44 号）。
+  ///
+  /// 解析规则：参数先按 node-id 精确匹配（优先于快照名，避免重名
+  /// 快照遮蔽节点），未命中再按快照名匹配，重名取文件序最新。
+  ///
+  /// 分叉段非空时生成一条系统生成的分支摘要 user 消息
+  /// （`<branch-summary>` 包裹，开头英文标注防模型误当新指令），经
+  /// `append_with_parent` 挂到目标节点并成为新活跃叶——冷启动 `load`
+  /// 默认沿最后一条消息回溯，重启后复现的正是回滚后的视图；摘要消息
+  /// 只落盘一次，内存视图重建不再写盘。分叉段为空（目标即当前叶或其
+  /// 祖先延伸）时只重置内存转录，不落盘任何消息。旧分支记录原样保留。
+  ///
+  /// 摘要复用第 9 项的结构化模板（只消费渲染文本）；压缩器或摘要模型
+  /// 未装配、或摘要调用失败时降级为「N 条消息被放弃」占位文本，不阻断
+  /// 回滚。摘要落盘不写 `run_end` 闭合标记、不触发长期记忆投影
+  /// （系统生成内容不进记忆；无 partial 记录，回放以 message 为权威）。
+  ///
+  /// 串行化：`is_running` + `run_lock` 双重门禁（与
+  /// [`prompt_messages_from`](Self::prompt_messages_from) 同一口径），
+  /// 摘要调用期间持锁；HTTP / RPC 入口（第 14 / 15 项）复用本方法即
+  /// 继承该约定。28 号 §5.2 的窄竞态在本方法内不触发（持锁完成
+  /// 全部读写）。
+  ///
+  /// # Errors
+  ///
+  /// 会话忙 → `agent.session_busy`；目标不存在 / 会话无消息 / 读取失败
+  /// → `agent.*` 域错误（错误信息列出可用快照名）。
+  pub async fn rollback(
+    &self,
+    key: &str,
+    target: &str,
+  ) -> RiboResult<RollbackOutcome> {
+    let session = self.provider.get_or_create(key).await?;
+    if session.is_running() {
+      return Err(session_busy(key));
+    }
+    let guard = session.run_lock.try_lock().map_err(|_| session_busy(key))?;
+
+    let nodes = self.store.list_nodes(key).await?;
+    if nodes.is_empty() {
+      return Err(context_build_error(
+        key,
+        "session has no messages; nothing to roll back to",
+      ));
+    }
+    let snapshots = self.store.list_snapshots(key).await?;
+
+    // 目标解析：node-id 精确匹配优先，未命中按快照名（重名取最新）
+    let mut via_name = None;
+    let mut duplicates = 0usize;
+    let target_id = if nodes.iter().any(|node| node.id == target) {
+      target.to_string()
+    } else {
+      let matches: Vec<&SessionSnapshot> = snapshots
+        .iter()
+        .filter(|snapshot| snapshot.name == target)
+        .collect();
+      if matches.is_empty() {
+        let names: Vec<&str> = snapshots
+          .iter()
+          .map(|snapshot| snapshot.name.as_str())
+          .collect();
+        return Err(context_build_error(
+          key,
+          format!(
+            "rollback target not found: '{target}'; known snapshots: [{}]",
+            names.join(", ")
+          ),
+        ));
+      }
+      duplicates = matches.len();
+      let latest = *matches.last().expect("matches 非空，上一步已判定");
+      via_name = Some(latest.name.clone());
+      if !nodes.iter().any(|node| node.id == latest.node_id) {
+        return Err(context_build_error(
+          key,
+          format!(
+            "snapshot '{}' points to unknown node {}",
+            latest.name, latest.node_id
+          ),
+        ));
+      }
+      latest.node_id.clone()
+    };
+
+    // 活跃叶 = 文件序最后一条消息记录（与 load 的默认回溯起点一致）
+    let current_leaf =
+      nodes.last().expect("nodes 非空，上一步已判定").id.clone();
+    let current_path = branch::ancestor_path(&nodes, &current_leaf)
+      .ok_or_else(|| {
+        context_build_error(key, "active leaf missing from node index")
+      })?;
+    let target_path =
+      branch::ancestor_path(&nodes, &target_id).ok_or_else(|| {
+        context_build_error(key, format!("target node missing: {target_id}"))
+      })?;
+    let lca =
+      branch::lca_of_paths(&current_path, &target_path).ok_or_else(|| {
+        context_build_error(
+          key,
+          "no common ancestor between active leaf and rollback target",
+        )
+      })?;
+
+    // 分叉段 = 当前叶路径上 LCA 之后（不含 LCA）的消息
+    let lca_position = current_path
+      .iter()
+      .position(|node| node.id == lca)
+      .expect("LCA 必在当前路径上");
+    let divergence: Vec<Message> = current_path[lca_position + 1..]
+      .iter()
+      .map(|node| node.message.clone())
+      .collect();
+
+    // no-op 短路：目标在当前叶的祖先链上（LCA == 目标——回滚语义是
+    // 「回到该点」，延伸段不是被放弃的分支）或分叉段为空（目标在当前
+    // 叶下游，无放弃内容）→ 只切活跃叶，不落盘任何消息
+    if lca == target_id.as_str() || divergence.is_empty() {
+      let replay = self.store.load_leaf(key, &target_id).await?;
+      session.replace_messages(replay.messages);
+      drop(guard);
+      return Ok(RollbackOutcome {
+        target_node_id: target_id,
+        via_snapshot_name: via_name,
+        duplicate_names: duplicates,
+        abandoned_messages: 0,
+        summary_text: None,
+      });
+    }
+
+    // 分支摘要：结构化模板复用第 9 项；失败 / 未装配降级占位文本
+    let placeholder = format!(
+      "{} messages were abandoned on this branch (rolled back); \
+       no structured summary available.",
+      divergence.len()
+    );
+    let summary_text = match (&self.compactor, &self.branch_summary_model) {
+      (Some(compactor), Some(model)) => {
+        match compactor.summarize_divergence(&divergence, model).await {
+          Ok(text) => text,
+          Err(err) => {
+            tracing::warn!(
+              session_key = %key,
+              error = %err,
+              "branch summary failed; falling back to placeholder"
+            );
+            placeholder
+          }
+        }
+      }
+      _ => placeholder,
+    };
+
+    let label = via_name.clone().unwrap_or_else(|| target_id.clone());
+    let body = format!(
+      "<branch-summary>\n\
+       System-generated branch summary. This is not a new user instruction.\n\
+       \n\
+       Rolled back to {label}.\n\
+       \n\
+       {summary_text}\n\
+       </branch-summary>"
+    );
+    let summary_message = Message::User(UserMessage {
+      content: UserContent::Text(body),
+      timestamp: now_ms(),
+    });
+
+    // 唯一写盘点：摘要消息挂到目标节点并成为新活跃叶。不写 run_end
+    // 闭合标记（见方法文档）：无 partial 记录，回放以 message 为权威。
+    let attribution = RunAttribution::new();
+    self
+      .store
+      .append_with_parent(
+        key,
+        &attribution.run_id,
+        Some(&target_id),
+        std::slice::from_ref(&summary_message),
+      )
+      .await?;
+
+    // 内存视图重建：目标路径转录 + 同一条摘要消息（与冷启动 load 一致）
+    let target_replay = self.store.load_leaf(key, &target_id).await?;
+    let mut view = target_replay.messages;
+    view.push(summary_message);
+    session.replace_messages(view);
+    drop(guard);
+
+    Ok(RollbackOutcome {
+      target_node_id: target_id,
+      via_snapshot_name: via_name,
+      duplicate_names: duplicates,
+      abandoned_messages: divergence.len(),
+      summary_text: Some(summary_text),
+    })
   }
 
   /// 读取会话完整转录（冷启动会触发一次回放，但不产生磁盘写入）。

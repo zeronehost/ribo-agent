@@ -157,6 +157,19 @@ Merge new facts into the existing structure; do not drop still-relevant entries.
 /// 增量摘要时，上次摘要前置文本块的包裹标签。
 const PREVIOUS_SUMMARY_TAG: &str = "previous-summary";
 
+/// 分支摘要指令（44 号）：输入是回滚放弃的分叉段，模板与第 9 项
+/// 全量摘要同一 schema，只改取材侧重（尝试过什么、为何放弃）。
+const BRANCH_SUMMARY_INSTRUCTION: &str = "\
+Summarize the abandoned branch of this conversation for a coding agent as a JSON object \
+with exactly these fields: goal (string), constraints (array of strings), \
+progress (object with done / in_progress / blocked arrays of strings), \
+key_decisions (array of strings), next_steps (array of strings), \
+critical_context (array of strings). \
+These messages are being abandoned by a rollback. \
+Keep: what was attempted, why it is being abandoned, and anything worth remembering \
+(file paths, decisions, dead ends). \
+Drop: chit-chat, duplicated tool output, and already-applied patches.";
+
 /// 上下文压缩器。
 ///
 /// 持有网关、主模型（提供 `context_window` 预算）、per-session 状态表，
@@ -958,6 +971,24 @@ impl Compactor {
       .ok_or_else(|| "structured summary returned no value".to_string())?;
     let text = render_summary(&value)?;
     Ok((text, value))
+  }
+
+  /// 分支摘要（44 号）：对回滚放弃的分叉段做一次性结构化摘要。
+  ///
+  /// 复用第 9 项的结构化模板与 [`run_summarize`](Self::run_summarize)
+  /// 管线（schema 校验 + 修复重试），只返回渲染文本——44 号接口约定
+  /// 不消费 `summary_json`（分支摘要无增量更新需求）。不读不写
+  /// per-session 状态、不落盘（落盘由 `Harness::rollback` 负责）。
+  /// 失败由调用方降级为占位文本，不阻断回滚。
+  pub async fn summarize_divergence(
+    &self,
+    input: &[Message],
+    summarizer_model: &ra_provider::ids::ModelId,
+  ) -> Result<String, String> {
+    self
+      .run_summarize(input, BRANCH_SUMMARY_INSTRUCTION, summarizer_model, None)
+      .await
+      .map(|(text, _)| text)
   }
 }
 
@@ -2255,5 +2286,35 @@ mod tests {
       "earliest seq entry must be evicted"
     );
     assert!(state.tracked_files.contains_key("f512.rs"));
+  }
+
+  /// 场景（44 号）：summarize_divergence 成功 → 返回渲染文本；
+  /// mock 输出非法 JSON → Err 字符串（调用方降级占位文本）。
+  #[tokio::test]
+  async fn summarize_divergence_renders_or_fails() {
+    let summarizer = ModelId::parse("mock-model").unwrap();
+    let messages =
+      vec![user("abandoned attempt"), assistant("tried and failed")];
+
+    // 成功：渲染文本同源六段
+    let (gateway, model) =
+      make_gateway_and_model(vec![text_step(&summary_text("branch goal"))], 64);
+    let compactor = Compactor::new(gateway, model);
+    let text = compactor
+      .summarize_divergence(&messages, &summarizer)
+      .await
+      .expect("mock 输出合规应成功");
+    assert!(text.contains("Goal: branch goal"));
+
+    // 失败：非法 JSON → Err，不 panic
+    let (gateway, model) =
+      make_gateway_and_model(vec![text_step("not json at all")], 64);
+    let compactor = Compactor::new(gateway, model);
+    assert!(
+      compactor
+        .summarize_divergence(&messages, &summarizer)
+        .await
+        .is_err()
+    );
   }
 }
