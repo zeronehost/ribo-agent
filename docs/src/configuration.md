@@ -345,6 +345,30 @@ checkpoint 兜底写盘的轮次阈值，按本回合自上次快照以来经过
 
 > 与 compat 开关的衔接：若 provider 配了 `supports_usage_in_streaming = false`，其用量上报为 0，账本如实累计为 0，不会误判为超限，也不会推断补值——此时预算额度实际不起作用，需要换用上报 usage 的通道。
 
+## server 层
+
+HTTP 服务模式的绑定地址与 token 映射。只在 `ribo serve` 下生效，REPL 与其他子命令不读取这一段。
+
+### server.bind
+
+- 类型：`String`
+- 默认值：`127.0.0.1:8080`
+
+监听地址。`--bind` 命令行参数优先。生产环境应放在反向代理后面，由反代负责 HTTPS 终结。
+
+### server.tokens
+
+- 类型：`map<string, string>`（token → 用户标识）
+- 默认值：空表
+
+```toml
+[server.tokens]
+"my-secret-token" = "alice"
+"another-token" = "bob"
+```
+
+每个 token 映射一个用户标识。请求必须在 `Authorization: Bearer <token>` 里带一个完全匹配的 token；token 为空表时服务拒绝启动。token 映射决定会话命名空间：`{用户}/{请求键}`，不同用户的同名键互不可见。详见[HTTP 服务模式](./server.md)。
+
 ## tools 层
 
 ### tools.builtin_enabled

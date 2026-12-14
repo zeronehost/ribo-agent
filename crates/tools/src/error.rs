@@ -24,6 +24,9 @@ pub const CANCELLED: &str = "tool.cancelled";
 pub const PLUGIN_FORBIDDEN: &str = "plugin.plugin_forbidden";
 /// 错误码：熔断打开，调用被拒绝。
 pub const RATE_LIMITED: &str = "tool.rate_limited";
+
+/// 钩子策略拒绝（before 链 `Deny` / fail-closed 收敛）。
+pub const DENIED: &str = "tool.denied";
 /// 错误码：技能索引中不存在该名字的技能（`skill_read` 专用）。
 pub const SKILL_NOT_FOUND: &str = "tool.skill_not_found";
 
@@ -105,6 +108,25 @@ pub fn cancelled(tool_name: impl Into<String>) -> RiboError {
   )
   .with_severity(Severity::Warning)
   .with_context("tool_name", tool_name)
+}
+
+/// 构造「钩子策略拒绝」错误（Severity: Warning——策略性拒绝，非工具故障）。
+///
+/// `reason` 来自 before 钩子的 `Deny` / fail-closed 收敛，原文回灌模型。
+pub fn denied(
+  tool_name: impl Into<String>,
+  reason: impl Into<String>,
+) -> RiboError {
+  let tool_name = tool_name.into();
+  let reason = reason.into();
+  RiboError::new(
+    DOMAIN,
+    DENIED,
+    format!("tool execution denied by hook: {tool_name}: {reason}"),
+  )
+  .with_severity(Severity::Warning)
+  .with_context("tool_name", tool_name)
+  .with_context("reason", reason)
 }
 
 /// 构造「技能不存在」错误（Severity: Error）。

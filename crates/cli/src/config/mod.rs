@@ -21,7 +21,7 @@ pub use schema::{
   BudgetSchema, CompressionSchema, FsMountsSchema, GlobalSchema,
   HarnessLayerSchema, MemorySchema, PluginAclSchema, PluginEntrySchema,
   PluginVerifySchema, PluginsSchema, ProviderEntry, ProviderSchema,
-  RetrySchema, RoutingSchema, SessionSchema, ToolsSchema,
+  RetrySchema, RoutingSchema, ServerSchema, SessionSchema, ToolsSchema,
 };
 
 use self::credentials::AuthConfig;
@@ -153,6 +153,8 @@ pub struct LoadOutcome {
   pub harness: HarnessLayerSchema,
   /// memory 层：长期记忆（默认关闭）。
   pub memory: MemorySchema,
+  /// server 层：HTTP 服务模式的绑定地址与 token 映射。
+  pub server: ServerSchema,
   /// 运行模式。
   pub mode: ConfigMode,
   /// 局部降级与回退原因（启动横幅逐条展示）。
@@ -683,6 +685,8 @@ impl LoadOutcome {
       load_layer(table.as_ref(), "harness", &mut warnings);
     let memory: MemorySchema =
       load_layer(table.as_ref(), "memory", &mut warnings);
+    let server: ServerSchema =
+      load_layer(table.as_ref(), "server", &mut warnings);
     if let Some(dir) = cli_root {
       harness.root = dir.to_path_buf(); // CLI 参数覆盖
       origins.set("harness.root", ConfigOrigin::Cli);
@@ -710,6 +714,7 @@ impl LoadOutcome {
       plugins,
       harness,
       memory,
+      server,
       mode: ConfigMode::Real,
       warnings,
       origins,

@@ -92,6 +92,12 @@ pub struct RunAttribution {
   pub run_id: String,
   /// 产出归集器：失败路径由 `run_agent_loop` 填充，成功路径保持为空。
   pub produced: Arc<Mutex<Vec<Message>>>,
+  /// 会话键（门面入口自动填充；工具钩子 / 审计按会话区分时使用）。
+  pub session_key: Option<String>,
+  /// 请求主体标识（token 对应的用户；服务层贯通后填充，当前留空）。
+  pub actor: Option<String>,
+  /// 外部请求标识（HTTP 请求 ID / RPC 命令 ID；同上留空）。
+  pub request_id: Option<String>,
 }
 
 impl RunAttribution {
@@ -100,6 +106,9 @@ impl RunAttribution {
     Self {
       run_id: generate_run_id(),
       produced: Arc::new(Mutex::new(Vec::new())),
+      session_key: None,
+      actor: None,
+      request_id: None,
     }
   }
 }

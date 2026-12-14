@@ -248,6 +248,18 @@ impl Harness {
     self.agent.subscribe()
   }
 
+  /// 订阅指定会话的事件流（服务模式多用户隔离入口）。
+  ///
+  /// 与全局 [`subscribe`](Self::subscribe) 的广播不同：只投递该会话键的
+  /// 事件，订阅方不会收到其他会话的运行事件。`session_key` 应为服务层
+  /// 拼接命名空间后的完整键。
+  pub fn subscribe_session(
+    &self,
+    session_key: &str,
+  ) -> tokio::sync::broadcast::Receiver<ra_agent::events::AgentEvent> {
+    self.agent.subscribe_session(session_key)
+  }
+
   /// 发送一条用户文本并驱动完整回合。
   ///
   /// # Returns
@@ -759,6 +771,14 @@ impl Harness {
       .await
       .ok()?
       .compaction_stats()
+  }
+
+  /// 判断会话是否已有落盘记录（不创建会话）。
+  ///
+  /// 服务模式据此对不存在的会话键返回 404，避免 `session_messages`
+  /// 的 `get_or_create` 语义把跨用户探测变成空会话创建。
+  pub async fn session_exists(&self, key: &str) -> bool {
+    self.store.exists(key).await
   }
 
   /// 列出全部会话键（内存 ∪ 磁盘，已排序）。

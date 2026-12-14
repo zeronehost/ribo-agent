@@ -20,6 +20,7 @@ ra-provider = { workspace = true }
 ra-harness = { workspace = true }
 ra-tools = { workspace = true }
 ra-plugins = { workspace = true }
+ra-server = { workspace = true }
 clap = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

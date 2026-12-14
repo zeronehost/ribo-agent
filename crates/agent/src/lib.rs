@@ -27,6 +27,7 @@ pub mod agent_loop;
 pub mod emit;
 pub mod error;
 pub mod events;
+pub mod events_json;
 pub mod queue;
 pub mod session;
 pub mod traits;

@@ -13,9 +13,59 @@
 
 不带任何子命令时，直接进入 REPL（行为与旧版本完全一致）。
 
+## 长驻子命令
+
+### HTTP 服务 `serve`
+
+```bash
+ribo serve [--bind ADDR]
+```
+
+以 HTTP 服务模式启动，按 token 隔离多用户会话，详见[HTTP 服务模式](./server.md)。`--bind` 覆盖配置里的 `[server].bind`。未配置 token 时拒绝启动。
+
+## 无头子命令
+
+三种模式都不进 TUI，装配 Harness 后直接驱动，stdout 是程序可消费的协议通道，日志只写文件。三种模式共用 `--session`（会话键，默认 `default`）；同名会话续用，与 REPL 一致落盘。
+
+### 单次运行 `print` / `json`
+
+```bash
+ribo print "<prompt>" [--session KEY]   # stdout 只输出最终助手文本
+ribo json "<prompt>" [--session KEY]    # stdout 输出 NDJSON 事件流
+```
+
+`print` 成功时退出码 0，失败时非 0，错误摘要以 `code: message` 单行写 stderr。`json` 每行一个事件的 JSON 对象（`type` 字段为事件类型），末行是固定字段集的摘要：
+
+```json
+{"type":"run_end","ok":true,"session":"default","code":null}
+```
+
+`ok` 为 false 时 `code` 是错误码；消费方只依赖 `type` / `ok` / `session` / `code` 四个字段，后续追加字段不破坏兼容。
+
+### RPC 循环 `rpc`
+
+```bash
+ribo rpc [--session KEY]
+```
+
+stdin 逐行读 NDJSON 命令，stdout 逐行回 NDJSON 响应与事件。stdin 关闭后等当前运行收尾再退出（退出码 0）。请求对象：
+
+| 字段 | 类型 | 说明 |
+| :--- | :--- | :--- |
+| `type` | string | `prompt` / `abort` / `list_sessions` / `status` / `set_model` |
+| `id` | string | 客户端生成的关联 ID，所有响应与事件回带 |
+| `session` | string | 会话键，缺省用 `--session` |
+| `text` | string | `prompt` 的用户文本，不可为空 |
+| `parent_id` | string? | `prompt` 的分支父节点 ID |
+| `provider` / `model` | string | `set_model` 参数（当前版本未实现，回 `rpc.unsupported`） |
+
+响应对象：`{"type":"result","id":...,"ok":...,"code":...}`（`ok=true` 时省略 `code`）；`list_sessions` 额外带 `sessions` 数组，`status` 带 `provider` / `model` / `session`。运行期事件先原样流出（附加同一 `id`），再写最终 result。协议错误是 `{"type":"error","code":"rpc.unknown_command"|"rpc.bad_request","id":...}`。
+
+同一时刻至多一个 prompt 在跑；运行期收到新 prompt 回 `rpc.busy`，不排队。`abort` 调用会话取消，运行中的 prompt 以 `{"ok":false,"code":"provider.cancelled"}` 收尾，进程继续接受下一命令。当前版本不复用 REPL 的 TUI 渲染，也不做多路复用并发 prompt。
+
 ## 一次性子命令
 
-子命令在装配 REPL 之前执行，打印结果后退出。
+子命令在装配 REPL 之前执行，打印结果后退出（`serve` 除外，它长驻运行）。
 
 ### 凭证管理 `auth`
 

@@ -7,6 +7,7 @@ pub mod app;
 pub mod cli_commands;
 pub mod commands;
 pub mod config;
+pub mod headless;
 pub mod logging;
 pub mod render;
 pub mod replay_view;

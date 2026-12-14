@@ -56,6 +56,34 @@ pub enum SubCommand {
     #[arg(long)]
     live: bool,
   },
+  /// HTTP 服务模式：多用户隔离，按 token 分配会话命名空间
+  Serve {
+    /// 覆盖 `[server].bind` 的监听地址
+    #[arg(long, value_name = "ADDR")]
+    bind: Option<String>,
+  },
+  /// 无头单次运行：stdout 只输出最终助手文本，错误摘要走 stderr
+  Print {
+    /// 用户提示文本
+    prompt: String,
+    /// 会话键（默认 `default`）
+    #[arg(long, value_name = "KEY", default_value = "default")]
+    session: String,
+  },
+  /// 无头单次运行：stdout 输出 NDJSON 事件流，末行附 run_end 摘要
+  Json {
+    /// 用户提示文本
+    prompt: String,
+    /// 会话键（默认 `default`）
+    #[arg(long, value_name = "KEY", default_value = "default")]
+    session: String,
+  },
+  /// 无头 RPC：stdin 逐行读 NDJSON 命令，stdout 逐行回 NDJSON 响应与事件
+  Rpc {
+    /// 未显式指定 session 时使用的会话键
+    #[arg(long, value_name = "KEY", default_value = "default")]
+    session: String,
+  },
   /// 调试回放：只读回放历史 run，逐步推进停在工具调用边界
   Replay {
     /// 会话键
@@ -163,6 +191,17 @@ pub fn execute(
   global_dir: Option<&Path>,
 ) -> RiboResult<String> {
   match command {
+    // serve 与三种无头模式都需装配 Harness，由 main 异步入口拦截。
+    SubCommand::Serve { .. } => Err(cmd_error(
+      "serve.not_in_sync_path",
+      "serve must be started from the async entrypoint",
+    )),
+    SubCommand::Print { .. }
+    | SubCommand::Json { .. }
+    | SubCommand::Rpc { .. } => Err(cmd_error(
+      "headless.not_in_sync_path",
+      "headless modes must be started from the async entrypoint",
+    )),
     SubCommand::Auth { action } => {
       execute_auth(action, global_dir, config_path)
     }

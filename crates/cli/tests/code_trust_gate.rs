@@ -44,6 +44,7 @@ fn outcome(
       ..Default::default()
     },
     memory: Default::default(),
+    server: Default::default(),
     mode: ConfigMode::Mock,
     warnings: Vec::new(),
     origins: Default::default(),

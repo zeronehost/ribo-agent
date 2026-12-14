@@ -11,7 +11,7 @@ use tokio::sync::broadcast;
 
 use crate::{
   agent_loop::{run_agent_loop, run_agent_loop_continue},
-  emit::BroadcastEmitter,
+  emit::{BroadcastEmitter, DualEmitter, SessionEventHub},
   error::session_not_found,
   events::AgentEvent,
   traits::{Agent, AgentEmitter, SessionProvider, user_text_message},
@@ -25,6 +25,8 @@ pub struct BaseAgent {
   deps: LoopDeps,
   sessions: Arc<dyn SessionProvider>,
   emitter: BroadcastEmitter,
+  /// 会话级事件中心：服务模式按会话订阅隔离事件流。
+  session_events: SessionEventHub,
   /// 单回合最大迭代轮数（由配置注入，默认取 LoopConfig::DEFAULT_MAX_ITERATIONS）。
   max_iterations: usize,
   /// 软阈值 checkpoint 兜底；由装配层注入，`None` = 关闭（默认）。
@@ -41,6 +43,7 @@ impl BaseAgent {
       deps,
       sessions,
       emitter,
+      session_events: SessionEventHub::new(1024),
       max_iterations: LoopConfig::DEFAULT_MAX_ITERATIONS,
       checkpoint: None,
       budget: BudgetConfig::default(),
@@ -70,6 +73,17 @@ impl BaseAgent {
   pub fn with_budget(mut self, budget: BudgetConfig) -> Self {
     self.budget = budget;
     self
+  }
+
+  /// 订阅指定会话的事件流（broadcast 扇出，多订阅方各自持副本）。
+  ///
+  /// 与全局 [`subscribe`](Self::subscribe) 的区别：只投递该会话键的事件，
+  /// 供多用户服务模式隔离使用。首次订阅时 lazily 建通道。
+  pub fn subscribe_session(
+    &self,
+    session_key: &str,
+  ) -> broadcast::Receiver<AgentEvent> {
+    self.session_events.subscribe(session_key)
   }
 
   /// 读取会话用量快照（`/usage` 等展示入口）；会话不存在返回 `None`。
@@ -102,6 +116,12 @@ impl BaseAgent {
   ) -> RiboResult<Vec<Message>> {
     let session = self.sessions.get_or_create(session_key).await?;
 
+    // 会话键进归因（调用方未显式设置时）：工具钩子与审计按会话区分
+    let mut attribution = attribution;
+    if attribution.session_key.is_none() {
+      attribution.session_key = Some(session_key.to_string());
+    }
+
     let config = LoopConfig::for_session(&session)
       .with_attribution(attribution)
       .with_max_iterations(self.max_iterations)
@@ -111,7 +131,11 @@ impl BaseAgent {
       None => config,
     };
 
-    let emitter: Arc<dyn AgentEmitter> = Arc::new(self.emitter.clone());
+    let emitter: Arc<dyn AgentEmitter> = Arc::new(DualEmitter::new(
+      self.emitter.clone(),
+      self.session_events.clone(),
+      session_key,
+    ));
     let report =
       run_agent_loop(&self.deps, &session, msgs, &config, emitter).await?;
     Ok(report.new_messages)
@@ -134,6 +158,10 @@ impl BaseAgent {
       .get(session_key)
       .await
       .ok_or_else(|| session_not_found(session_key))?;
+    let mut attribution = attribution;
+    if attribution.session_key.is_none() {
+      attribution.session_key = Some(session_key.to_string());
+    }
     let config = LoopConfig::for_session(&session)
       .with_attribution(attribution)
       .with_max_iterations(self.max_iterations)
@@ -142,7 +170,11 @@ impl BaseAgent {
       Some(sink) => config.with_checkpoint(sink),
       None => config,
     };
-    let emitter: Arc<dyn AgentEmitter> = Arc::new(self.emitter.clone());
+    let emitter: Arc<dyn AgentEmitter> = Arc::new(DualEmitter::new(
+      self.emitter.clone(),
+      self.session_events.clone(),
+      session_key,
+    ));
     let report =
       run_agent_loop_continue(&self.deps, &session, &config, emitter).await?;
     Ok(report.new_messages)

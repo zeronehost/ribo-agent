@@ -30,6 +30,25 @@ impl Default for BudgetSchema {
   }
 }
 
+/// server 层：HTTP 服务模式的绑定地址与 token → 用户映射。
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct ServerSchema {
+  /// 监听地址（默认 `127.0.0.1:8080`）。
+  pub bind: String,
+  /// token → 用户标识；空表时 `serve` 拒绝启动。
+  pub tokens: HashMap<String, String>,
+}
+
+impl Default for ServerSchema {
+  fn default() -> Self {
+    Self {
+      bind: "127.0.0.1:8080".to_string(),
+      tokens: HashMap::new(),
+    }
+  }
+}
+
 /// global 层：全局域开关与目录。
 ///
 /// `enabled` 默认 `true`，但全局目录不存在时自动禁用（非致命，不主动创建）。
