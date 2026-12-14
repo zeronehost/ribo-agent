@@ -9,8 +9,11 @@
 //! - `build_http_client` / `DnsGuardResolver` / `ensure_addrs_allowed`：
 //!   进程级受限 HTTP 客户端（SSRF 三层）。
 //!
-//! 所有 guest 可控长度在**读取点先判后分配**
-//! （`StoreLimits` 只约束 guest 线性内存，管不到 host 堆上的 Vec）。
+//! 所有 guest 可控长度在 host function 入口处先检查上限再进入业务
+//! 处理（`StoreLimits` 只约束 guest 线性内存，管不到 host 堆上的 Vec）。
+//! 组件模型 canonical ABI 在 lift `String` / `List` 参数时已按 guest
+//! 线性内存中的长度完成 host 侧分配，入口检查无法避免该次分配；
+//! 分配规模由 guest 线性内存上限（`StoreLimits`）收敛。
 
 use std::sync::Arc;
 use std::sync::{
@@ -27,8 +30,8 @@ use crate::wasm::runtime::HostStateSnapshot;
 
 // guest 可控输入长度上限（DoS 边界）
 // 四条纪律：① 每个 guest 可控长度参数都必须有上限；② 上限判定必须在
-// host 侧；③ 先判后分配；④ 越界 → 类型化错误 variant → 业务级失败
-// （可回灌 LLM）。
+// host 侧入口处；③ 判定先于业务处理（lift 分配规模由 guest 线性内存
+// 上限收敛）；④ 越界 → 类型化错误 variant → 业务级失败（可回灌 LLM）。
 // storage 语义的 MAX_KEY_LEN / MAX_VALUE_LEN 定义在 storage.rs，
 // 本文件定义 HTTP / 日志相关常量。
 

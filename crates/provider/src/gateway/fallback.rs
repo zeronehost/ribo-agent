@@ -2,7 +2,7 @@
 //!
 //! 规则表达：一条规则 = `match`（精确二元组或 provider 级通配）→ `targets`
 //! （有序目标列表，元素两形态）。**按声明顺序，第一条 `match` 命中的规则
-//! 生效**——这是全部优先级规则（评审拍板：声明顺序优先，无"精确优先"魔法）。
+//! 生效**——优先级只由声明顺序决定，不做"精确匹配优先"的隐式排序。
 //!
 //! 旧的三级路由（explicit / same_provider / cross_provider 分离表达）已删除
 //!（原因：两套规则并存会引发优先级歧义）；`same_provider` 隐式链保留——它是
@@ -77,7 +77,7 @@ impl DegradeReason {
   }
 }
 
-/// 候选解析结果（评审结论：reason 结构化返回，不经由错误 context）。
+/// 候选解析结果：零候选原因以结构化 `reason` 返回，不经由错误 context。
 #[derive(Debug, Clone)]
 pub struct CandidatesResult {
   /// 有序候选列表（可能为空）。
@@ -154,7 +154,7 @@ impl RouteMap {
     let auth_failed = err.code() == AUTH_FAILED;
     let mut out: Vec<Candidate> = Vec::new();
 
-    // 1. 隐式同 provider 链（；AUTH_FAILED 时跳过）
+    // 1. 隐式同 provider 链（AUTH_FAILED 时跳过）
     if !auth_failed && let Some(chain) = self.same_provider.get(&primary.id) {
       for m in chain {
         if let Some(m) = catalog.model(&primary.provider, m) {

@@ -1,6 +1,6 @@
 # 审计与授权
 
-审计日志与临时 / 限时授权是两条配套的安全基座（排期第 19 项）：审计回答「发生过什么」，授权回答「哪些操作被预先放行」。它们也是 HITL 完整闭环（第 28 项）里 H4 临时授权与 H5 审计留痕的基座。
+审计日志与临时 / 限时授权是两条配套的安全基座：审计回答「发生过什么」，授权回答「哪些操作被预先放行」。
 
 ## 审计日志
 
@@ -22,12 +22,12 @@
 | kind | 来源 | subject | decision |
 |---|---|---|---|
 | `tool_call` | 观察事件（高危工具兜底） | 工具名 | `start` |
-| `hook_decision` | 第 16 项钩子审计通道 | 工具名 | `allow` / `deny` / `ask` / `patch` / `early_stop` / `grant_allow` 等 |
+| `hook_decision` | 钩子审计事件通道 | 工具名 | `allow` / `deny` / `ask` / `patch` / `early_stop` / `grant_allow` 等 |
 | `trust_change` | `ribo trust add/remove` | 项目路径 | `add` / `revoke` |
 | `plugin_load` | 装配期插件注册 | 插件 id | `loaded` / `failed` |
 | `grant_change` | `ribo grants add/revoke` | 工具名 | `add` / `revoke` |
 
-高危名单初版为 `fs.write` / `fs.edit`（53 号冻结）；钩子审计通道覆盖每次工具调用的决策（宿主注册钩子后生效），观察事件兜底保证高危工具在无钩子场景也有留痕。
+高危名单为 `fs.write` / `fs.edit`；钩子审计通道覆盖每次工具调用的决策（宿主注册钩子后生效），观察事件兜底保证高危工具在无钩子场景也有留痕。
 
 ### 脱敏
 
@@ -49,7 +49,7 @@ version = 1
 
 [[grants]]
 id = "g-1797219133612513000"
-tool = "fs.write"              # 精确工具名（谓词模式授权归 HITL H1）
+tool = "fs.write"              # 精确工具名（不做参数谓词模式授权）
 scope = "ttl"                  # oneshot | ttl
 expires_at = 1765300000        # 仅 ttl；Unix 秒
 session_key = "work"           # 仅 ttl；可选会话限定
@@ -64,11 +64,11 @@ note = "approved by alice"
 | `oneshot` | 命中一次即从记录中删除，第二次调用重新走审批 |
 | `ttl` | 每次评估比对当前时间与 `expires_at`，过期惰性失效（记录保留至 `grants list/revoke` 清理）；`session_key` 可选限定只在指定会话键生效 |
 
-`session` scope **推迟到 HITL 闭环（H4）交付**，CLI 传入报错并提示可选值。原因：授权添加在独立 CLI 进程、目标进程没有进程内添加入口，session 记录会被启动清理删掉，真实使用路径不存在。
+`session` scope **当前未提供**，CLI 传入报错并提示可选值。原因：授权添加在独立 CLI 进程、目标进程没有进程内添加入口，session 记录会被启动清理删掉，真实使用路径不存在。
 
 ### 评估语义
 
-授权评估是第 16 项钩子链的第一个内置钩子（`GrantHook`），装配层保证它注册在**链首**。顺序与语义契约（53 号冻结）：
+授权评估是钩子链的第一个内置钩子（`GrantHook`），装配层保证它注册在**链首**。顺序与语义契约：
 
 1. 命中（工具精确匹配 + 会话过滤 + 未过期）→ 消费（oneshot）→ 写 `grant_allow` 审计 → 改判 `Allow`；
 2. 改判后**按链继续传递，不短路后续 before 钩子**——用户钩子的显式 `Deny` / `Ask` 仍然优先（命中 grant 后用户钩子返回 Deny 则拒绝）；
@@ -89,9 +89,9 @@ ribo grants revoke g-1797219133612513000
 
 ## 不做的事
 
-- 不做审计查询 UI / 导出（只写 + `grants list`；查询等 H5 完整闭环）。
+- 不做审计查询 UI / 导出（只写 + `grants list`）。
 - 不做远程审计后端（OTel 链路在观察池）。
 - 不做审计文件轮转压缩（按天分文件即天然分割）。
-- 不做参数谓词模式授权（H1 能力，本项工具名精确匹配）。
+- 不做参数谓词模式授权（当前按工具名精确匹配）。
 - 不做跨进程 oneshot 互斥（无文件锁，见上文边界）。
-- 不提供审计关闭开关（验收即不可关闭）。
+- 不提供审计关闭开关（审计即不可关闭）。

@@ -4,14 +4,21 @@ use axum::http::{HeaderMap, StatusCode, header};
 
 use crate::{config::ServerConfig, error::codes};
 
-/// 常量时间 token 比较：逐字节异或累积，避免早退泄露前缀。
+/// 常量时间 token 比较：以期望 token 的长度为轮数逐字节异或累积，
+/// 长度差异并入比较结果——执行路径与提供方输入长度无关，
+/// 不泄露 token 的前缀与长度信息。
 fn token_matches(provided: &[u8], expected: &[u8]) -> bool {
-  if provided.len() != expected.len() {
-    return false;
-  }
-  let mut diff = 0u8;
-  for (a, b) in provided.iter().zip(expected.iter()) {
-    diff |= a ^ b;
+  // 长度差不早退：折算为固定差异位并入同一轮比较（usize 相等性
+  // 比较本身为常数时间，不构成旁路）
+  let mut diff = if provided.len() == expected.len() {
+    0u8
+  } else {
+    1
+  };
+  for (i, b) in expected.iter().enumerate() {
+    // 超出提供长度的字节按 0 参与，比较轮数恒为期望长度
+    let p = provided.get(i).copied().unwrap_or(0);
+    diff |= p ^ b;
   }
   diff == 0
 }

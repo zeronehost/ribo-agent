@@ -27,15 +27,15 @@ pub const AUDIT_CHANNEL_CAPACITY: usize = 64;
 /// - `Allow { args: Some }`：改参，manager 重新过 schema 校验后，
 ///   **下一个 before 钩子看到改后参数**（链上最新状态）；
 /// - `Deny`：拒绝执行，`reason` 进 `is_error` 结果回灌 LLM；
-/// - `Ask`：转人工审批。P2 阶段按 fail-closed 拒绝处理（审计留痕），
-///   H3 接真审批通道时改写实现，trait 签名不变。
+/// - `Ask`：转人工审批。当前按 fail-closed 拒绝处理（审计留痕），
+///   接入真审批通道时只需改写实现，trait 签名不变。
 #[derive(Debug, Clone)]
 pub enum BeforeDecision {
   /// 放行；`Some` 为改参（重新过 schema 校验，失败按 Deny 处理）。
   Allow { args: Option<Value> },
   /// 拒绝执行；reason 回灌。
   Deny { reason: String },
-  /// 转人工审批（P2 按 Deny 收敛）。
+  /// 转人工审批（按 Deny 收敛）。
   Ask,
 }
 
@@ -57,7 +57,7 @@ pub enum AfterDecision {
   EarlyStop { reason: String },
 }
 
-/// 审计事件：钩子决策留痕，供第 19 项审计日志消费。
+/// 审计事件：钩子决策留痕，供宿主审计日志消费。
 ///
 /// 参数只带**键名摘要**（不含值），敏感数据不入审计通道。
 #[derive(Debug, Clone)]

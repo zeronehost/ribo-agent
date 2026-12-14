@@ -14,6 +14,15 @@
 - **审计日志 + 临时 / 限时授权**（第 19 项）：两条线一起交付，是 HITL 第二段（H4 临时授权 / H5 审计留痕）的基座。审计线：新增 `crates/cli/src/audit.rs`——审计记录落 `<global 根>/audit/audit-YYYYMMDD.jsonl`（append-only、按天分文件），写入收敛到单个后台写线程、每行一次 `write_all`（配合 4 KB 单行上限，超长先逐键替换值再整段降级），**不走 tracing**（任何日志配置关不掉，验收红线，无关闭开关）；写失败不中断主流程，失败计数经 `AuditLogger::write_failures` 供长驻进程自检。事件源四路：第 16 项钩子审计通道（`take_audit_events` 排空任务落 `hook_decision`）、观察事件高危兜底（`fs.write` / `fs.edit` 的 `tool_call` 记录，53 号冻结不再追加）、`trust add/remove`（`trust_change`）、插件注册成败（`plugin_load`，失败先留痕再中止装配）。脱敏：键名含 `password` / `token` / `secret` / `api_key` / `credential`（归一后）→ `<redacted>` 不做哈希（低熵值防字典还原）；非敏感字符串 → `<hash:8位>`（sha256 前 8 位，确定性、供同参比对）；其余类型标签；嵌套递归一层。授权线：新增 `crates/cli/src/config/grants.rs`——`grants.toml`（独立文件，toml_edit 范式保留注释、原子保存），scope 枚举冻结为 `oneshot` / `ttl`（`session` 推迟 H4：目标进程无进程内授权添加入口，真实使用路径不存在）；`GrantHook` 注册在钩子链**最前**（装配层保证，53 号顺序契约），命中（工具精确匹配 + 会话过滤 + 未过期）消费 oneshot 后写 `grant_allow` 审计并改判 `Allow`，**按链继续传递不短路**——用户钩子的显式 `Deny` / `Ask` 仍然优先；每次评估重读文件（跨进程添加 / 撤销即时可见）；oneshot 读-判-删进程内互斥（跨进程无文件锁，双命中窗口边界写进文档）。CLI：`ribo grants add <tool> [--scope ...] [--ttl-secs N] [--session KEY] [--note ...]` / `list` / `revoke`（scope 校验含 session 冻结提示与 ttl 参数约束），授权动作写 `grant_change` 审计。审计与授权随 Global 域生效（目录来源与日志根目录一致），`ribo doctor` 新增审计节（目录可用性、既有文件数、授权条数；写失败计数是进程内状态，doctor 只报静态可用性）。测试 23 个新增：审计红线（无 tracing 订阅仍落盘）、脱敏 / 哈希可区分、4 KB 截断、oneshot 二次拒绝与并发至多一命中、ttl 过期 / 会话过滤、revoke 生效、grant 不短路用户 Deny（manager 链集成）、grants add/list/revoke 全链路与审计互留痕、scope 校验。`docs/src/audit-grants.md` 新增审计与授权页（记录结构、脱敏表、边界标注：审计不可关、本地文件系统、跨进程 oneshot 双命中窗口）。
 - **ra-server OpenAPI 集成与模块拆分**：`ra-server` 集成 utoipa（编译期从 handler 注解生成 OpenAPI 3.1 规格），新增两个公开路由：`GET /api-docs/openapi.json` 输出全量规格（端点、请求体 schema、错误码），`GET /docs` 提供基于 Scalar 的 API 参考页（渲染器走公共 CDN，离线环境直接消费 JSON）。规格端点只描述 API 形态不含用户数据，会话数据端点鉴权不变；宿主内嵌可用 `ra_server::ApiDoc::openapi()` 自行导出。`server/src/lib.rs`（657 行单文件）按职责拆为 `config` / `auth` / `validation` / `error` / `payload` / `handlers` / `sse` / `routes` / `openapi` 九个模块，`lib.rs` 只留模块声明与出口，行为不变（对外 API `ServerConfig` / `ServerState` / `server_state` / `router` / `serve` 原样保留）。`docs/src/server.md` 新增「OpenAPI 规格」章节并补齐 `/model` 端点行。
 
+### 修复（Fixed）
+
+- **SSRF 防线补 IPv4-mapped IPv6 盲区（安全修复）**：插件 ACL 的 IPv6 保留段判定现对 `::ffff:0:0/96` 形式先归一化为 IPv4 再复检，堵住「白名单域名 AAAA 记录解析到 mapped 私网地址（如 `::ffff:169.254.169.254` 云元数据端点）直连内网」的旁路；URL 字面 host 与 DNS 解析复检两条路径同时生效。
+- **SSE 流式解析增加尺寸硬上限（安全修复）**：行缓冲 1 MiB / 单帧 data 4 MiB，恶意或故障 provider 持续发送无换行字节不再无界占用客户端内存，超限以 `INVALID_RESPONSE` 终结流；行扫描改为游标增量 + 均摊压缩，长流下由 O(n²) 降为 O(n)。
+- **Bearer token 比较不再泄露长度（安全修复）**：服务模式 token 比较轮数固定为期望 token 长度、长度差异并入比较结果，执行路径与请求携带的输入长度无关。
+- **配置模型 ID 启动期校验**：`routing.default`、`[[providers]].models.id`、降级规则与压缩摘要模型中的空 / 纯空白模型名在装配期即报 `config.invalid_model_id`（消息含字段路径），不再以进程 panic 暴露；模型名按提供方语义不收窄字符集。
+- **慢消费者断开语义修正**：SSE 会话流连续 lag 计数在正常消费事件时复位，长会话偶发慢消费不再被历史累计误杀断开。
+- **插件签名校验关闭时输出显著警告**：`[plugins]` 启用但 `require_signature = false` 时装配期输出警告日志提示 wasm 与 manifest 未受来源校验保护（默认值保持不变，兼容既有配置）。
+
 ## \[0.0.10] — 2026-12-11
 
 ### 新增（Added）

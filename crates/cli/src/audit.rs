@@ -1,8 +1,8 @@
 //! 审计日志：append-only JSONL，独立于 `tracing`。
 //!
-//! 审计是**留痕基座**（排期第 19 项）：记录工具调用、钩子决策、信任
+//! 审计是**留痕基座**：记录工具调用、钩子决策、信任
 //! 变更、插件加载与授权变更。与普通日志的根本区别——写入不经
-//! `tracing`，任何日志级别 / 过滤配置都关不掉（验收红线）。
+//! `tracing`，任何日志级别 / 过滤配置都关不掉。
 //!
 //! 存储形态：`<global 根>/audit/audit-YYYYMMDD.jsonl`，按天分文件。
 //! 写入收敛到单个后台线程（`std::sync::mpsc` 接收），文件句柄单写者；
@@ -33,7 +33,7 @@ pub const AUDIT_LINE_LIMIT: usize = 4096;
 /// 审计目录名（`<global 根>/audit`）。
 pub const AUDIT_DIR_NAME: &str = "audit";
 
-/// 审计记录类型。枚举一次列全（53 号设计），实现不得自行增删。
+/// 审计记录类型。枚举一次列全，实现不得自行增删。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AuditKind {
@@ -43,7 +43,7 @@ pub enum AuditKind {
   TrustChange,
   /// 插件注册成功 / 失败。
   PluginLoad,
-  /// 钩子决策（第 16 项审计事件通道）与授权改判（`grant_allow`）。
+  /// 钩子决策（钩子审计事件通道）与授权改判（`grant_allow`）。
   HookDecision,
   /// 授权添加 / 撤销（`grants add/revoke`）。
   GrantChange,
@@ -71,7 +71,7 @@ pub struct AuditRecord {
   pub reason: Option<String>,
   /// 参数摘要：键名 → 脱敏标签（见模块文档）；非参数记录为 `None`。
   pub args_digest: Option<serde_json::Value>,
-  /// 外部请求标识（H7 审批关联时启用，当前为 `None`）。
+  /// 外部请求标识（预留给审批关联，当前为 `None`）。
   pub request_id: Option<String>,
 }
 
@@ -96,7 +96,7 @@ impl AuditRecord {
     }
   }
 
-  /// 从第 16 项钩子审计事件构造记录（`hook_decision`）。
+  /// 从钩子审计事件构造记录（`hook_decision`）。
   ///
   /// `HookAuditEvent` 只携带参数键名摘要（不含值），此处原样入
   /// `args_digest`（字符串数组形态）；工具调用的脱敏值摘要由

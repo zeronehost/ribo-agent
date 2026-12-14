@@ -316,7 +316,7 @@ mod tests {
     assert_eq!(message.model, "m1");
   }
 
-  /// 场景：错误构造器写入 provider / model 元信息槽位（对应审查报告 R8）。
+  /// 场景：错误构造器写入 provider / model 元信息槽位。
   ///
   /// 预期：`pre_stream` 生成的错误自带两个 context 键，`from_result`
   /// 可直接读取；适配器可用真实值覆盖。

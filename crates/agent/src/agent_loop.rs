@@ -66,7 +66,8 @@ struct ExecutedToolBatch {
   terminated: bool,
 }
 
-/// 由一批输入消息驱动一次完整运行（pi-rust `run_agent_loop` 同构）。
+/// 由一批输入消息驱动一次完整运行：流式请求 → 工具批执行 → follow-up，
+/// 直至终止条件满足或被取消。
 ///
 /// `input` 为空时按续跑语义校验转录（非空且最后一条不是助手消息），
 /// 等价 [`run_agent_loop_continue`]。
@@ -248,7 +249,7 @@ pub async fn run_agent_loop(
     }
   }
 }
-/// 无新 prompt 续跑（pi-rust `run_agent_loop_continue` 同构）。
+/// 无新 prompt 续跑：沿用会话当前转录继续推进循环。
 ///
 /// 前置校验与错误语义同 [`run_agent_loop`]（等价于 `input` 为空的调用）。
 pub async fn run_agent_loop_continue(
@@ -601,7 +602,7 @@ async fn run_loop(
 
       // 终止判定 B：先排水 steering 再查取消
       // 保证阻塞工具执行期间排队的消息进入本次转录，而非滞留队列；
-      // 下一次流调用观察到取消信号后产出 Aborted 终端消息（pi-rust 同序）
+      // 下一次流调用观察到取消信号后产出 Aborted 终端消息
       enter_and_emit(
         &mut tracker,
         TurnPhase::CheckingCancellation,
@@ -2875,7 +2876,7 @@ mod tests {
     );
   }
 
-  // 场景：二期诊断随 LoopReport 返回（工具轮，2 次 LLM 调用）。
+  // 场景：工具轮的回合诊断随 LoopReport 返回（工具轮，2 次 LLM 调用）。
   // 预期：turn 为 Some；totals 为运行级总计（工具 1 次、流事件 2×2），
   // history 首条 from=None，metrics 含正的 LLM 耗时且 total 与 elapsed 一致。
   #[tokio::test]
@@ -2891,7 +2892,7 @@ mod tests {
     assert_eq!(report.outcome, LoopOutcome::Completed);
 
     let finish = report.turn.expect("Ok 路径应携带回合诊断");
-    // 运行级总计：跨轮求和（一期日志中末轮无工具显示 0 的问题在此闭合）
+    // 运行级总计：跨轮求和（末轮无工具时不为 0，保证每轮工具数可追溯）
     assert_eq!(finish.totals.tool_calls_total, 1);
     assert_eq!(finish.totals.tool_calls_completed, 1);
     assert_eq!(finish.totals.tool_calls_failed, 0);

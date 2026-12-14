@@ -18,7 +18,7 @@ pub struct MessageBody {
   pub parent_id: Option<String>,
 }
 
-/// 模型切换请求体（第 17 项）：provider 必填（服务端不替客户端
+/// 模型切换请求体：provider 必填（服务端不替客户端
 /// 猜默认 provider，避免跨配置歧义）。字段取 `Option` 以便在
 /// handler 内统一回 400 + `validation.invalid_request`（axum 的
 /// `Json` 提取器对缺字段默认回 422，错误 envelope 形态会不一致）。

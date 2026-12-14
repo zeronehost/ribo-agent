@@ -112,7 +112,7 @@ fn rpc_protocol_handles_bad_json_unknown_and_eof() {
   assert!(listed["sessions"].is_array());
 }
 
-/// 场景：rpc 运行期再发 prompt → rpc.busy；set_model 走真实现（第 17 项）。
+/// 场景：rpc 运行期再发 prompt → rpc.busy；set_model 走真实现。
 /// 预期：空 prompt 回 bad_request；合法双元组切换 ok=true 并回带
 /// `model`；不可达模型回 `agent.model_not_found`。mock 模式可达集
 /// 只含 mock/mock-model。

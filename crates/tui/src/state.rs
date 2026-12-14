@@ -228,7 +228,7 @@ pub enum TurnState {
   Running { key: String, handle: TurnHandle },
 }
 
-/// 对话区粘底滚动状态机（pi-tui ScrollViewState 语义移植）。
+/// 对话区粘底滚动状态机：用户上滚脱离粘底，滚到底部后自动恢复跟随新消息。
 ///
 /// `line_cache` 为「气泡 id → (上次计算宽度, 折行行数)」缓存：Resize 时
 /// 仅宽度变化的气泡才重算。

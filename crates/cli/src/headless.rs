@@ -435,7 +435,7 @@ async fn handle_line(
       LineOutcome::Continue
     }
     "set_model" => {
-      // 第 17 项：会话内运行时切模型。provider 省略时沿用装配默认。
+      // 会话内运行时切模型。provider 省略时沿用装配默认。
       // 错误码原样回带（agent.model_not_found / agent.session_busy /
       // store.*），运行中切换由 Harness 的运行态门禁拒绝。
       let Some(model) = request

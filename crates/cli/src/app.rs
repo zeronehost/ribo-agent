@@ -83,7 +83,7 @@ impl<S: LineSource + Send + 'static> Repl<S> {
   /// # Errors
   ///
   /// 当前实现始终返回 `Ok`；保留 `RiboResult` 签名与装配/落盘错误
-  /// 上浮路径对齐（后续阶段扩展）。
+  /// 上浮路径对齐。
   pub async fn run(mut self) -> RiboResult<()> {
     banner(&self.session);
     loop {
@@ -380,7 +380,7 @@ impl<S: LineSource + Send + 'static> Repl<S> {
     }
   }
 
-  /// `/model [provider/]model`：查看或切换会话模型（第 17 项）。
+  /// `/model [provider/]model`：查看或切换会话模型。
   ///
   /// 无参显示当前生效模型与来源（会话 override 或 routing.default）；
   /// 带参切换——provider 省略时沿用装配默认 provider。切换走

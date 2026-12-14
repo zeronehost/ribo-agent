@@ -145,7 +145,7 @@ pub struct Harness {
   compactor: Option<Arc<Compactor>>,
   /// 分支摘要使用的摘要模型；`None` 时回滚不调 LLM，直接占位文本。
   branch_summary_model: Option<ra_provider::ids::ModelId>,
-  /// 可达模型集快照（第 17 项）：装配层从注册表汇总的
+  /// 可达模型集快照：装配层从注册表汇总的
   /// `(provider, model)` 二元组，供 `set_session_model` 校验。
   /// 空集 = 未配置（跳过快照校验，模型是否真实可用在请求期仍由
   /// Gateway 目录兜底返回 `provider.model_not_found`）。
@@ -242,13 +242,13 @@ impl Harness {
   /// 注入可达模型集快照（builder 风格，消费并返回自身）。
   ///
   /// 由装配层在构造时从注册表汇总传入（Gateway 不提供运行期查询
-  /// 接口——50 号设计的定死口径）。空集 = 未配置，跳过快照校验。
+  /// 接口）。空集 = 未配置，跳过快照校验。
   pub fn with_reachable_models(mut self, models: HashSet<ModelRef>) -> Self {
     self.reachable_models = models;
     self
   }
 
-  /// 会话内运行时切换模型（第 17 项）。
+  /// 会话内运行时切换模型。
   ///
   /// 校验链：`(provider, model)` 先过可达模型集快照（未配置则跳过，
   /// 解析失败的输入直接按 `agent.model_not_found` 拒绝），再过运行态
@@ -283,20 +283,32 @@ impl Harness {
     if !self.reachable_models.is_empty()
       && !self.reachable_models.contains(&(pid.clone(), mid.clone()))
     {
+      tracing::debug!(
+        session_key = %key,
+        provider = %provider,
+        model = %model,
+        "model switch rejected: model not reachable"
+      );
       return Err(model_not_found(provider, model));
     }
 
     let session = self.provider.get_or_create(key).await?;
     if session.is_running() {
+      tracing::debug!(
+        session_key = %key,
+        provider = %provider,
+        model = %model,
+        "model switch rejected: session is running"
+      );
       return Err(session_busy(key));
     }
     let guard = session.run_lock.try_lock().map_err(|_| session_busy(key))?;
     session.set_model_override(Some((pid.clone(), mid.clone())));
 
-    let display = format!("{pid}/{mid}");
+    let model_label = format!("{pid}/{mid}");
     let body = format!(
       "<model-switched>\n\
-       System-generated notice. Model temporarily switched to {display} \
+       System-generated notice. Model temporarily switched to {model_label} \
        for this session; it reverts to the configured default model on \
        restart. This is not a new user instruction.\n\
        </model-switched>"
@@ -317,7 +329,12 @@ impl Harness {
       .await?;
     session.append_messages(std::slice::from_ref(&label));
     drop(guard);
-    Ok(display)
+    tracing::info!(
+      session_key = %key,
+      model = %model_label,
+      "session model switched; takes effect from next run"
+    );
+    Ok(model_label)
   }
 
   /// 读取会话当前的模型 override（`None` = 未切换，走装配默认）。

@@ -49,7 +49,7 @@ pub struct Session {
   /// 挂会话而非循环，使多轮工具调用与多次 prompt 共享同一份总量；
   /// `Arc` 供 `LoopConfig` 与展示端（Harness）只读访问。
   usage: Arc<UsageLedger>,
-  /// 会话级模型 override（第 17 项，内存态，不入 JSONL）。
+  /// 会话级模型 override（内存态，不入 JSONL）。
   /// `Some((provider, model))` 时本回合请求走该模型；重启后随会话
   /// 内存态一起消失，回落 `routing.default`——临时语义由落盘的
   /// `<model-switched>` 标签消息自行说明。

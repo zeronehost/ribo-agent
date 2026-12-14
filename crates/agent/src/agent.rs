@@ -88,11 +88,11 @@ impl BaseAgent {
 
   /// 按会话模型 override 解析本回合生效的 [`LoopDeps`]。
   ///
-  /// 先决口径（50 号设计的确认结论）：`BaseAgent.deps` 是运行期
-  /// 一次性构建（构造时注入、prompt 时直传引用），不存在每回合
-  /// 重建点，因此走「每回合克隆并修补 `model` 字段」路径：override
-  /// 存在时以 `deps.clone()` 起底、替换模型，否则原样复用。
-  /// provider 维度由 Gateway 目录按模型解析，override 只改 `ModelId`。
+  /// `BaseAgent.deps` 是运行期一次性构建（构造时注入、prompt 时
+  /// 直传引用），不存在每回合重建点，因此这里走「每回合克隆并修补
+  /// `model` 字段」路径：override 存在时以 `deps.clone()` 起底、替换
+  /// 模型，否则原样复用。provider 维度由 Gateway 目录按模型解析，
+  /// override 只改 `ModelId`。
   fn effective_deps(&self, session: &crate::session::Session) -> LoopDeps {
     match session.model_override() {
       Some((_, model)) => {
@@ -548,7 +548,7 @@ mod tests {
     assert!(!trait_object.has_active_tasks("missing").await);
   }
 
-  // 场景：effective_deps 按会话 override 解析本回合模型（第 17 项）。
+  // 场景：effective_deps 按会话 override 解析本回合模型。
   // 预期：无 override 时 model 保持装配默认 mock-model；写入
   // override 后 model 被替换为新值，gateway / tools 字段不变。
   #[test]

@@ -1,4 +1,4 @@
-//! 自定义 provider 示例（第 17 项）：演示宿主如何实现
+//! 自定义 provider 示例：演示宿主如何实现
 //! [`Provider`](crate::traits::Provider) 并注册进 Gateway。
 //!
 //! 协议是自造的「行式 mock 流」：一次请求回放预置的文本块序列，
@@ -10,7 +10,7 @@
 //! 注册路径：SDK 入口调用
 //! `ra_cli::config::assemble::assemble_with_extensions`，把本类型
 //! 的 `Arc` 实例传入——注册发生在装配层，Gateway 是唯一持有者，
-//! Agent 只见 Gateway（D2 边界）。
+//! Agent 只见 Gateway。
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};

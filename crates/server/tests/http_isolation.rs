@@ -93,7 +93,7 @@ fn build_state(caller: &str) -> ServerState {
     context_provider: Arc::new(PassthroughContextProvider::default()),
   };
   let agent = BaseAgent::new(deps, provider.clone());
-  // 可达模型集快照（第 17 项）：set_model 端点的校验依据
+  // 可达模型集快照：set_model 端点的校验依据
   let reachable = std::collections::HashSet::from([(
     ProviderId::parse("mock").expect("mock 提供方 ID 合法"),
     ModelId::parse("mock-model").expect("mock 模型 ID 合法"),
@@ -265,7 +265,7 @@ async fn missing_or_invalid_token_rejected() {
   handle.abort();
 }
 
-/// 场景：POST /v1/sessions/{key}/model 会话内切模型（第 17 项）。
+/// 场景：POST /v1/sessions/{key}/model 会话内切模型。
 /// 预期：合法双元组 200（temporary=true）；不可达模型 400
 /// validation.model_not_found；缺 provider 400 invalid_request；
 /// 切换后消息回合正常收敛。

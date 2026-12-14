@@ -1,22 +1,22 @@
-//! 临时 / 限时工具授权 `grants.toml` 的读写与评估钩子（第 19 项）。
+//! 临时 / 限时工具授权 `grants.toml` 的读写与评估钩子。
 //!
-//! 授权是 HITL 第二段 H4 的基座：把某工具的默认审批要求降为放行。
+//! 授权把某工具的默认审批要求降为放行，供宿主按需调用。
 //! 存储沿用 [`super::trust`] 的读写范式（toml_edit 保留注释、原子
 //! 保存），但**独立文件** `grants.toml`，不污染项目代码信任语义。
 //!
-//! scope 枚举（53 号设计冻结，`session` 推迟至 H4 不在本项）：
+//! scope 枚举当前提供两种（`session` 尚未提供）：
 //! - `oneshot`：命中一次即删除，第二次调用重新走审批；
 //! - `ttl`：到期惰性失效，`session_key` 可选限定会话维度命中。
 //!
-//! 评估点：第 16 项钩子链**最前**（装配层保证注册顺序）。命中改判
+//! 评估点：钩子链**最前**（装配层保证注册顺序）。命中改判
 //! `Allow` 后**按链继续传递，不短路后续 before 钩子**——grant 的语义
 //! 是把默认审批要求降为 Allow，用户钩子的显式 `Deny` / `Ask` 仍然
 //! 优先。`GrantHook` 每次评估重读文件：跨进程（REPL / server 与
 //! `ribo grants` CLI 并存）的添加与撤销即时可见。
 //!
-//! 已知边界（文档同步标注）：oneshot 的读-判-删只在**进程内**互斥
+//! 已知边界：oneshot 的读-判-删只在**进程内**互斥
 //! （[`GrantHook`] 内部锁）；跨进程不做文件锁，REPL 与 server 并存时
-//! 同一 oneshot grant 存在双命中窗口——P2 场景单进程为主，窗口接受。
+//! 同一 oneshot grant 存在双命中窗口，当前接受。
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -41,7 +41,7 @@ fn grants_error(code: &'static str, message: impl Into<String>) -> RiboError {
   RiboError::new(DOMAIN, code, message)
 }
 
-/// 授权范围（53 号冻结：P2 只有 `oneshot` / `ttl`，`session` 推迟 H4）。
+/// 授权范围（当前只有 `oneshot` / `ttl`，`session` 尚未提供）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GrantScope {
   /// 一次性：命中即消费。
@@ -72,7 +72,7 @@ impl GrantScope {
 pub struct Grant {
   /// 授权 id（`g-<时间十六进制>`，创建时分配）。
   pub id: String,
-  /// 精确工具名（谓词模式授权归 H1，本项不做）。
+  /// 精确工具名（不做参数谓词模式授权）。
   pub tool: String,
   /// 范围。
   pub scope: GrantScope,

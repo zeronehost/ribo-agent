@@ -18,7 +18,7 @@ adapter = "openai-chat"
 base_url = "https://your-endpoint.example.com"
 api_key = "$OPENAI_API_KEY"
 
-# 兼容开关（可选，43 号）：内网网关不认 stream_options / strict /
+# 兼容开关（可选）：内网网关不认 stream_options / strict /
 # 非标准输出上限字段名时逐项关闭；缺省 = 现行为，旧配置不用改。
 # [providers.compat]
 # supports_usage_in_streaming = false   # 网关不认 stream_options 时关闭

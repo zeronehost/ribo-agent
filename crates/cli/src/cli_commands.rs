@@ -38,7 +38,7 @@ pub enum SubCommand {
     #[command(subcommand)]
     action: TrustAction,
   },
-  /// 工具授权：`grants add|list|revoke`（临时 / 限时授权，第 19 项）
+  /// 工具授权：`grants add|list|revoke`（临时 / 限时授权）
   Grants {
     #[command(subcommand)]
     action: GrantsAction,
@@ -156,7 +156,7 @@ pub enum TrustAction {
 pub enum GrantsAction {
   /// 添加工具授权（默认 oneshot；授权动作本身写审计）
   Add {
-    /// 精确工具名（如 fs.write；谓词模式授权归 H1，暂不支持）
+    /// 精确工具名（如 fs.write；不做参数谓词模式授权）
     tool: String,
     /// 范围：oneshot（默认，命中一次即失效）| ttl（限时）
     #[arg(long, value_name = "SCOPE")]
@@ -427,7 +427,7 @@ fn audit_global_action(root: &Path, write: impl FnOnce(&AuditLogger)) {
   // Drop 排空写线程。
 }
 
-/// grants 子命令：工具授权管理（第 19 项，H4 基座）。
+/// grants 子命令：工具授权管理（临时 / 限时授权的 CLI 入口）。
 fn execute_grants(
   action: &GrantsAction,
   global_dir: Option<&Path>,
@@ -443,14 +443,14 @@ fn execute_grants(
       session,
       note,
     } => {
-      // scope 校验（53 号冻结：session 推迟 H4，不提供）。
+      // scope 校验：当前提供 oneshot / ttl 两种，session 尚未提供。
       let scope = match scope.as_deref().unwrap_or("oneshot") {
         "oneshot" => GrantScope::Oneshot,
         "ttl" => GrantScope::Ttl,
         "session" => {
           return Err(cmd_error(
             "grants_invalid_scope",
-            "scope `session` 推迟到 HITL 闭环（H4）交付；可选值：oneshot | ttl",
+            "scope `session` 暂未提供；可选值：oneshot | ttl",
           ));
         }
         other => {
@@ -1240,7 +1240,7 @@ fn check_skills(report: &mut DoctorReport, outcome: &LoadOutcome) {
   }
 }
 
-/// 静态检查 9：审计目录可用性（第 19 项）。
+/// 静态检查 9：审计目录可用性。
 ///
 /// 审计不可被日志配置关闭（无开关），doctor 只报告落点状态：
 /// Global 域未启用 → SKIP（审计与授权均未启用）；目录可创建 →

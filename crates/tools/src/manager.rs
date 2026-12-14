@@ -122,7 +122,8 @@ pub struct ToolManager {
   hooks: RwLock<Vec<Arc<dyn ToolHook>>>,
   /// 每钩子每相位执行预算。
   hook_timeout: Duration,
-  /// 钩子审计事件通道（第 19 项消费；无订阅端时事件丢弃）。
+  /// 钩子审计事件通道（宿主经 [`ToolManager::take_audit_events`]
+  /// 消费；无订阅端时事件丢弃）。
   audit_tx: mpsc::Sender<HookAuditEvent>,
   /// 审计通道接收端（一次性取走）。
   audit_rx: Mutex<Option<mpsc::Receiver<HookAuditEvent>>>,
@@ -176,7 +177,7 @@ impl ToolManager {
 
   /// 取走钩子审计事件接收端（一次性；再次调用返回 `None`）。
   ///
-  /// 第 19 项审计日志在装配期调用一次并独占消费；不取走时事件
+  /// 供宿主审计日志在装配期调用一次并独占消费；不取走时事件
   /// 在发送端丢弃（有界队列 + `try_send`，绝不阻塞执行链）。
   pub fn take_audit_events(&self) -> Option<mpsc::Receiver<HookAuditEvent>> {
     self.audit_rx.lock().expect("audit lock poisoned").take()
@@ -504,7 +505,7 @@ impl ToolManager {
           return Err(denied(name, reason));
         }
         HookOutcome::Done(BeforeDecision::Ask) => {
-          // P2 fail-closed：审批通道未接入，按拒绝处理（H3 改写此分支）
+          // fail-closed：审批通道未接入，按拒绝处理
           let reason = "approval requested (ask) but no interactive channel; denied (fail-closed)".to_string();
           self.emit_audit(
             call,
@@ -1600,7 +1601,7 @@ mod tests {
   enum HookAction {
     /// before：拒绝。
     Deny(String),
-    /// before：转人工（P2 按拒绝收敛）。
+    /// before：转人工（按拒绝收敛）。
     Ask,
     /// before：改参。
     ModifyArgs(serde_json::Value),
@@ -2049,7 +2050,7 @@ mod tests {
     assert_eq!(event.decision, "hook_timeout");
   }
 
-  // 场景：Ask 在 P2 按 fail-closed 拒绝并留审计事件。
+  // 场景：Ask 在无审批通道时按 fail-closed 拒绝并留审计事件。
   #[tokio::test]
   async fn ask_fails_closed_in_p2() {
     let (manager, executed) = counting_manager(false);
@@ -2060,7 +2061,7 @@ mod tests {
     let err = manager
       .execute(&call("counting", json!({})), &ToolContext::detached())
       .await
-      .expect_err("ask must be denied in P2");
+      .expect_err("ask must be denied without interactive channel");
     assert_eq!(err.code(), DENIED);
     assert!(err.message().contains("fail-closed"));
     assert!(executed.lock().expect("counter").is_empty());

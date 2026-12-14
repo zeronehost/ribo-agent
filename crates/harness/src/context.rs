@@ -1,7 +1,7 @@
 //! 上下文构建边界的 Harness 实现：system prompt + skills + 压缩。
 //!
 //! 深度集成 [`SystemPromptBuilder`] 与技能集合：
-//! 装配期一次性加载技能（v1 无热更新），
+//! 装配期一次性加载技能（无热更新），
 //! 每次构建时以「模板 → 环境 → 技能清单 → 自定义段 → 会话摘要」
 //! 组装系统提示，摘要来自压缩产出。
 //!
@@ -46,7 +46,7 @@ pub struct HarnessContext {
   prompt: SystemPromptBuilder,
   /// 可选压缩器（`None` 表示跳过压缩阶段）。
   compactor: Option<Arc<Compactor>>,
-  /// 装配期一次性加载的技能集合（v1 无热更新）。
+  /// 装配期一次性加载的技能集合（无热更新）。
   skills: Vec<Skill>,
   /// 唯一配置入口：压缩 + env 注入开关。
   config: ContextConfig,

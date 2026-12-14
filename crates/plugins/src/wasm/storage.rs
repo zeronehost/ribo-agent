@@ -20,9 +20,9 @@ use crate::config::PluginRuntimeConfig;
 
 // DoS 边界：单条 key / value 长度上限
 // `StoreLimits` 只约束 guest 线性内存，**不约束 host 堆上的 Vec 分配**——
-// 恶意 guest 传巨大 len 即可在不触碰沙箱的前提下打爆 host。长度判定
-// 必须在读取点（`read_guest_bytes_limited`，第一道）先做；本模块的检查
-// 是**第二道防线**，覆盖非 host function 路径。
+// 恶意 guest 传巨大 len 即可在不触碰沙箱的前提下打爆 host。组件模型的
+// lift 阶段已完成 host 侧分配，本模块的入口检查是唯一防线：
+// 越界调用在进入业务处理前即被拒绝，分配规模由 guest 线性内存上限收敛。
 
 /// key 长度上限（字节）。
 pub const MAX_KEY_LEN: usize = 256;

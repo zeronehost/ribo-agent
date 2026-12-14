@@ -265,7 +265,7 @@ pub(crate) async fn stop_session(
   Json(serde_json::json!({ "stopped": stopped })).into_response()
 }
 
-/// POST /v1/sessions/{key}/model：会话内运行时切换模型（第 17 项）。
+/// POST /v1/sessions/{key}/model：会话内运行时切换模型。
 ///
 /// 切换为临时语义：只影响本会话后续回合，服务进程重启后回落
 /// 装配默认。可达模型集校验与运行中拒绝由 Harness 承担

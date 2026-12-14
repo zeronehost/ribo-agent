@@ -92,7 +92,7 @@ API 端点。
 - 类型：`[providers.compat]` 表（可选）
 - 默认值：缺省（全部字段等于现行为）
 
-per-provider 兼容开关（43 号），给「号称 OpenAI 兼容」的内网网关关掉
+per-provider 兼容开关，给「号称 OpenAI 兼容」的内网网关关掉
 小差异用，不改代码。不写此段配置零行为变化。
 
 ```toml

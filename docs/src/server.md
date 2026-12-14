@@ -31,7 +31,7 @@ ribo serve --bind 127.0.0.1:9000    # 命令行覆盖
 | `GET /v1/sessions/{key}/messages` | 返回该会话的完整转录 |
 | `GET /v1/sessions` | 当前 token 可见的逻辑会话键列表 |
 | `POST /v1/sessions/{key}/stop` | 请求取消该会话的当前运行，返回 `{ "stopped": bool }` |
-| `POST /v1/sessions/{key}/model` | 会话内运行时切模型（第 17 项），body `{ "provider": "...", "model": "..." }`，返回 `{ "model": "provider/model", "temporary": true }`；不可达模型 400 `validation.model_not_found`，运行中 409 |
+| `POST /v1/sessions/{key}/model` | 会话内运行时切模型，body `{ "provider": "...", "model": "..." }`，返回 `{ "model": "provider/model", "temporary": true }`；不可达模型 400 `validation.model_not_found`，运行中 409 |
 
 请求里的 `{key}` 是用户命名空间内的逻辑键，必须非空、不含 `/`、`..` 或反斜杠、长度不超过 128。非法键返回 400。
 

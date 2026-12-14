@@ -81,6 +81,9 @@ pub fn event_stream(
         }
         match state.rx.recv().await {
           Ok(event) => {
+            // 正常消费即恢复：lag_count 只统计连续 lag，长会话的
+            // 偶发慢消费不应被历史累计误杀
+            state.lag_count = 0;
             let terminal = event.is_terminal();
             let frame = event_frame(&event);
             if terminal && state.run.is_some() {
