@@ -31,6 +31,7 @@ ribo serve --bind 127.0.0.1:9000    # 命令行覆盖
 | `GET /v1/sessions/{key}/messages` | 返回该会话的完整转录 |
 | `GET /v1/sessions` | 当前 token 可见的逻辑会话键列表 |
 | `POST /v1/sessions/{key}/stop` | 请求取消该会话的当前运行，返回 `{ "stopped": bool }` |
+| `POST /v1/sessions/{key}/model` | 会话内运行时切模型（第 17 项），body `{ "provider": "...", "model": "..." }`，返回 `{ "model": "provider/model", "temporary": true }`；不可达模型 400 `validation.model_not_found`，运行中 409 |
 
 请求里的 `{key}` 是用户命名空间内的逻辑键，必须非空、不含 `/`、`..` 或反斜杠、长度不超过 128。非法键返回 400。
 
@@ -58,6 +59,17 @@ ribo serve --bind 127.0.0.1:9000    # 命令行覆盖
 事件帧的 `event` 字段是事件类型（如 `agent_start` / `tool_execution_end` / `agent_end`），`data` 是对应的 JSON 对象。慢消费者落后时收到 `event: miss` 帧（data 为丢失条数）；连续落后超过 10 次断开连接。
 
 单次运行流（`?stream=1`）在 `agent_end` 后关闭。会话级订阅持续保持，靠 keep-alive 帧维持连接。
+
+## OpenAPI 规格
+
+API 规格由 utoipa 在编译期从 handler 注解生成，两个公开路由（无需鉴权）：
+
+| 路径 | 行为 |
+|---|---|
+| `GET /api-docs/openapi.json` | OpenAPI 3.1 规格 JSON，含全部端点、请求体 schema 与错误码 |
+| `GET /docs` | 基于 Scalar 的 API 参考页（渲染器从公共 CDN 加载），数据源即上面的规格 |
+
+这两个端点只描述 API 形态，不含用户数据；所有会话数据端点仍全部走 Bearer 鉴权。宿主内嵌 ra-server 时可用 `ra_server::ApiDoc::openapi()` 自行导出或聚合规格。注意：`/docs` 页面引用 CDN 脚本，离线环境直接消费 openapi.json。
 
 ## 不做的事
 

@@ -319,3 +319,71 @@ async fn set_session_model_switches_and_validates() {
   assert_eq!(run.status(), reqwest::StatusCode::OK);
   handle.abort();
 }
+
+/// 场景：OpenAPI 端点（utoipa 编译期生成）。
+///
+/// 预期：`/api-docs/openapi.json` 公开可达（无鉴权），含全部 6 条
+/// 会话路径与请求体 schema；`/docs` 返回 HTML 参考页。规格只描述
+/// API 形态不含用户数据，因此公开不破坏隔离模型。
+#[tokio::test]
+async fn openapi_doc_and_reference_page_are_served() {
+  let (base, handle) = start_server(build_state("openapi")).await;
+  let client = reqwest::Client::new();
+
+  let spec = client
+    .get(format!("{base}/api-docs/openapi.json"))
+    .send()
+    .await
+    .expect("GET openapi.json 成功");
+  assert_eq!(spec.status(), reqwest::StatusCode::OK);
+  let spec: serde_json::Value = spec.json().await.expect("规格是 JSON");
+  assert!(spec["openapi"].as_str().unwrap().starts_with("3."));
+
+  let paths = spec["paths"].as_object().expect("paths 对象");
+  for expected in [
+    "/v1/sessions",
+    "/v1/sessions/{key}/messages",
+    "/v1/sessions/{key}/events",
+    "/v1/sessions/{key}/stop",
+    "/v1/sessions/{key}/model",
+  ] {
+    assert!(
+      paths.contains_key(expected),
+      "规格缺路径 {expected}: {:?}",
+      paths.keys().collect::<Vec<_>>()
+    );
+  }
+
+  let schemas = spec["components"]["schemas"]
+    .as_object()
+    .expect("schemas 对象");
+  assert!(schemas.contains_key("MessageBody"), "缺 MessageBody schema");
+  assert!(schemas.contains_key("ModelBody"), "缺 ModelBody schema");
+  assert!(
+    schemas.contains_key("ErrorEnvelope"),
+    "缺 ErrorEnvelope schema"
+  );
+
+  // 消息端点无需鉴权即可被规格描述，但真实数据端点仍拒绝无 token 访问。
+  let guarded = client
+    .get(format!("{base}/v1/sessions"))
+    .send()
+    .await
+    .expect("无 token GET sessions");
+  assert_eq!(guarded.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+  let page = client
+    .get(format!("{base}/docs"))
+    .send()
+    .await
+    .expect("GET /docs 成功");
+  assert_eq!(page.status(), reqwest::StatusCode::OK);
+  let content_type = page
+    .headers()
+    .get("content-type")
+    .and_then(|v| v.to_str().ok())
+    .expect("content-type")
+    .to_string();
+  assert!(content_type.starts_with("text/html"));
+  handle.abort();
+}

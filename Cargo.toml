@@ -45,6 +45,7 @@ futures = "0.3"
 reqwest = { version = "0.13", features = ["json"] }
 # HTTP 服务模式（ra-server）；0.8 的 Router/IntoResponse/SSE 为当前稳定形态
 axum = "0.8"
+utoipa = "6"
 thiserror = "2"
 tokio = { version = "1", features = ["full"] }
 tokio-util = "0.7"
