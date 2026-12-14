@@ -409,10 +409,15 @@ impl App {
         self.set_overlay("/usage 仅 CLI 可用——用量聚合请在 CLI REPL 中执行。");
         input_view::clear_editor(&self.state);
       }
-      // CliOnly 的快照 / 回滚命令在 TUI 中同样降级为指引
-      Ok(Command::Snapshot(_) | Command::Snapshots | Command::Rollback(_)) => {
+      // CliOnly 的快照 / 回滚 / 切模型命令在 TUI 中同样降级为指引
+      Ok(
+        Command::Snapshot(_)
+        | Command::Snapshots
+        | Command::Rollback(_)
+        | Command::Model(_),
+      ) => {
         self.set_overlay(
-          "/snapshot、/snapshots、/rollback 仅 CLI 可用——快照回滚操作请在 CLI REPL 中执行。",
+          "/snapshot、/snapshots、/rollback、/model 仅 CLI 可用——会话快照回滚与切模型请在 CLI REPL 中执行。",
         );
         input_view::clear_editor(&self.state);
       }

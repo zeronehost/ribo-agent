@@ -19,6 +19,8 @@ pub const SESSION_NOT_FOUND: &str = "agent.session_not_found";
 pub const SESSION_CREATE_FAILED: &str = "agent.session_create_failed";
 /// 会话已有活动运行（重入拒绝）。
 pub const SESSION_BUSY: &str = "agent.session_busy";
+/// 模型不存在：运行时切模型的目标不在可达模型集内。
+pub const MODEL_NOT_FOUND: &str = "agent.model_not_found";
 
 /// 超过最大迭代轮数。
 pub const MAX_ITERATIONS: &str = "agent.max_iterations";
@@ -76,6 +78,24 @@ pub fn session_busy(key: impl Into<String>) -> RiboError {
   )
   .with_severity(Severity::Debug)
   .with_context("session_key", key)
+}
+
+/// 构造「模型不存在」错误（Warning：运行时切模型目标不可达，
+/// 调用方可换一个合法二元组重试）。
+pub fn model_not_found(
+  provider: impl Into<String>,
+  model: impl Into<String>,
+) -> RiboError {
+  let provider = provider.into();
+  let model = model.into();
+  RiboError::new(
+    DOMAIN,
+    MODEL_NOT_FOUND,
+    format!("model not found: {provider}/{model}"),
+  )
+  .with_severity(Severity::Warning)
+  .with_context("provider", provider)
+  .with_context("model", model)
 }
 
 /// 构造「迭代超限」错误（Debug：循环保护触发，已产出消息保留在转录）。
@@ -179,6 +199,21 @@ mod tests {
     let context = err.context().expect("应携带 context");
     assert_eq!(context.get("session_key").map(String::as_str), Some("s1"));
     assert_eq!(context.get("reason").map(String::as_str), Some("disk full"));
+  }
+
+  // 场景：model_not_found 构造——运行时切模型目标不可达。
+  // 预期：严重程度 Warning，context 同时携带 provider 与 model。
+  #[test]
+  fn model_not_found_sets_code_severity_and_context() {
+    let err = model_not_found("mock", "m2");
+
+    assert_eq!(err.domain(), DOMAIN);
+    assert_eq!(err.code(), MODEL_NOT_FOUND);
+    assert_eq!(err.severity(), &Severity::Warning);
+    assert_eq!(err.message(), "model not found: mock/m2");
+    let context = err.context().expect("应携带 context");
+    assert_eq!(context.get("provider").map(String::as_str), Some("mock"));
+    assert_eq!(context.get("model").map(String::as_str), Some("m2"));
   }
 
   // 场景：session_busy 构造——重入拒绝。

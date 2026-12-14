@@ -16,6 +16,7 @@
 | `/snapshot <name>` | **仅 CLI** | 给当前会话末尾（活跃叶）打命名快照标签；回合进行中拒绝 |
 | `/snapshots` | **仅 CLI** | 列出命名快照（重名以最新一条为准展示） |
 | `/rollback <name\|node-id>` | **仅 CLI** | 回滚到目标节点；参数先按节点 id 精确匹配，未命中再按快照名（重名取最新）。分叉段非空时生成一条系统生成的分支摘要挂到目标节点，模型能看到「之前走过哪条路、为什么放弃」；旧分支记录保留，不删除。回合进行中拒绝 |
+| `/model [provider/]model` | **仅 CLI** | 无参显示当前生效模型与来源（会话内切换 / `routing.default`）；带参切换会话模型，provider 省略时沿用装配默认 provider。目标不在可达模型集内报 `agent.model_not_found`，回合进行中拒绝。切换是**临时的**：落一条 `<model-switched>` 标签进转录（模型能看到），进程重启后回落 `routing.default` |
 | `/exit`（`/quit`） | CLI + TUI | 退出 |
 
 > 注意：REPL 内的 `/status` 是**会话状态**命令，与一次性子命令 `ribo auth status`（查看凭证）无关。

@@ -10,6 +10,7 @@ use std::sync::{
 };
 
 use ra_core::{error::RiboResult, message::Message, utils::time::now_ms};
+use ra_provider::ids::ModelRef;
 
 use crate::{
   abort::AbortHandle, queue::PendingMessageQueue, traits::SessionProvider,
@@ -48,6 +49,11 @@ pub struct Session {
   /// 挂会话而非循环，使多轮工具调用与多次 prompt 共享同一份总量；
   /// `Arc` 供 `LoopConfig` 与展示端（Harness）只读访问。
   usage: Arc<UsageLedger>,
+  /// 会话级模型 override（第 17 项，内存态，不入 JSONL）。
+  /// `Some((provider, model))` 时本回合请求走该模型；重启后随会话
+  /// 内存态一起消失，回落 `routing.default`——临时语义由落盘的
+  /// `<model-switched>` 标签消息自行说明。
+  model_override: Mutex<Option<ModelRef>>,
 }
 
 /// 最近一次上下文装配的压缩三态统计（token 估算）。
@@ -101,12 +107,30 @@ impl Session {
       compaction_stats: Mutex::new(None),
       last_active_at: AtomicI64::new(now),
       usage: Arc::new(UsageLedger::new()),
+      model_override: Mutex::new(None),
     }
   }
 
   /// 会话用量账本的只读句柄（记账由循环在执行路径上写入）。
   pub fn usage(&self) -> &Arc<UsageLedger> {
     &self.usage
+  }
+
+  /// 设置会话级模型 override（`None` = 清除，回落默认）。
+  ///
+  /// 仅内存态：跨回合生效、重启失效。调用方（Harness 入口）负责
+  /// 校验模型可达性与运行态门禁，本方法只做存储。
+  pub fn set_model_override(&self, value: Option<ModelRef>) {
+    *self.model_override.lock().expect("model override lock") = value;
+  }
+
+  /// 读取会话级模型 override（`None` = 未切换，走装配默认）。
+  pub fn model_override(&self) -> Option<ModelRef> {
+    self
+      .model_override
+      .lock()
+      .expect("model override lock")
+      .clone()
   }
 
   /// 写入最近一次上下文装配的压缩三态统计（`ContextProvider::build` 调用）。
@@ -537,6 +561,24 @@ mod tests {
       !debug.contains("secret-content"),
       "转录内容不得出现在调试输出"
     );
+  }
+
+  // 场景：model_override 的写读与清除。
+  // 预期：Some 值写入后读回相等；置 None 后读回 None（内存态语义）。
+  #[test]
+  fn model_override_roundtrip_and_clear() {
+    let session = Session::new("s1");
+    assert!(session.model_override().is_none());
+
+    let model_ref = (
+      ra_provider::ids::ProviderId::parse("mock").expect("合法 provider id"),
+      ra_provider::ids::ModelId::parse("m2").expect("合法 model id"),
+    );
+    session.set_model_override(Some(model_ref.clone()));
+    assert_eq!(session.model_override(), Some(model_ref));
+
+    session.set_model_override(None);
+    assert!(session.model_override().is_none());
   }
 
   // 场景：SessionManager 初始为空表，get_or_create 幂等。

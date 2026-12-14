@@ -86,6 +86,24 @@ impl BaseAgent {
     self.session_events.subscribe(session_key)
   }
 
+  /// 按会话模型 override 解析本回合生效的 [`LoopDeps`]。
+  ///
+  /// 先决口径（50 号设计的确认结论）：`BaseAgent.deps` 是运行期
+  /// 一次性构建（构造时注入、prompt 时直传引用），不存在每回合
+  /// 重建点，因此走「每回合克隆并修补 `model` 字段」路径：override
+  /// 存在时以 `deps.clone()` 起底、替换模型，否则原样复用。
+  /// provider 维度由 Gateway 目录按模型解析，override 只改 `ModelId`。
+  fn effective_deps(&self, session: &crate::session::Session) -> LoopDeps {
+    match session.model_override() {
+      Some((_, model)) => {
+        let mut deps = self.deps.clone();
+        deps.model = model;
+        deps
+      }
+      None => self.deps.clone(),
+    }
+  }
+
   /// 读取会话用量快照（`/usage` 等展示入口）；会话不存在返回 `None`。
   pub async fn usage_snapshot(
     &self,
@@ -136,8 +154,14 @@ impl BaseAgent {
       self.session_events.clone(),
       session_key,
     ));
-    let report =
-      run_agent_loop(&self.deps, &session, msgs, &config, emitter).await?;
+    let report = run_agent_loop(
+      &self.effective_deps(&session),
+      &session,
+      msgs,
+      &config,
+      emitter,
+    )
+    .await?;
     Ok(report.new_messages)
   }
 
@@ -175,8 +199,13 @@ impl BaseAgent {
       self.session_events.clone(),
       session_key,
     ));
-    let report =
-      run_agent_loop_continue(&self.deps, &session, &config, emitter).await?;
+    let report = run_agent_loop_continue(
+      &self.effective_deps(&session),
+      &session,
+      &config,
+      emitter,
+    )
+    .await?;
     Ok(report.new_messages)
   }
 
@@ -517,6 +546,25 @@ mod tests {
 
     assert!(!trait_object.stop("missing").await);
     assert!(!trait_object.has_active_tasks("missing").await);
+  }
+
+  // 场景：effective_deps 按会话 override 解析本回合模型（第 17 项）。
+  // 预期：无 override 时 model 保持装配默认 mock-model；写入
+  // override 后 model 被替换为新值，gateway / tools 字段不变。
+  #[test]
+  fn effective_deps_resolves_session_model_override() {
+    let (agent, _sessions) =
+      test_agent(Vec::new(), MockTools::new(ToolBehavior::Ok));
+    let session = crate::session::Session::new("s1");
+
+    assert_eq!(agent.effective_deps(&session).model.as_str(), "mock-model");
+
+    let model_ref = (
+      ra_provider::ids::ProviderId::parse("mock").expect("合法 provider id"),
+      ra_provider::ids::ModelId::parse("m2").expect("合法 model id"),
+    );
+    session.set_model_override(Some(model_ref));
+    assert_eq!(agent.effective_deps(&session).model.as_str(), "m2");
   }
 
   // 场景：BaseAgent 级重入拒绝与 stop 取消（挂起工具 + 信号收敛）。

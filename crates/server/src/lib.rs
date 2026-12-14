@@ -86,6 +86,16 @@ struct MessageBody {
   parent_id: Option<String>,
 }
 
+/// 模型切换请求体（第 17 项）：provider 必填（服务端不替客户端
+/// 猜默认 provider，避免跨配置歧义）。字段取 `Option` 以便在
+/// handler 内统一回 400 + `validation.invalid_request`（axum 的
+/// `Json` 提取器对缺字段默认回 422，错误 envelope 形态会不一致）。
+#[derive(Debug, Deserialize)]
+struct ModelBody {
+  provider: Option<String>,
+  model: Option<String>,
+}
+
 /// 稳定错误码：客户端可依赖的错误分类。
 mod codes {
   pub const AUTH_INVALID: &str = "auth.invalid";
@@ -93,6 +103,7 @@ mod codes {
   pub const SESSION_BUSY: &str = "session.busy";
   pub const INVALID_KEY: &str = "validation.invalid_key";
   pub const INVALID_REQUEST: &str = "validation.invalid_request";
+  pub const MODEL_NOT_FOUND: &str = "validation.model_not_found";
   pub const INTERNAL: &str = "server.internal";
 }
 
@@ -198,6 +209,9 @@ impl ApiError {
       }
       ra_agent::error::SESSION_NOT_FOUND => {
         (StatusCode::NOT_FOUND, codes::SESSION_NOT_FOUND)
+      }
+      ra_agent::error::MODEL_NOT_FOUND => {
+        (StatusCode::BAD_REQUEST, codes::MODEL_NOT_FOUND)
       }
       _ => (StatusCode::INTERNAL_SERVER_ERROR, codes::INTERNAL),
     };
@@ -404,6 +418,50 @@ async fn stop_session(
   Json(serde_json::json!({ "stopped": stopped })).into_response()
 }
 
+/// POST /v1/sessions/{key}/model：会话内运行时切换模型（第 17 项）。
+///
+/// 切换为临时语义：只影响本会话后续回合，服务进程重启后回落
+/// 装配默认。可达模型集校验与运行中拒绝由 Harness 承担
+/// （`agent.model_not_found` → 400 / `agent.session_busy` → 409）。
+async fn set_session_model(
+  State(state): State<ServerState>,
+  headers: HeaderMap,
+  Path(key): Path<String>,
+  Json(body): Json<ModelBody>,
+) -> Response {
+  let actor = match authenticate(&headers, &state.config) {
+    Ok(actor) => actor,
+    Err((status, code)) => {
+      return error_response(status, code, "missing or invalid bearer token");
+    }
+  };
+  if let Err((status, code)) = validate_key(&key) {
+    return error_response(status, code, "invalid session key");
+  }
+  let provider = body.provider.as_deref().map(str::trim).unwrap_or("");
+  let model = body.model.as_deref().map(str::trim).unwrap_or("");
+  if provider.is_empty() || model.is_empty() {
+    return error_response(
+      StatusCode::BAD_REQUEST,
+      codes::INVALID_REQUEST,
+      "provider and model must not be empty",
+    );
+  }
+  let full_key = namespaced(&actor, &key);
+  match state
+    .harness
+    .set_session_model(&full_key, provider, model)
+    .await
+  {
+    Ok(display) => Json(serde_json::json!({
+      "model": display,
+      "temporary": true,
+    }))
+    .into_response(),
+    Err(err) => ApiError::from_agent_error(&err, &key).into_response(),
+  }
+}
+
 /// 构造路由表（供集成测试直接注入 State）。
 pub fn router(state: ServerState) -> Router {
   Router::new()
@@ -414,6 +472,7 @@ pub fn router(state: ServerState) -> Router {
     )
     .route("/v1/sessions/{key}/events", get(get_events))
     .route("/v1/sessions/{key}/stop", post(stop_session))
+    .route("/v1/sessions/{key}/model", post(set_session_model))
     .with_state(state)
 }
 

@@ -435,9 +435,35 @@ async fn handle_line(
       LineOutcome::Continue
     }
     "set_model" => {
-      // 第 17 项未落地：解析字段并回带 id，明确告知暂不支持。
-      let _ = (request.provider, request.model);
-      result_line(out, &id, false, Some("rpc.unsupported"));
+      // 第 17 项：会话内运行时切模型。provider 省略时沿用装配默认。
+      // 错误码原样回带（agent.model_not_found / agent.session_busy /
+      // store.*），运行中切换由 Harness 的运行态门禁拒绝。
+      let Some(model) = request
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .map(str::to_string)
+      else {
+        result_line(out, &id, false, Some("rpc.bad_request"));
+        return LineOutcome::Continue;
+      };
+      let provider = request
+        .provider
+        .clone()
+        .unwrap_or_else(|| provider_id.to_string());
+      match harness.set_session_model(&key, &provider, &model).await {
+        Ok(display) => {
+          let mut value = json!({
+            "type": "result", "id": id, "ok": true, "model": display
+          });
+          if let (Some(map), Some(active)) = (value.as_object_mut(), running) {
+            map.insert("running".to_string(), json!(active.id));
+          }
+          out.line(value);
+        }
+        Err(err) => result_line(out, &id, false, Some(err.code())),
+      }
       LineOutcome::Continue
     }
     other => {

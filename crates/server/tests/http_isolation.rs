@@ -93,7 +93,13 @@ fn build_state(caller: &str) -> ServerState {
     context_provider: Arc::new(PassthroughContextProvider::default()),
   };
   let agent = BaseAgent::new(deps, provider.clone());
-  let harness = Harness::new(agent, provider, store);
+  // 可达模型集快照（第 17 项）：set_model 端点的校验依据
+  let reachable = std::collections::HashSet::from([(
+    ProviderId::parse("mock").expect("mock 提供方 ID 合法"),
+    ModelId::parse("mock-model").expect("mock 模型 ID 合法"),
+  )]);
+  let harness =
+    Harness::new(agent, provider, store).with_reachable_models(reachable);
   let tokens = HashMap::from([
     ("token-a".to_string(), "alice".to_string()),
     ("token-b".to_string(), "bob".to_string()),
@@ -256,5 +262,60 @@ async fn missing_or_invalid_token_rejected() {
   assert_eq!(bad_auth.status(), reqwest::StatusCode::UNAUTHORIZED);
   let body: serde_json::Value = bad_auth.json().await.expect("错误 envelope");
   assert_eq!(body["error"]["code"], "auth.invalid");
+  handle.abort();
+}
+
+/// 场景：POST /v1/sessions/{key}/model 会话内切模型（第 17 项）。
+/// 预期：合法双元组 200（temporary=true）；不可达模型 400
+/// validation.model_not_found；缺 provider 400 invalid_request；
+/// 切换后消息回合正常收敛。
+#[tokio::test]
+async fn set_session_model_switches_and_validates() {
+  let (base, handle) = start_server(build_state("set_model")).await;
+  let client = reqwest::Client::new();
+  let url = format!("{base}/v1/sessions/chat/model");
+
+  let switched = client
+    .post(&url)
+    .header("Authorization", "Bearer token-a")
+    .json(&serde_json::json!({ "provider": "mock", "model": "mock-model" }))
+    .send()
+    .await
+    .expect("POST model 成功");
+  assert_eq!(switched.status(), reqwest::StatusCode::OK);
+  let body: serde_json::Value = switched.json().await.expect("切换 envelope");
+  assert_eq!(body["model"], "mock/mock-model");
+  assert_eq!(body["temporary"], true);
+
+  let unknown = client
+    .post(&url)
+    .header("Authorization", "Bearer token-a")
+    .json(&serde_json::json!({ "provider": "mock", "model": "ghost" }))
+    .send()
+    .await
+    .expect("不可达模型 POST 成功");
+  assert_eq!(unknown.status(), reqwest::StatusCode::BAD_REQUEST);
+  let body: serde_json::Value = unknown.json().await.expect("错误 envelope");
+  assert_eq!(body["error"]["code"], "validation.model_not_found");
+
+  let missing = client
+    .post(&url)
+    .header("Authorization", "Bearer token-a")
+    .json(&serde_json::json!({ "model": "mock-model" }))
+    .send()
+    .await
+    .expect("缺 provider POST 成功");
+  assert_eq!(missing.status(), reqwest::StatusCode::BAD_REQUEST);
+  let body: serde_json::Value = missing.json().await.expect("错误 envelope");
+  assert_eq!(body["error"]["code"], "validation.invalid_request");
+
+  let run = client
+    .post(format!("{base}/v1/sessions/chat/messages"))
+    .header("Authorization", "Bearer token-a")
+    .json(&serde_json::json!({ "text": "hello" }))
+    .send()
+    .await
+    .expect("切换后消息 POST 成功");
+  assert_eq!(run.status(), reqwest::StatusCode::OK);
   handle.abort();
 }

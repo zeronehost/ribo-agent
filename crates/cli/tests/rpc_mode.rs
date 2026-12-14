@@ -112,10 +112,12 @@ fn rpc_protocol_handles_bad_json_unknown_and_eof() {
   assert!(listed["sessions"].is_array());
 }
 
-/// 场景：rpc 运行期再发 prompt → rpc.busy；set_model 未实现 → rpc.unsupported。
-/// 预期：两条回执都回带原命令 id，且不启动新运行。
+/// 场景：rpc 运行期再发 prompt → rpc.busy；set_model 走真实现（第 17 项）。
+/// 预期：空 prompt 回 bad_request；合法双元组切换 ok=true 并回带
+/// `model`；不可达模型回 `agent.model_not_found`。mock 模式可达集
+/// 只含 mock/mock-model。
 #[test]
-fn rpc_busy_and_unsupported_commands() {
+fn rpc_busy_and_set_model_commands() {
   let mut child = spawn_ribo(&["rpc", "--session", "rpc-busy"]);
   {
     let mut stdin = child.stdin.take().expect("stdin");
@@ -125,8 +127,16 @@ fn rpc_busy_and_unsupported_commands() {
       r#"{{"type":"prompt","id":"c-empty","session":"s","text":"  "}}"#
     )
     .expect("write empty prompt");
-    writeln!(stdin, r#"{{"type":"set_model","id":"c-model","provider":"openai","model":"gpt-4o"}}"#)
-      .expect("write set_model");
+    writeln!(
+      stdin,
+      r#"{{"type":"set_model","id":"c-model","provider":"mock","model":"mock-model"}}"#
+    )
+    .expect("write set_model");
+    writeln!(
+      stdin,
+      r#"{{"type":"set_model","id":"c-ghost","provider":"mock","model":"ghost"}}"#
+    )
+    .expect("write unknown set_model");
     // EOF
   }
   let (stdout, _stderr, success) = collect(child);
@@ -146,8 +156,14 @@ fn rpc_busy_and_unsupported_commands() {
     .iter()
     .find(|v| v["id"] == "c-model")
     .expect("set_model 回执");
-  assert_eq!(model["ok"], false);
-  assert_eq!(model["code"], "rpc.unsupported");
+  assert_eq!(model["ok"], true);
+  assert_eq!(model["model"], "mock/mock-model");
+  let ghost = values
+    .iter()
+    .find(|v| v["id"] == "c-ghost")
+    .expect("未知模型回执");
+  assert_eq!(ghost["ok"], false);
+  assert_eq!(ghost["code"], "agent.model_not_found");
 }
 
 /// 场景：rpc 命令全部带关联 id；prompt 的事件与 result 回带同一 id。

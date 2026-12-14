@@ -269,6 +269,7 @@ impl<S: LineSource + Send + 'static> Repl<S> {
       Command::Snapshot(name) => self.handle_snapshot(name).await,
       Command::Snapshots => self.handle_snapshots().await,
       Command::Rollback(target) => self.handle_rollback(target).await,
+      Command::Model(arg) => self.handle_model(arg).await,
       Command::Status => self.print_status().await,
       Command::Usage => self.print_usage().await,
       Command::History(n) => self.print_history(n).await,
@@ -376,6 +377,50 @@ impl<S: LineSource + Send + 'static> Repl<S> {
         }
       }
       Err(err) => println!("回滚失败：{err}"),
+    }
+  }
+
+  /// `/model [provider/]model`：查看或切换会话模型（第 17 项）。
+  ///
+  /// 无参显示当前生效模型与来源（会话 override 或 routing.default）；
+  /// 带参切换——provider 省略时沿用装配默认 provider。切换走
+  /// `Harness::set_session_model`：可达模型集校验 + 运行中拒绝 +
+  /// 落 `<model-switched>` 标签，重启回落默认（临时语义）。
+  async fn handle_model(&mut self, arg: Option<String>) {
+    let Some(spec) = arg else {
+      match self
+        .session
+        .harness
+        .session_model_override(&self.current_key)
+        .await
+      {
+        Some((provider, model)) => {
+          println!("当前模型：{provider}/{model}（会话内切换，重启回落默认）");
+        }
+        None => println!(
+          "当前模型：{}/{}（routing.default）",
+          self.session.provider_id, self.session.model_name
+        ),
+      }
+      return;
+    };
+    let (provider, model) = match spec.split_once('/') {
+      Some((p, m)) if !p.is_empty() && !m.is_empty() => {
+        (p.to_string(), m.to_string())
+      }
+      _ => {
+        // 只有 model 段：沿用装配默认 provider
+        (self.session.provider_id.clone(), spec)
+      }
+    };
+    match self
+      .session
+      .harness
+      .set_session_model(&self.current_key, &provider, &model)
+      .await
+    {
+      Ok(display) => println!("已切换到 {display}（临时生效，重启回落默认）。"),
+      Err(err) => println!("切换失败：{err}"),
     }
   }
 

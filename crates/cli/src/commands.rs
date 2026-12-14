@@ -29,6 +29,9 @@ pub enum Command {
   Snapshots,
   /// `/rollback <name|node-id>`：回滚到目标节点，旧分支保留。
   Rollback(String),
+  /// `/model [provider/]model`：无参查看当前生效模型与来源；
+  /// 带参切换会话模型（临时，重启回落默认）。
+  Model(Option<String>),
   /// `/usage`：三维用量聚合快照。
   Usage,
   /// `/exit` / `/quit`：退出。
@@ -126,6 +129,13 @@ pub const COMMANDS: &[CommandMeta] = &[
     target: Target::CliOnly,
   },
   CommandMeta {
+    name: "/model",
+    aliases: &[],
+    args: "[provider/]model",
+    description: "查看或切换会话模型（临时，重启回落）",
+    target: Target::CliOnly,
+  },
+  CommandMeta {
     name: "/usage",
     aliases: &[],
     args: "",
@@ -192,6 +202,8 @@ pub fn parse_line(line: &str) -> Result<Command, ParseError> {
     "/rollback" => {
       Err(ParseError::BadArgs("用法：/rollback <name|node-id>".into()))
     }
+    "/model" if !rest.is_empty() => Ok(Command::Model(Some(rest.to_string()))),
+    "/model" => Ok(Command::Model(None)),
     "/usage" => Ok(Command::Usage),
     "/exit" | "/quit" => Ok(Command::Exit),
     other => Err(ParseError::UnknownCommand(other.to_string())),

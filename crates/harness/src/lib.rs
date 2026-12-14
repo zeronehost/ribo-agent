@@ -19,13 +19,14 @@ pub mod test_util;
 /// 私有模块：分支拓扑辅助（LCA / 祖先链）。
 mod branch;
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use dashmap::DashMap;
 
 use ra_agent::{
   agent::BaseAgent,
-  error::{SESSION_BUSY, context_build_error, session_busy},
+  error::{SESSION_BUSY, context_build_error, model_not_found, session_busy},
   traits::{RunPersister, SessionProvider, user_text_message},
   types::{CheckpointPolicy, CheckpointSink, RunAttribution},
 };
@@ -34,6 +35,7 @@ use ra_core::{
   message::{Message, UserContent, UserMessage},
   utils::time::now_ms,
 };
+use ra_provider::ids::{ModelId, ModelRef, ProviderId};
 
 pub use self::compaction::{
   CompactionOutcome, CompactionReason, Compactor, estimate_context_tokens,
@@ -143,6 +145,11 @@ pub struct Harness {
   compactor: Option<Arc<Compactor>>,
   /// 分支摘要使用的摘要模型；`None` 时回滚不调 LLM，直接占位文本。
   branch_summary_model: Option<ra_provider::ids::ModelId>,
+  /// 可达模型集快照（第 17 项）：装配层从注册表汇总的
+  /// `(provider, model)` 二元组，供 `set_session_model` 校验。
+  /// 空集 = 未配置（跳过快照校验，模型是否真实可用在请求期仍由
+  /// Gateway 目录兜底返回 `provider.model_not_found`）。
+  reachable_models: HashSet<ModelRef>,
 }
 
 impl Harness {
@@ -191,6 +198,7 @@ impl Harness {
       memory: None,
       compactor: None,
       branch_summary_model: None,
+      reachable_models: HashSet::new(),
     }
   }
 
@@ -229,6 +237,94 @@ impl Harness {
     self.compactor = Some(compactor);
     self.branch_summary_model = summarizer_model;
     self
+  }
+
+  /// 注入可达模型集快照（builder 风格，消费并返回自身）。
+  ///
+  /// 由装配层在构造时从注册表汇总传入（Gateway 不提供运行期查询
+  /// 接口——50 号设计的定死口径）。空集 = 未配置，跳过快照校验。
+  pub fn with_reachable_models(mut self, models: HashSet<ModelRef>) -> Self {
+    self.reachable_models = models;
+    self
+  }
+
+  /// 会话内运行时切换模型（第 17 项）。
+  ///
+  /// 校验链：`(provider, model)` 先过可达模型集快照（未配置则跳过，
+  /// 解析失败的输入直接按 `agent.model_not_found` 拒绝），再过运行态
+  /// 双门禁（`is_running` + `run_lock.try_lock`，与回滚同口径）。
+  /// 切换成功后：
+  ///
+  /// - 会话 override 生效于下一回合（内存态，重启回落默认）；
+  /// - 落一条 `<model-switched>` 标签消息（与分支摘要同一套做法）：
+  ///   写入 store 成为新活跃叶，并追加进内存转录，下一回合起模型
+  ///   可见。标签文本自带临时语义说明，避免重启后历史误导。
+  ///
+  /// # Returns
+  ///
+  /// 切换后的展示标识 `provider/model`。
+  ///
+  /// # Errors
+  ///
+  /// - 模型不可达 → `agent.model_not_found`；
+  /// - 会话运行中 → `agent.session_busy`；
+  /// - 标签落盘失败 → `store.*` 域错误（override 已写，但转录与内存
+  ///   视图不一致时以落盘错误为准上抛）。
+  pub async fn set_session_model(
+    &self,
+    key: &str,
+    provider: &str,
+    model: &str,
+  ) -> RiboResult<String> {
+    let pid = ProviderId::parse(provider)
+      .map_err(|_| model_not_found(provider, model))?;
+    let mid =
+      ModelId::parse(model).map_err(|_| model_not_found(provider, model))?;
+    if !self.reachable_models.is_empty()
+      && !self.reachable_models.contains(&(pid.clone(), mid.clone()))
+    {
+      return Err(model_not_found(provider, model));
+    }
+
+    let session = self.provider.get_or_create(key).await?;
+    if session.is_running() {
+      return Err(session_busy(key));
+    }
+    let guard = session.run_lock.try_lock().map_err(|_| session_busy(key))?;
+    session.set_model_override(Some((pid.clone(), mid.clone())));
+
+    let display = format!("{pid}/{mid}");
+    let body = format!(
+      "<model-switched>\n\
+       System-generated notice. Model temporarily switched to {display} \
+       for this session; it reverts to the configured default model on \
+       restart. This is not a new user instruction.\n\
+       </model-switched>"
+    );
+    let label = Message::User(UserMessage {
+      content: UserContent::Text(body),
+      timestamp: now_ms(),
+    });
+    let attribution = RunAttribution::new();
+    self
+      .store
+      .append_with_parent(
+        key,
+        &attribution.run_id,
+        None,
+        std::slice::from_ref(&label),
+      )
+      .await?;
+    session.append_messages(std::slice::from_ref(&label));
+    drop(guard);
+    Ok(display)
+  }
+
+  /// 读取会话当前的模型 override（`None` = 未切换，走装配默认）。
+  ///
+  /// 不物化会话：会话不存在（未创建）返回 `None`。
+  pub async fn session_model_override(&self, key: &str) -> Option<ModelRef> {
+    self.provider.get(key).await?.model_override()
   }
 
   /// 订阅生命周期事件流。
