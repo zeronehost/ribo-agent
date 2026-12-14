@@ -10,6 +10,7 @@ use std::{
 use ra_agent::{
   adapter::ToolManagerAdapter,
   agent::BaseAgent,
+  events::AgentEvent,
   traits::ContextProvider,
   types::{CheckpointPolicy, LoopDeps},
   usage::BudgetConfig,
@@ -24,6 +25,9 @@ use ra_harness::{
   MemoryStore, PersistentSessionProvider, RuleExtractor, SkillRoot,
   SkillsLoader, SystemPromptBuilder, load_instructions,
 };
+
+use crate::audit::{AuditKind, AuditLogger, AuditRecord};
+use crate::config::grants::{GRANTS_FILE_NAME, GrantHook};
 use ra_plugins::acl::{PluginAcl, UrlPolicy};
 use ra_plugins::dispatcher::{
   DispatcherHandle, PluginEventDispatcher, Subscriptions,
@@ -1532,6 +1536,51 @@ fn assemble_impl(
   // 同时注入 `[tools.output]` 的截断配置（默认与内置工具上限对齐）。
   let manager =
     Arc::new(ToolManager::with_config(tool_manager_config_from(outcome)));
+  // 审计与授权基座（第 19 项）：Global 域启用时生效，目录来源与
+  // 日志根目录一致。审计写入不走 tracing（验收红线），写失败不中断。
+  let audit_logger: Option<Arc<AuditLogger>> = outcome
+    .code_trust
+    .as_ref()
+    .and_then(|ctx| ctx.global_root())
+    .map(|root| {
+      Arc::new(AuditLogger::open(&root.join(crate::audit::AUDIT_DIR_NAME)).unwrap_or_else(
+        |err| {
+          tracing::warn!(error = %err, "audit disabled: cannot open audit dir");
+          AuditLogger::disabled()
+        },
+      ))
+    });
+  if let Some(logger) = audit_logger.as_ref() {
+    let global_root = outcome
+      .code_trust
+      .as_ref()
+      .and_then(|ctx| ctx.global_root())
+      .expect("global root exists when audit enabled");
+    // GrantHook 注册在钩子链最前（53 号顺序契约）：命中改判 Allow
+    // 不短路链，用户钩子的显式 Deny / Ask 仍然优先。
+    manager.register_hook(Arc::new(GrantHook::new(
+      global_root.join(GRANTS_FILE_NAME),
+      Some(Arc::clone(logger)),
+    )));
+    // 第 16 项钩子审计事件 → 审计文件（hook_decision 记录）。
+    // 专用线程 + blocking_recv：装配可能在无 tokio runtime 的同步
+    // 上下文被调用（skills_paths 等测试），不能依赖当前 runtime。
+    if let Some(mut rx) = manager.take_audit_events() {
+      let logger = Arc::clone(logger);
+      std::thread::Builder::new()
+        .name("audit-hook-drain".into())
+        .spawn(move || {
+          while let Some(event) = rx.blocking_recv() {
+            logger.log(AuditRecord::from_hook_event(event));
+          }
+        })
+        .map_err(|err| {
+          tracing::warn!(error = %err, "audit hook drain thread spawn failed");
+          err
+        })
+        .ok();
+    }
+  }
   if outcome.tools.builtin_enabled {
     // fs 只读挂载点（取代资源域）
     let mounts = validate_fs_mounts(outcome)?;
@@ -1577,11 +1626,35 @@ fn assemble_impl(
   let (plugin_registry, loaded_plugins, subscriptions) =
     if outcome.plugins.enabled && project_code_trusted {
       let registry = PluginRegistry::new(Arc::clone(&manager));
-      let (loaded, subscriptions) = load_and_register_plugins(
+      // 插件加载留痕（第 19 项）：成功逐条、失败整体，均写
+      // plugin_load 审计记录（失败时装配中止，先留痕再返回错误）。
+      let (loaded, subscriptions) = match load_and_register_plugins(
         outcome,
         &registry,
         options.allow_duplicate_plugin_id,
-      )?;
+      ) {
+        Ok((loaded, subscriptions)) => {
+          if let Some(logger) = audit_logger.as_ref() {
+            for pid in &loaded {
+              logger.log(AuditRecord::now(
+                AuditKind::PluginLoad,
+                pid.clone(),
+                "loaded",
+              ));
+            }
+          }
+          (loaded, subscriptions)
+        }
+        Err(err) => {
+          if let Some(logger) = audit_logger.as_ref() {
+            let mut record =
+              AuditRecord::now(AuditKind::PluginLoad, "*", "failed");
+            record.reason = Some(err.message().to_string());
+            logger.log(record);
+          }
+          return Err(err);
+        }
+      };
       tracing::info!(plugins = ?loaded, "plugins assembled");
       (Some(Arc::new(registry)), loaded, subscriptions)
     } else {
@@ -1667,6 +1740,41 @@ fn assemble_impl(
   harness = harness.with_reachable_models(reachable_models);
   let harness = Arc::new(harness);
   let events = harness.subscribe(); // 透传
+
+  // 高危工具兜底留痕（第 19 项）：观察事件源，无钩子注册也留痕。
+  // 高危名单初版 = fs.write / fs.edit（53 号冻结；第 20 项已放弃，
+  // git 工具不再追加）。与钩子审计通道互为补充，不共用过滤。
+  if let Some(logger) = audit_logger.as_ref() {
+    let logger = Arc::clone(logger);
+    let mut rx = harness.subscribe();
+    // 同钩子排空：专用线程 + blocking_recv，不依赖调用方 runtime。
+    let spawned = std::thread::Builder::new()
+      .name("audit-high-risk".into())
+      .spawn(move || {
+        loop {
+          match rx.blocking_recv() {
+            Ok(AgentEvent::ToolExecutionStart {
+              tool_name, args, ..
+            }) => {
+              if matches!(tool_name.as_str(), "fs.write" | "fs.edit") {
+                let mut record =
+                  AuditRecord::now(AuditKind::ToolCall, tool_name, "start");
+                record.args_digest = Some(crate::audit::args_digest(&args));
+                logger.log(record);
+              }
+            }
+            Ok(_) => {}
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+              continue;
+            }
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+          }
+        }
+      });
+    if spawned.is_err() {
+      tracing::warn!("audit high-risk watcher thread spawn failed");
+    }
+  }
 
   // 插件事件分发器（装配只构造、不 spawn；spawn 由入口负责）。
   // 无订阅插件 → None：不构造、零开销、零行为变化。

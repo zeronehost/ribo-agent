@@ -42,6 +42,8 @@ license = "MulanPSL-2.0"
 
 async-trait = "0.1"
 futures = "0.3"
+# 审计参数摘要的非敏感值哈希（sha256 前 8 位）
+sha2 = "0.10"
 reqwest = { version = "0.13", features = ["json"] }
 # HTTP 服务模式（ra-server）；0.8 的 Router/IntoResponse/SSE 为当前稳定形态
 axum = "0.8"

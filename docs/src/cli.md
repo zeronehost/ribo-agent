@@ -94,7 +94,18 @@ ribo trust remove <path>               # 撤销代码信任（保留条目，置
 ribo trust list                        # 列出全部信任记录
 ```
 
-信任记录保存在全局域目录的 `trusted_projects.toml`，使用 `toml_edit` 写入，**保留用户手写注释**。首次使用时自动创建文件。
+信任记录保存在全局域目录的 `trusted_projects.toml`，使用 `toml_edit` 写入，**保留用户手写注释**。首次使用时自动创建文件。`add` / `remove` 动作写 `trust_change` 审计记录（见[审计与授权](./audit-grants.md)）。
+
+### 工具授权 `grants`
+
+```bash
+ribo grants add <tool> [--scope oneshot|ttl] [--ttl-secs SECS]
+                [--session KEY] [--note NOTE]     # 添加授权
+ribo grants list                                  # 列出全部授权
+ribo grants revoke <id>                           # 撤销指定 id
+```
+
+临时 / 限时工具授权（默认 oneshot，命中一次即失效）。scope 与评估语义详见[审计与授权](./audit-grants.md)；`--scope session` 推迟到 HITL 闭环交付，传入报错。授权动作本身写 `grant_change` 审计。
 
 ### 配置诊断 `config`
 
@@ -138,7 +149,7 @@ ribo doctor [--live]
 
 把启动前能静态判断的健康状况集中报告出来，遇到「跑了没反应」「插件没加载」「技能找不到」时先跑它定位。默认只做本地检查，不访问网络、不要求密钥，因此无凭证环境也能完整跑完。
 
-输出分配置、凭证、工作区三段，每项带 `[OK]` / `[WARN]` / `[FAIL]` / `[SKIP]` 前缀，末尾汇总「N 项通过 / M 项告警 / K 项失败」。检查覆盖配置解析与来源、模型与路由声明、凭证是否配置、fs 只读挂载、插件路径与代码信任、技能目录与 frontmatter、工作区可写性。报告只显示 provider id 与路径的工作区相对形式，不打印任何 API key 或 token。
+输出分配置、凭证、工作区、审计四段，每项带 `[OK]` / `[WARN]` / `[FAIL]` / `[SKIP]` 前缀，末尾汇总「N 项通过 / M 项告警 / K 项失败」。检查覆盖配置解析与来源、模型与路由声明、凭证是否配置、fs 只读挂载、插件路径与代码信任、技能目录与 frontmatter、工作区可写性、审计目录可用性。报告只显示 provider id 与路径的工作区相对形式，不打印任何 API key 或 token。
 
 示例：
 

@@ -3,6 +3,7 @@
 pub mod assemble;
 pub mod code_trust;
 pub mod credentials;
+pub mod grants;
 pub mod origin;
 pub mod schema;
 pub mod trust;
