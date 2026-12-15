@@ -30,7 +30,7 @@ impl Default for BudgetSchema {
   }
 }
 
-/// server 层：HTTP 服务模式的绑定地址与 token → 用户映射。
+/// server 层：HTTP 服务模式的绑定地址、token → 用户映射与公网防护上限。
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct ServerSchema {
@@ -41,6 +41,12 @@ pub struct ServerSchema {
   /// SSE 客户端断开时是否取消进行中的回合（默认 `true`）。
   /// 置 `false` 后回合跑完为止，适合「发起后关连接、稍后读历史」。
   pub cancel_on_disconnect: bool,
+  /// 全局每分钟最大请求数（不配置 = 不限；公网部署建议设置）。
+  /// 超限返回 429 与 `server.rate_limited`，带 `Retry-After` 头。
+  pub rate_limit_per_minute: Option<u32>,
+  /// 并发 SSE 连接上限（不配置 = 不限；公网部署建议设置）。
+  /// 占满后新连接返回 429 与 `server.sse_limit`。
+  pub max_sse_connections: Option<usize>,
 }
 
 impl Default for ServerSchema {
@@ -49,6 +55,8 @@ impl Default for ServerSchema {
       bind: "127.0.0.1:8080".to_string(),
       tokens: HashMap::new(),
       cancel_on_disconnect: true,
+      rate_limit_per_minute: None,
+      max_sse_connections: None,
     }
   }
 }
@@ -345,6 +353,11 @@ pub struct SessionSchema {
   /// checkpoint 兜底写盘的轮次阈值；0 表示禁用该维度。
   /// 默认与 `CheckpointPolicy::DEFAULT_MAX_TURNS` 对齐。
   pub checkpoint_max_turns: usize,
+  /// 回合前的显式规划开关（第 27 项）；默认 `false`。
+  /// 开启后每个回合先按固定 schema 产出结构化计划再进工具循环，
+  /// 规划失败或预算剩余不足时自动降级为直接循环，会话不中断。
+  /// 注意：开启后每个回合多一次 LLM 调用，适合多步骤长任务。
+  pub planning: bool,
 }
 
 impl Default for SessionSchema {
@@ -357,6 +370,7 @@ impl Default for SessionSchema {
         ra_agent::types::CheckpointPolicy::DEFAULT_MAX_BYTES,
       checkpoint_max_turns:
         ra_agent::types::CheckpointPolicy::DEFAULT_MAX_TURNS,
+      planning: false,
     }
   }
 }

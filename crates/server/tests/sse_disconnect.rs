@@ -26,7 +26,7 @@ use ra_provider::{
   model::Model,
   stream::ProviderEvent,
 };
-use ra_server::{ServerConfig, ServerState, router};
+use ra_server::{ServerConfig, ServerLimits, ServerState, router};
 use ra_tools::{
   context::ToolContext,
   types::{ToolExecutionMode, ToolExecutionResult},
@@ -119,6 +119,7 @@ async fn spawn_server(
   let config = ServerConfig::new(
     "127.0.0.1:0".parse().expect("bind 合法"),
     tokens,
+    ServerLimits::default(),
     cancel_on_disconnect,
   )
   .expect("服务配置构造成功");

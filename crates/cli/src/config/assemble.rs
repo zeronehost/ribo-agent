@@ -1780,7 +1780,8 @@ fn assemble_impl(
   );
   let mut agent = BaseAgent::new(deps, provider.clone())
     .with_max_iterations(outcome.session.max_iterations)
-    .with_budget(budget);
+    .with_budget(budget)
+    .with_planning(outcome.session.planning);
   // 审批通道：交互形态（REPL / TUI）装配桥、serve 模式装配 HTTP 路由，
   // 两者互斥；其余非交互形态不注入——Ask 维持 fail-closed 拒绝。
   let (approval_bridge, approval_rx) = if options.interactive_approval {

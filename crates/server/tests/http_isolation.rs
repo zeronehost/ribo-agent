@@ -22,7 +22,9 @@ use ra_provider::{
   ids::{ModelId, ProviderId},
   model::Model,
 };
-use ra_server::{HttpApprovalRouter, ServerConfig, ServerState, router};
+use ra_server::{
+  HttpApprovalRouter, ServerConfig, ServerLimits, ServerState, router,
+};
 use ra_tools::{
   approval::ApprovalRequest,
   context::ToolContext,
@@ -115,8 +117,13 @@ fn build_config() -> ServerConfig {
     ("token-a".to_string(), "alice".to_string()),
     ("token-b".to_string(), "bob".to_string()),
   ]);
-  ServerConfig::new("127.0.0.1:0".parse().unwrap(), tokens, true)
-    .expect("服务配置构造成功")
+  ServerConfig::new(
+    "127.0.0.1:0".parse().unwrap(),
+    tokens,
+    ServerLimits::default(),
+    true,
+  )
+  .expect("服务配置构造成功")
 }
 
 /// 构造带审批路由的服务状态，并返回路由句柄（挂起请求注册用）。

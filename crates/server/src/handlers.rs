@@ -180,6 +180,11 @@ pub(crate) async fn stream_run(
   body: MessageBody,
   actor: String,
 ) -> Response {
+  // 并发 SSE 上限：许可随流状态存活，流结束或断开时归还。
+  let sse_permit = match acquire_sse_permit(&state).await {
+    Ok(permit) => permit,
+    Err(()) => return sse_limit_response(),
+  };
   let rx = state.harness.subscribe_session(&full_key);
   let notes = state.harness.subscribe_session_notifications(&full_key);
   tracing::info!(actor = %actor, session_key = %full_key, "streaming prompt started");
@@ -258,7 +263,7 @@ pub(crate) async fn stream_run(
 
   // 守卫随流状态存放：客户端断开（响应体被丢弃）时触发取消。
   let guard = cancel.map(crate::sse::DisconnectGuard::new);
-  let stream = event_stream(rx, Some(notes), Some(run), guard);
+  let stream = event_stream(rx, Some(notes), Some(run), guard, sse_permit);
   sse_response(stream)
 }
 
@@ -299,9 +304,41 @@ pub(crate) async fn get_events(
     return ApiError::not_found(&key).into_response();
   }
   tracing::info!(actor = %actor, session_key = %key, "http event stream subscribed");
+  // 并发 SSE 上限：许可随流状态存活，流结束或断开时归还。
+  let sse_permit = match acquire_sse_permit(&state).await {
+    Ok(permit) => permit,
+    Err(()) => return sse_limit_response(),
+  };
   let rx = state.harness.subscribe_session(&full_key);
   let notes = state.harness.subscribe_session_notifications(&full_key);
-  sse_response(event_stream(rx, Some(notes), None, None))
+  sse_response(event_stream(rx, Some(notes), None, None, sse_permit))
+}
+
+/// 获取并发 SSE 连接许可；未配置上限时返回 `None`，占满时返回
+/// `Err`（调用方构造 429 + `server.sse_limit` 错误响应）。
+async fn acquire_sse_permit(
+  state: &ServerState,
+) -> Result<Option<tokio::sync::OwnedSemaphorePermit>, ()> {
+  let Some(permits) = state.sse_permits.as_ref() else {
+    return Ok(None);
+  };
+  match permits.clone().try_acquire_owned() {
+    Ok(permit) => Ok(Some(permit)),
+    Err(_) => {
+      let max = state.config.limits.max_sse_connections.unwrap_or(0);
+      tracing::warn!(max_sse_connections = max, "sse connection limit reached");
+      Err(())
+    }
+  }
+}
+
+/// 构造 SSE 连接上限的 429 错误响应。
+fn sse_limit_response() -> Response {
+  error_response(
+    StatusCode::TOO_MANY_REQUESTS,
+    codes::SSE_LIMIT,
+    "too many concurrent sse connections",
+  )
 }
 
 /// GET /v1/sessions/{key}/messages：读取会话历史。

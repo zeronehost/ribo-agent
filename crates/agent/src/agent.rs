@@ -33,6 +33,8 @@ pub struct BaseAgent {
   checkpoint: Option<CheckpointSink>,
   /// 预算限额；由装配层从 `[budget]` 注入，默认不限额。
   budget: BudgetConfig,
+  /// 回合前显式规划开关；由装配层从 `[session] planning` 注入，默认关闭。
+  planning: bool,
   /// 审批通道；由装配层按交互形态注入，`None` = 非交互（Ask fail-closed）。
   approval: Option<Arc<dyn ra_tools::approval::ApprovalChannel>>,
 }
@@ -49,6 +51,7 @@ impl BaseAgent {
       max_iterations: LoopConfig::DEFAULT_MAX_ITERATIONS,
       checkpoint: None,
       budget: BudgetConfig::default(),
+      planning: false,
       approval: None,
     }
   }
@@ -75,6 +78,15 @@ impl BaseAgent {
   /// 由装配层从 `[budget]` 段构造；未调用时全 0 = 不限额。
   pub fn with_budget(mut self, budget: BudgetConfig) -> Self {
     self.budget = budget;
+    self
+  }
+
+  /// 开启回合前显式规划（builder 风格，消费并返回自身）。
+  ///
+  /// 由装配层从 `[session] planning` 注入；未调用时默认关闭，规划
+  /// 阶段整体短路。
+  pub fn with_planning(mut self, planning: bool) -> Self {
+    self.planning = planning;
     self
   }
 
@@ -174,7 +186,8 @@ impl BaseAgent {
     let config = LoopConfig::for_session(&session)
       .with_attribution(attribution)
       .with_max_iterations(self.max_iterations)
-      .with_budget(self.budget.clone());
+      .with_budget(self.budget.clone())
+      .with_planning(self.planning);
     let config = match self.checkpoint.clone() {
       Some(sink) => config.with_checkpoint(sink),
       None => config,
@@ -224,7 +237,8 @@ impl BaseAgent {
     let config = LoopConfig::for_session(&session)
       .with_attribution(attribution)
       .with_max_iterations(self.max_iterations)
-      .with_budget(self.budget.clone());
+      .with_budget(self.budget.clone())
+      .with_planning(self.planning);
     let config = match self.checkpoint.clone() {
       Some(sink) => config.with_checkpoint(sink),
       None => config,

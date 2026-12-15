@@ -64,6 +64,11 @@ struct EventStreamState {
   // 被丢弃时，字段随状态一起 drop，`Drop` 实现触发取消令牌。
   #[allow(dead_code)]
   cancel: Option<DisconnectGuard>,
+  /// 并发 SSE 连接许可（`None` = 未配置上限）：存活期即占用名额，
+  /// 随流状态丢弃时归还信号量。
+  // 字段无读点是有意为之，同上：drop 归还即语义。
+  #[allow(dead_code)]
+  sse_permit: Option<tokio::sync::OwnedSemaphorePermit>,
   lag_count: usize,
   done: bool,
 }
@@ -179,11 +184,13 @@ async fn run_done(run: Option<&mut RunHandle>) -> Option<RunOutput> {
 /// `?stream=1` 的单次运行任务：其结束且两条缓冲区读空时关闭流，
 /// `None` 表示会话级持续订阅。慢消费者连续 lag 超阈值时断开。
 /// `cancel` 为断开取消守卫：流被丢弃（客户端断开）时触发令牌。
+/// `sse_permit` 为并发连接许可（`None` = 未配置上限）：随流丢弃归还。
 pub fn event_stream(
   rx: broadcast::Receiver<AgentEvent>,
   notes: Option<broadcast::Receiver<serde_json::Value>>,
   run: Option<RunHandle>,
   cancel: Option<DisconnectGuard>,
+  sse_permit: Option<tokio::sync::OwnedSemaphorePermit>,
 ) -> impl Stream<Item = Result<SseEvent, std::io::Error>> {
   futures::stream::unfold(
     EventStreamState {
@@ -193,6 +200,7 @@ pub fn event_stream(
       run_result: None,
       run_polled: false,
       cancel,
+      sse_permit,
       lag_count: 0,
       done: false,
     },
@@ -340,7 +348,7 @@ mod tests {
   async fn approval_notification_frames_merge_into_stream() {
     let (tx, rx) = broadcast::channel(16);
     let (ntx, notes) = broadcast::channel(16);
-    let mut stream = Box::pin(event_stream(rx, Some(notes), None, None));
+    let mut stream = Box::pin(event_stream(rx, Some(notes), None, None, None));
 
     ntx
       .send(serde_json::json!({
@@ -376,7 +384,7 @@ mod tests {
       .send(serde_json::json!({ "type": "approval_request", "request_id": "req-2" }))
       .expect("通知已广播");
 
-    let stream = event_stream(rx, Some(notes), Some(run), None);
+    let stream = event_stream(rx, Some(notes), Some(run), None, None);
     let frames: Vec<_> = stream.collect().await;
     assert_eq!(frames.len(), 1, "仅一条通知帧后关闭");
     let rendered = format!("{:?}", frames[0].as_ref().expect("帧构造成功"));
@@ -400,7 +408,7 @@ mod tests {
       ))
     });
 
-    let stream = event_stream(rx, None, Some(run), None);
+    let stream = event_stream(rx, None, Some(run), None, None);
     let frames: Vec<_> = stream.collect().await;
     assert_eq!(frames.len(), 1, "仅一条 run_error 帧后关闭");
     let rendered = format!("{:?}", frames[0].as_ref().expect("帧构造成功"));
@@ -421,7 +429,7 @@ mod tests {
     let (_tx, rx) = broadcast::channel::<AgentEvent>(16);
     let run = tokio::spawn(async { panic!("boom") });
 
-    let stream = event_stream(rx, None, Some(run), None);
+    let stream = event_stream(rx, None, Some(run), None, None);
     let frames: Vec<_> = stream.collect().await;
     assert_eq!(frames.len(), 1, "仅一条 run_error 帧后关闭");
     let rendered = format!("{:?}", frames[0].as_ref().expect("帧构造成功"));
@@ -442,7 +450,7 @@ mod tests {
     let (_tx, rx) = broadcast::channel::<AgentEvent>(16);
     let run = tokio::spawn(async { Ok(Vec::new()) });
 
-    let stream = event_stream(rx, None, Some(run), None);
+    let stream = event_stream(rx, None, Some(run), None, None);
     let frames: Vec<_> = stream.collect().await;
     assert!(frames.is_empty(), "正常结束不产出帧: {frames:?}");
   }

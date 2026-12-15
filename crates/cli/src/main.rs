@@ -209,9 +209,14 @@ async fn run_serve(args: &CliArgs, bind_override: Option<&str>) -> ExitCode {
       return ExitCode::FAILURE;
     }
   };
+  let limits = ra_server::ServerLimits {
+    rate_limit_per_minute: outcome.server.rate_limit_per_minute,
+    max_sse_connections: outcome.server.max_sse_connections,
+  };
   let config = match ra_server::ServerConfig::new(
     bind,
     outcome.server.tokens.clone(),
+    limits,
     outcome.server.cancel_on_disconnect,
   ) {
     Ok(config) => config,

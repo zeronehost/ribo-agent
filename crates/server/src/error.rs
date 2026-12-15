@@ -15,6 +15,8 @@ pub mod codes {
   pub const MODEL_NOT_FOUND: &str = "validation.model_not_found";
   pub const APPROVAL_NOT_FOUND: &str = "validation.approval_not_found";
   pub const APPROVAL_UNAVAILABLE: &str = "approval.not_found";
+  pub const RATE_LIMITED: &str = "server.rate_limited";
+  pub const SSE_LIMIT: &str = "server.sse_limit";
   pub const INTERNAL: &str = "server.internal";
 }
 
