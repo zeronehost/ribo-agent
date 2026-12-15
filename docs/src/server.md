@@ -32,9 +32,23 @@ ribo serve --bind 127.0.0.1:9000    # 命令行覆盖
 | `GET /v1/sessions` | 当前 token 可见的逻辑会话键列表 |
 | `POST /v1/sessions/{key}/stop` | 请求取消该会话的当前运行，返回 `{ "stopped": bool }` |
 | `POST /v1/sessions/{key}/model` | 会话内运行时切模型，body `{ "provider": "...", "model": "..." }`，返回 `{ "model": "provider/model", "temporary": true }`；不可达模型 400 `validation.model_not_found`，运行中 409 |
+| `GET /v1/sessions/{key}/model` | 读取会话内模型覆盖：`{ "provider": "...", "model": "...", "overridden": true }`；未覆盖时 provider/model 为 `null`、`overridden=false` |
+| `POST /v1/sessions/{key}/snapshot` | body `{ "name": "..." }`，给当前末尾节点打命名快照，返回 `{ "name": "..." }` |
+| `GET /v1/sessions/{key}/snapshots` | 快照记录数组（无快照时为空数组），每条含 `name` / `node_id` / `line` / `ts` / `run_id` |
+| `POST /v1/sessions/{key}/rollback` | body `{ "target": "..." }`，按节点 id 或快照名回滚，返回目标节点、放弃消息数与分支摘要；运行中 409，目标不存在 400 |
+| `GET /v1/sessions/{key}/usage` | 会话累计用量（总量 / 模型 / 工具三维），尚无用量时返回 `null` |
+| `POST /v1/sessions/{key}/steer` | body `{ "text": "..." }`，向挂起运行注入消息，返回 `{ "injected": bool }` |
 | `POST /v1/sessions/{key}/approvals/{request_id}` | 回传审批决策，body `{ "action": "approve" \| "deny" \| "edit", "note": "...", "args": {...}, "grant": {...} }`（见[人工审批](#人工审批)） |
 
 请求里的 `{key}` 是用户命名空间内的逻辑键，必须非空、不含 `/`、`..` 或反斜杠、长度不超过 128。非法键返回 400。
+
+## 会话维护
+
+快照、回滚、用量和模型查看对应 REPL 的 `/snapshot`、`/snapshots`、`/rollback`、`/usage` 与无参 `/model`，直接复用 Harness 的同一套能力。
+
+回滚参数先按节点 id 精确匹配，未命中再按快照名（重名取时间序最新）。目标落在当前叶的直系祖先链上时是 no-op：只切换活跃叶，`abandoned_messages` 为 0，不生成分支摘要；只有目标在另一分支上才放弃分叉段并生成摘要。旧分支始终保留。
+
+`steer` 对应 CLI/TUI「挂起审批期间把普通输入转成 steering」的行为。HTTP 没有「正在输入」的概念，所以单独成一个端点；没有活动运行时返回 `injected: false`，属于正常结果，不是失败。
 
 ## 多用户隔离
 
@@ -50,7 +64,7 @@ ribo serve --bind 127.0.0.1:9000    # 命令行覆盖
 |---|---|---|
 | `auth.invalid` | 401 | 缺失或错误的 token |
 | `validation.invalid_key` | 400 | 会话键非法 |
-| `validation.invalid_request` | 400 | 请求体不合法（如空文本） |
+| `validation.invalid_request` | 400 | 请求体不合法（空文本、空白快照名、回滚目标不存在等） |
 | `session.not_found` | 404 | 会话不存在（含跨用户探测） |
 | `validation.approval_not_found` | 404 | 审批请求不存在 / 已决策 / 已超时 / 跨用户（统一 404，不泄露存在性） |
 | `approval.not_found` | 404 | 宿主未装配审批通道（`ribo serve` 默认装配） |
@@ -90,8 +104,10 @@ API 规格由 utoipa 在编译期从 handler 注解生成，两个公开路由�
 
 | 路径 | 行为 |
 |---|---|
-| `GET /api-docs/openapi.json` | OpenAPI 3.1 规格 JSON，含全部端点、请求体 schema 与错误码 |
+| `GET /api-docs/openapi.json` | OpenAPI 3.1 规格 JSON，含全部端点、请求体 schema、200 成功响应体 schema 与错误码 |
 | `GET /docs` | 基于 Scalar 的 API 参考页（渲染器从公共 CDN 加载），数据源即上面的规格 |
+
+每个端点的 200 响应都声明了响应体结构：JSON 端点指向 `components.schemas` 里的专用 DTO（消息数组为 `MessageView`，另有停止、模型切换 / 查看、审批决策、快照、回滚、用量、注入等），无用量时响应为 `null`；两个 SSE 端点（`?stream=1` 的 messages 与 `/events`）声明为 `text/event-stream`。这些 DTO 在 `server/src/response.rs`，与实际返回 JSON 形状一致。
 
 这两个端点只描述 API 形态，不含用户数据；所有会话数据端点仍全部走 Bearer 鉴权。宿主内嵌 ra-server 时可用 `ra_server::ApiDoc::openapi()` 自行导出或聚合规格。注意：`/docs` 页面引用 CDN 脚本，离线环境直接消费 openapi.json。
 

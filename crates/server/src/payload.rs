@@ -30,6 +30,27 @@ pub struct ModelBody {
   pub model: Option<String>,
 }
 
+/// 快照打标请求体（`POST /v1/sessions/{key}/snapshot`）。
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct SnapshotBody {
+  /// 快照名；不得为空。
+  pub name: Option<String>,
+}
+
+/// 回滚请求体（`POST /v1/sessions/{key}/rollback`）。
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct RollbackBody {
+  /// 目标节点 id 或快照名；不得为空。
+  pub target: Option<String>,
+}
+
+/// 挂起运行期的消息注入请求体（`POST /v1/sessions/{key}/steer`）。
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct SteerBody {
+  /// 待注入文本；不得为空。
+  pub text: Option<String>,
+}
+
 /// 即席授权指令（approve 决策的可选携带项；落盘由审批通道实现方完成）。
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct ApprovalGrantBody {

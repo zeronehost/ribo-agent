@@ -9,6 +9,7 @@
 //! - [`validation`]：会话键校验与 `{actor}/{key}` 命名空间
 //! - [`error`]：统一错误 envelope 与稳定错误码
 //! - [`payload`]：请求体 / 查询参数模型（OpenAPI schema 来源）
+//! - [`response`]：200 成功响应体模型（OpenAPI schema 来源）
 //! - [`approval`]：HTTP 审批路由（通知经会话事件中心广播、决策经审批端点）
 //! - [`handlers`]：各路由 handler（含 utoipa 路径注解）
 //! - [`sse`]：broadcast 订阅 → SSE 帧桥接（事件流内合并审批通知帧）
@@ -29,6 +30,7 @@ pub mod error;
 pub mod handlers;
 pub mod openapi;
 pub mod payload;
+pub mod response;
 pub mod routes;
 pub mod sse;
 pub mod validation;

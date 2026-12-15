@@ -1,7 +1,8 @@
 //! OpenAPI 规格：utoipa 编译期生成，`/api-docs/openapi.json` 暴露。
 //!
-//! 路径注解在 [`crate::handlers`] 各 handler 上，schema 在
-//! [`crate::payload`] 与 [`crate::error`]；本模块只做汇总与端点。
+//! 路径注解在 [`crate::handlers`] 各 handler 上，请求 schema 在
+//! [`crate::payload`]、成功响应 schema 在 [`crate::response`]、错误 schema
+//! 在 [`crate::error`]；本模块只做汇总与端点。
 
 use axum::{
   Json,
@@ -16,7 +17,7 @@ use utoipa::OpenApi;
   info(
     title = "ribo HTTP API",
     version = env!("CARGO_PKG_VERSION"),
-    description = "多用户会话隔离的 HTTP 服务模式：驱动完整回合、读取历史、订阅事件流、停止运行与运行时切模型。所有会话路由需 `Authorization: Bearer <token>` 鉴权；token → 用户映射见服务配置 `[server.tokens]`。",
+    description = "多用户会话隔离的 HTTP 服务模式：驱动完整回合、读取历史、订阅事件流、停止运行、运行时切模型、命名快照与回滚、用量查询、挂起运行消息注入。所有会话路由需 `Authorization: Bearer <token>` 鉴权；token → 用户映射见服务配置 `[server.tokens]`。",
     contact(name = "ribo-agent")
   ),
   paths(
@@ -26,13 +27,35 @@ use utoipa::OpenApi;
     crate::handlers::get_events,
     crate::handlers::stop_session,
     crate::handlers::set_session_model,
+    crate::handlers::get_session_model,
+    crate::handlers::post_snapshot,
+    crate::handlers::get_snapshots,
+    crate::handlers::post_rollback,
+    crate::handlers::get_usage,
+    crate::handlers::post_steer,
     crate::handlers::post_approval,
   ),
   components(schemas(
     crate::payload::MessageBody,
     crate::payload::ModelBody,
+    crate::payload::SnapshotBody,
+    crate::payload::RollbackBody,
+    crate::payload::SteerBody,
     crate::payload::ApprovalBody,
     crate::payload::ApprovalGrantBody,
+    crate::response::MessageView,
+    crate::response::StoppedResponse,
+    crate::response::ModelSwitchResponse,
+    crate::response::SessionModelResponse,
+    crate::response::DecisionResponse,
+    crate::response::SnapshotSavedResponse,
+    crate::response::SnapshotEntry,
+    crate::response::RollbackResponse,
+    crate::response::UsageView,
+    crate::response::UsageCostView,
+    crate::response::ToolUsageView,
+    crate::response::SessionUsageView,
+    crate::response::SteeredResponse,
     crate::error::ErrorEnvelope,
     crate::error::ErrorBody,
   ))

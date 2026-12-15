@@ -11,8 +11,9 @@ use crate::{
   config::ServerConfig,
   error::config_error,
   handlers::{
-    get_events, get_messages, list_sessions, post_approval, post_message,
-    set_session_model, stop_session,
+    get_events, get_messages, get_session_model, get_snapshots, get_usage,
+    list_sessions, post_approval, post_message, post_rollback, post_snapshot,
+    post_steer, set_session_model, stop_session,
   },
   openapi::{docs_page, openapi_json},
 };
@@ -62,7 +63,15 @@ pub fn router(state: ServerState) -> Router {
     )
     .route("/v1/sessions/{key}/events", get(get_events))
     .route("/v1/sessions/{key}/stop", post(stop_session))
-    .route("/v1/sessions/{key}/model", post(set_session_model))
+    .route(
+      "/v1/sessions/{key}/model",
+      get(get_session_model).post(set_session_model),
+    )
+    .route("/v1/sessions/{key}/snapshot", post(post_snapshot))
+    .route("/v1/sessions/{key}/snapshots", get(get_snapshots))
+    .route("/v1/sessions/{key}/rollback", post(post_rollback))
+    .route("/v1/sessions/{key}/usage", get(get_usage))
+    .route("/v1/sessions/{key}/steer", post(post_steer))
     .route(
       "/v1/sessions/{key}/approvals/{request_id}",
       post(post_approval),

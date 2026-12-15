@@ -66,6 +66,11 @@ impl ApiError {
       ra_agent::error::MODEL_NOT_FOUND => {
         (StatusCode::BAD_REQUEST, codes::MODEL_NOT_FOUND)
       }
+      // 快照/回滚的目标不存在、会话无消息等属于请求无法处理的状态，
+      // 不是服务内部故障，统一回 400 由客户端修正参数。
+      ra_agent::error::CONTEXT_BUILD_ERROR => {
+        (StatusCode::BAD_REQUEST, codes::INVALID_REQUEST)
+      }
       _ => (StatusCode::INTERNAL_SERVER_ERROR, codes::INTERNAL),
     };
     Self {
