@@ -44,7 +44,9 @@ use crate::{
   session::Session,
   traits::{AgentEmitter, ToolProvider},
   turn_state::{TurnFinish, TurnPhase, TurnTracker},
-  types::{AgentContext, LoopConfig, LoopDeps, LoopOutcome, LoopReport},
+  types::{
+    AgentContext, LoopConfig, LoopDeps, LoopOutcome, LoopReport, RunAttribution,
+  },
 };
 
 /// 单条工具调用的终结产物：结果或错误（含源顺序索引，供回灌排序）。
@@ -64,7 +66,8 @@ struct ExecutedToolBatch {
   terminated: bool,
 }
 
-/// 由一批输入消息驱动一次完整运行（pi-rust `run_agent_loop` 同构）。
+/// 由一批输入消息驱动一次完整运行：流式请求 → 工具批执行 → follow-up，
+/// 直至终止条件满足或被取消。
 ///
 /// `input` 为空时按续跑语义校验转录（非空且最后一条不是助手消息），
 /// 等价 [`run_agent_loop_continue`]。
@@ -246,7 +249,7 @@ pub async fn run_agent_loop(
     }
   }
 }
-/// 无新 prompt 续跑（pi-rust `run_agent_loop_continue` 同构）。
+/// 无新 prompt 续跑：沿用会话当前转录继续推进循环。
 ///
 /// 前置校验与错误语义同 [`run_agent_loop`]（等价于 `input` 为空的调用）。
 pub async fn run_agent_loop_continue(
@@ -599,7 +602,7 @@ async fn run_loop(
 
       // 终止判定 B：先排水 steering 再查取消
       // 保证阻塞工具执行期间排队的消息进入本次转录，而非滞留队列；
-      // 下一次流调用观察到取消信号后产出 Aborted 终端消息（pi-rust 同序）
+      // 下一次流调用观察到取消信号后产出 Aborted 终端消息
       enter_and_emit(
         &mut tracker,
         TurnPhase::CheckingCancellation,
@@ -950,9 +953,41 @@ async fn execute_tool_batch(
     deps.tools.execution_mode(&call.name) == ToolExecutionMode::Sequential
   });
 
+  // 批量终止标志（共享）：after 钩子 EarlyStop 置位，顺序批发射
+  // 下一调用前检查；并行批全量已发射，标志无后续调度可停（与
+  // 「已发射的照常完成」一致）。
+  let halt_batch = Arc::new(std::sync::atomic::AtomicBool::new(false));
+  let mut identity = CtxIdentity::from_attribution(&config.attribution);
+  // 审批通道从回合配置贯通到工具执行上下文（交互形态装配注入）
+  identity.approval = config.approval.clone();
+
   let mut finalized: Vec<FinalizedToolCall> = Vec::with_capacity(calls.len());
   if sequential {
     for (index, call) in calls.iter().enumerate() {
+      // EarlyStop 生效：剩余调用不再发射，回灌 is_error 占位
+      // （工具结果与调用必须配对，协议完整性）。
+      if halt_batch.load(std::sync::atomic::Ordering::Relaxed) {
+        // 提前终止：剩余调用不再发射，回灌 is_error 占位
+        // （工具结果与调用必须配对，协议完整性）。
+        let halt_reason = format!(
+          "execution halted by an after-hook early stop; {} call(s) skipped",
+          calls.len() - index
+        );
+        for (offset, remaining) in calls[index..].iter().enumerate() {
+          let item = FinalizedToolCall {
+            index: index + offset,
+            tool_call_id: remaining.id.clone(),
+            tool_name: remaining.name.clone(),
+            result: Err(ra_tools::error::denied(
+              remaining.name.as_str(),
+              &halt_reason,
+            )),
+          };
+          emit_tool_end(emitter, &item).await;
+          finalized.push(item);
+        }
+        break;
+      }
       emitter
         .emit(AgentEvent::ToolExecutionStart {
           tool_call_id: call.id.clone(),
@@ -965,6 +1000,8 @@ async fn execute_tool_batch(
         call.clone(),
         index,
         config.signal.clone(),
+        identity.clone(),
+        Arc::clone(&halt_batch),
       )
       .await;
       emit_tool_end(emitter, &item).await;
@@ -985,11 +1022,14 @@ async fn execute_tool_batch(
       let tools = Arc::clone(&deps.tools);
       let call = call.clone();
       let signal = config.signal.clone();
+      let identity = identity.clone();
+      let halt = Arc::clone(&halt_batch);
       let tool_call_id = call.id.clone();
       let tool_name = call.name.clone();
       join_set.spawn(async move {
-        let inner =
-          tokio::spawn(execute_one_tool_inner(tools, call, index, signal));
+        let inner = tokio::spawn(execute_one_tool_inner(
+          tools, call, index, signal, identity, halt,
+        ));
         let result = match inner.await {
           Ok(result) => result.result,
           Err(join_error) => {
@@ -1080,15 +1120,56 @@ async fn emit_tool_end(
     .await;
 }
 
+/// 工具执行上下文的注入值：从回合归因提取，供 spawn 任务持有。
+///
+/// `run_id` 恒有值；`session_key` 由门面入口填充；`actor` /
+/// `request_id` 服务层贯通后填充（当前为 `None`，CLI 单用户语义）。
+#[derive(Clone)]
+struct CtxIdentity {
+  session_key: Option<String>,
+  actor: Option<String>,
+  run_id: Option<String>,
+  request_id: Option<String>,
+  /// 审批通道（交互形态装配时注入；`None` = 非交互 fail-closed）。
+  approval: Option<Arc<dyn ra_tools::approval::ApprovalChannel>>,
+}
+
+impl CtxIdentity {
+  fn from_attribution(attribution: &RunAttribution) -> Self {
+    Self {
+      session_key: attribution.session_key.clone(),
+      actor: attribution.actor.clone(),
+      run_id: Some(attribution.run_id.clone()),
+      request_id: attribution.request_id.clone(),
+      approval: None,
+    }
+  }
+}
+
 /// 执行单条工具调用：派生子取消令牌构造执行上下文。
+///
+/// 上下文注入回合归因（会话键 / 回合标识等，供钩子与审计区分来源）
+/// 与批量终止标志（after 钩子 EarlyStop 置位，调度器发射前检查）。
 async fn execute_one_tool_inner(
   tools: Arc<dyn ToolProvider>,
   call: ToolCall,
   index: usize,
   signal: CancellationToken,
+  identity: CtxIdentity,
+  halt_batch: Arc<std::sync::atomic::AtomicBool>,
 ) -> FinalizedToolCall {
   let child = signal.child_token();
-  let ctx = ToolContext::new(child, Arc::new(|_| {}));
+  let mut ctx = ToolContext::new(child, Arc::new(|_| {}))
+    .with_identity_parts(
+      identity.session_key,
+      identity.actor,
+      identity.run_id,
+      identity.request_id,
+    )
+    .with_halt_batch(halt_batch);
+  if let Some(approval) = identity.approval {
+    ctx = ctx.with_approval(approval);
+  }
   let result = tools.execute(call.clone(), ctx).await;
   FinalizedToolCall {
     index,
@@ -1913,6 +1994,75 @@ mod tests {
     );
   }
 
+  // 场景：顺序批内 after 钩子 EarlyStop（ctx 批量终止标志置位等价模拟）。
+  // 预期：首个调用正常完成并回灌；剩余调用不发射（无 start 事件），
+  // 以 is_error 占位回灌（tool.denied）；循环继续收敛 Completed。
+  #[tokio::test]
+  async fn after_hook_early_stop_halts_batch() {
+    let run = test_run_tuned(
+      vec![
+        complete_step(
+          StopReason::ToolUse,
+          assistant_with_tool_calls(vec![
+            tool_call("c1", "seq", serde_json::json!({})),
+            tool_call("c2", "seq", serde_json::json!({})),
+            tool_call("c3", "seq", serde_json::json!({})),
+          ]),
+        ),
+        complete_step(StopReason::Stop, text_assistant("done")),
+      ],
+      |session| {
+        MockTools::new(ToolBehavior::Ok)
+          .with_session(session)
+          .with_mode("seq", ToolExecutionMode::Sequential)
+          .with_call_behavior("c1", ToolBehavior::HaltBatch)
+      },
+      |config| config,
+    );
+
+    let report = drive(&run, input()).await.expect("正常收敛");
+
+    assert_eq!(report.outcome, LoopOutcome::Completed);
+    assert_eq!(run.provider.record().len(), 2, "循环应继续收敛");
+
+    // 只有 c1 真正执行；c2 / c3 未发射
+    let executed: Vec<String> =
+      run.tools.calls().iter().map(|c| c.id.clone()).collect();
+    assert_eq!(executed, vec!["c1"], "EarlyStop 后剩余调用不得执行");
+
+    // 事件：c1 有 start+end，c2 / c3 只有 end（is_error 占位）
+    let events = run.collector.snapshot();
+    let starts: Vec<&str> = events
+      .iter()
+      .filter_map(|e| match e {
+        AgentEvent::ToolExecutionStart { tool_call_id, .. } => {
+          Some(tool_call_id.as_str())
+        }
+        _ => None,
+      })
+      .collect();
+    assert_eq!(starts, vec!["c1"]);
+
+    // 回灌三条结果配对：c1 成功，c2 / c3 为 is_error
+    let results: Vec<(String, bool)> = report
+      .new_messages
+      .iter()
+      .filter_map(|m| match m {
+        Message::ToolResult(r) => Some((r.tool_call_id.clone(), r.is_error)),
+        _ => None,
+      })
+      .collect();
+    assert_eq!(
+      results,
+      vec![
+        ("c1".to_string(), false),
+        ("c2".to_string(), true),
+        ("c3".to_string(), true),
+      ],
+      "回灌按源顺序且剩余调用为 is_error 占位"
+    );
+  }
+
   // 场景：工具执行期间注入 steering（轮间排水语义）。
   // 预期：下一轮 LLM 前注入——第二次请求上下文包含注入消息；注入消息的
   // 进入转录事件位于第一轮 turn_end 之后；最终 Completed 且转录含注入。
@@ -2734,7 +2884,7 @@ mod tests {
     );
   }
 
-  // 场景：二期诊断随 LoopReport 返回（工具轮，2 次 LLM 调用）。
+  // 场景：工具轮的回合诊断随 LoopReport 返回（工具轮，2 次 LLM 调用）。
   // 预期：turn 为 Some；totals 为运行级总计（工具 1 次、流事件 2×2），
   // history 首条 from=None，metrics 含正的 LLM 耗时且 total 与 elapsed 一致。
   #[tokio::test]
@@ -2750,7 +2900,7 @@ mod tests {
     assert_eq!(report.outcome, LoopOutcome::Completed);
 
     let finish = report.turn.expect("Ok 路径应携带回合诊断");
-    // 运行级总计：跨轮求和（一期日志中末轮无工具显示 0 的问题在此闭合）
+    // 运行级总计：跨轮求和（末轮无工具时不为 0，保证每轮工具数可追溯）
     assert_eq!(finish.totals.tool_calls_total, 1);
     assert_eq!(finish.totals.tool_calls_completed, 1);
     assert_eq!(finish.totals.tool_calls_failed, 0);

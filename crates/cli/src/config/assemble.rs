@@ -10,6 +10,7 @@ use std::{
 use ra_agent::{
   adapter::ToolManagerAdapter,
   agent::BaseAgent,
+  events::AgentEvent,
   traits::ContextProvider,
   types::{CheckpointPolicy, LoopDeps},
   usage::BudgetConfig,
@@ -24,6 +25,9 @@ use ra_harness::{
   MemoryStore, PersistentSessionProvider, RuleExtractor, SkillRoot,
   SkillsLoader, SystemPromptBuilder, load_instructions,
 };
+
+use crate::audit::{AuditKind, AuditLogger, AuditRecord};
+use crate::config::grants::{GRANTS_FILE_NAME, GrantHook};
 use ra_plugins::acl::{PluginAcl, UrlPolicy};
 use ra_plugins::dispatcher::{
   DispatcherHandle, PluginEventDispatcher, Subscriptions,
@@ -78,6 +82,17 @@ pub struct CliSession {
   pub events: tokio::sync::broadcast::Receiver<ra_agent::events::AgentEvent>,
   pub mode: ConfigMode,
   pub warnings: Vec<String>,
+  /// 审批桥（REPL / TUI 交互形态装配；print / json 为默认值——通道
+  /// 未注入，`Ask` 维持 fail-closed 拒绝）。
+  pub approval_bridge: crate::approval::ApprovalBridge,
+  /// 审批请求流（REPL 主循环消费；未装配时为 `None`）。
+  pub approval_rx: Option<
+    tokio::sync::mpsc::UnboundedReceiver<ra_tools::approval::ApprovalRequest>,
+  >,
+  /// HTTP 审批路由（serve 模式装配；通知经会话事件中心广播、决策经
+  /// 审批端点回传。入口把它注入 `ServerState`；未装配时为 `None`，
+  /// `Ask` 维持 fail-closed 拒绝）。
+  pub http_approval: Option<ra_server::approval::HttpApprovalRouter>,
   /// 状态行数据：当前主模型归属的 provider（装配期取自 `[routing].default`）。
   pub provider_id: String,
   /// 状态行数据：当前主模型名。
@@ -346,6 +361,53 @@ fn validate_compression(outcome: &LoadOutcome) -> RiboResult<()> {
 /// - 通配规则遮蔽后序精确规则 → shadowing warning（不拒绝）。
 ///
 /// 任一引用悬空 → `config.routing_invalid`（fail-fast）。
+/// 用户配置模型 ID 合法性校验（启动期 fail-fast）。
+///
+/// `ModelId::parse` 拒绝空串 / 非法字符；校验前移到配置阶段，配置手误
+/// 得到带字段路径的结构化错误（`config.invalid_model_id`）而非装配期
+/// panic。校验覆盖所有进入 [`mid`] 的用户字段；mock 内置常量不受影响。
+fn validate_model_ids(outcome: &LoadOutcome) -> RiboResult<()> {
+  const CODE: &str = "invalid_model_id";
+  // (字段路径, 原始值) 逐项解析，首个非法项即报错
+  let mut fields: Vec<(String, &str)> = Vec::new();
+  for (i, p) in outcome.provider.providers.iter().enumerate() {
+    for m in &p.models {
+      fields.push((format!("[[providers]]#{i}.models.id"), m.id.as_str()));
+    }
+  }
+  fields.push((
+    "[routing].default.model".to_string(),
+    outcome.provider.routing.default.model.as_str(),
+  ));
+  for (i, rule) in outcome.provider.routing.fallback.iter().enumerate() {
+    if let Some(model) = &rule.match_rule.model {
+      fields
+        .push((format!("routing.fallback#{i}.match.model"), model.as_str()));
+    }
+    for target in &rule.targets {
+      if let FallbackTargetSchema::Model { provider: _, model } = target {
+        fields.push((
+          format!("routing.fallback#{i}.targets.model"),
+          model.as_str(),
+        ));
+      }
+    }
+  }
+  if let Some(model) = &outcome.compression.summarizer_model {
+    fields.push(("[compression].summarizer_model".to_string(), model.as_str()));
+  }
+  for (path, raw) in fields {
+    if let Err(err) = ModelId::parse(raw) {
+      return Err(ra_core::error::RiboError::new(
+        "config",
+        CODE,
+        format!("invalid model id at {path}: '{raw}' ({err})"),
+      ));
+    }
+  }
+  Ok(())
+}
+
 fn validate_routing_refs(outcome: &LoadOutcome) -> RiboResult<()> {
   const CODE: &str = "config.routing_invalid";
   let registered: std::collections::HashMap<&str, Vec<&str>> = outcome
@@ -523,9 +585,11 @@ fn compat_config_for(entry: &ProviderEntry) -> RiboResult<CompatConfig> {
 }
 
 /// 真实模式网关：逐条构造适配器注册 + 降级路由 + retry 参数。
-fn build_real_gateway(
-  outcome: &LoadOutcome,
-) -> RiboResult<(Arc<Gateway>, Model)> {
+///
+/// 返回未包 `Arc` 的 Gateway：自定义 provider 注册回调
+/// （[`assemble_with_extensions`]）需要在 `Arc` 封装前拿到
+/// `&mut Gateway`。
+fn build_real_gateway(outcome: &LoadOutcome) -> RiboResult<(Gateway, Model)> {
   let cfg = GatewayConfig {
     retry: RetryPolicy {
       initial_backoff: Duration::from_millis(outcome.retry.initial_backoff_ms),
@@ -630,7 +694,7 @@ fn build_real_gateway(
     })
     .collect();
   routes.insert_fallback_rules(rules);
-  let gateway = Arc::new(gateway.with_routes(routes));
+  let gateway = gateway.with_routes(routes);
   // 默认二元组定位主模型（load 阶段已校验存在性）
   let primary = outcome
     .provider
@@ -661,9 +725,9 @@ fn build_real_gateway(
 /// mock 模式网关：按脚本步骤构造（生产入口空脚本——回合以
 /// INVALID_REQUEST 终结属预期，mock 模式定位为「克隆即跑」的装配演示
 /// 与 E2E 基座；E2E 经 [`assemble_with_steps`] 精确供给脚本）。
-fn build_mock_gateway(
-  steps: Vec<MockStep>,
-) -> RiboResult<(Arc<Gateway>, Model)> {
+///
+/// 返回未包 `Arc` 的 Gateway：自定义 provider 注册在装配层统一处理。
+fn build_mock_gateway(steps: Vec<MockStep>) -> RiboResult<(Gateway, Model)> {
   let provider_id = pid("mock");
   let model = model_of("mock", MOCK_MODEL, "http://localhost", 8192);
   let mock = ra_provider::adapters::mock::MockProvider::new(
@@ -673,7 +737,7 @@ fn build_mock_gateway(
   );
   let mut gateway = Gateway::new(GatewayConfig::default());
   gateway.register(Arc::new(mock))?;
-  Ok((Arc::new(gateway), model))
+  Ok((gateway, model))
 }
 
 /// 把 schema 层 ACL 声明转换为运行时 [`PluginAcl`]（装配层唯一转换点）。
@@ -831,6 +895,12 @@ fn build_verify_policy(
 ) -> RiboResult<VerificationPolicy> {
   let verify = &outcome.plugins.verify;
   if !verify.require_signature {
+    // 插件已启用但来源校验关闭：manifest 与 wasm 可被任何有文件写权限
+    // 的主体替换。兼容性考虑不改动默认值，但必须给出显著警告
+    tracing::warn!(
+      plugins_enabled = outcome.plugins.enabled,
+      "plugin signature verification is DISABLED; wasm and manifest files are trusted as-is. Set [plugins.verify] require_signature = true for untrusted sources"
+    );
     return Ok(VerificationPolicy::development());
   }
   // 公钥白名单固定为相对 harness.root 的 .ribo/trusted_keys.json
@@ -1289,6 +1359,14 @@ pub fn assemble(outcome: &LoadOutcome) -> RiboResult<CliSession> {
 pub struct AssembleOptions {
   /// 允许跨源重复 plugin_id（首声明胜出，降级 Warning）。
   pub allow_duplicate_plugin_id: bool,
+  /// 装配审批通道桥并注入 agent（REPL / TUI 交互形态传 true）；
+  /// print / json 等非交互形态保持 false——`Ask` 维持 fail-closed
+  /// 拒绝。
+  pub interactive_approval: bool,
+  /// 装配 HTTP 审批路由并注入 agent（serve 模式传 true）：通知经
+  /// 会话事件中心广播为 SSE `approval_request` 帧，决策经
+  /// `POST /v1/sessions/{key}/approvals/{request_id}` 回传。
+  pub http_approval: bool,
 }
 
 /// 带选项的装配入口：CLI/TUI 传入 `--allow-duplicate-plugin-id` 等开关。
@@ -1301,7 +1379,7 @@ pub fn assemble_with_options(
   steps: Vec<MockStep>,
   options: AssembleOptions,
 ) -> RiboResult<CliSession> {
-  assemble_impl(outcome, steps, options)
+  assemble_impl(outcome, steps, options, Vec::new())
 }
 
 /// E2E 专用装配入口：mock 网关注入脚本步骤（步骤按 `stream` 调用
@@ -1314,10 +1392,37 @@ pub fn assemble_with_steps(
   outcome: &LoadOutcome,
   steps: Vec<MockStep>,
 ) -> RiboResult<CliSession> {
-  assemble_impl(outcome, steps, AssembleOptions::default())
+  assemble_impl(outcome, steps, AssembleOptions::default(), Vec::new())
 }
 
-/// 装配实现体（三入口共用的唯一实现）。
+/// SDK 扩展装配入口：注册自定义 API provider。
+///
+/// `custom_providers` 在装配层注册进 Gateway——宿主实现
+/// [`ra_provider::traits::Provider`] 后把实例传入本入口。注册纪律：
+/// 注册只发生在装配层，Gateway 是唯一持有者，Agent 只见
+/// Gateway；自带重试的 provider 会被网关校验拒绝
+/// （`RETRY_PROVIDER_REFUSED`），重复 ID 报 `DUPLICATE_PROVIDER`。
+/// 注册实例的 `(provider, model)` 二元组同时进入可达模型集快照，
+/// 因此 `/model`（[`Harness::set_session_model`]）可以切到自定义
+/// provider 的模型。
+///
+/// 形态说明：这里取「传入实例
+/// 列表」而非 `&mut Gateway` 回调——注册/校验路径与内置适配器完全
+/// 一致，且可达模型集无需宿主手工申报。
+///
+/// # Errors
+///
+/// 同 [`assemble`]；任一 provider 注册校验失败 → 启动致命。
+pub fn assemble_with_extensions(
+  outcome: &LoadOutcome,
+  steps: Vec<MockStep>,
+  options: AssembleOptions,
+  custom_providers: Vec<Arc<dyn ra_provider::traits::Provider>>,
+) -> RiboResult<CliSession> {
+  assemble_impl(outcome, steps, options, custom_providers)
+}
+
+/// 装配实现体（四入口共用的唯一实现）。
 ///
 /// # Errors
 ///
@@ -1326,7 +1431,10 @@ fn assemble_impl(
   outcome: &LoadOutcome,
   steps: Vec<MockStep>,
   options: AssembleOptions,
+  custom_providers: Vec<Arc<dyn ra_provider::traits::Provider>>,
 ) -> RiboResult<CliSession> {
+  // 用户配置模型 ID 合法性校验（手误 → 结构化错误而非装配期 panic）
+  validate_model_ids(outcome)?;
   // routing 引用校验（Real 模式 fail-fast）
   // 仅 Real 模式校验——mock 模式无 provider 注册，规则本就悬空属预期。
   if outcome.mode == ConfigMode::Real {
@@ -1335,10 +1443,16 @@ fn assemble_impl(
   // compression 数值范围校验（摘要模型注册校验按模式在函数内判定）
   validate_compression(outcome)?;
   // 网关
-  let (gateway, model) = match outcome.mode {
+  let (mut gateway, model) = match outcome.mode {
     ConfigMode::Real => build_real_gateway(outcome)?,
     ConfigMode::Mock => build_mock_gateway(steps)?,
   };
+  // 自定义 provider 注册：与内置适配器同批受网关
+  // 合法性校验约束，注册失败即启动致命。
+  for provider in &custom_providers {
+    gateway.register(provider.clone())?;
+  }
+  let gateway = Arc::new(gateway);
   // ctx 占比分母 / 侧栏 provider·model：model 后续移入 Compactor，先留存
   let context_window = model.context_window;
   let provider_id = model.provider.to_string();
@@ -1496,6 +1610,69 @@ fn assemble_impl(
   // 同时注入 `[tools.output]` 的截断配置（默认与内置工具上限对齐）。
   let manager =
     Arc::new(ToolManager::with_config(tool_manager_config_from(outcome)));
+  // 审计与授权基座：Global 域启用时生效，目录来源与
+  // 日志根目录一致。审计写入不走 tracing，写失败不中断。
+  let audit_logger: Option<Arc<AuditLogger>> = outcome
+    .code_trust
+    .as_ref()
+    .and_then(|ctx| ctx.global_root())
+    .map(|root| {
+      Arc::new(AuditLogger::open(&root.join(crate::audit::AUDIT_DIR_NAME)).unwrap_or_else(
+        |err| {
+          tracing::warn!(error = %err, "audit disabled: cannot open audit dir");
+          AuditLogger::disabled()
+        },
+      ))
+    });
+  // 进程内授权句柄：Global 域启用时有值（启动清理 + 即席授权落盘 +
+  // 会话关闭清理共用）
+  let mut grants_handle: Option<Arc<crate::config::grants::GrantsHandle>> =
+    None;
+  if let Some(logger) = audit_logger.as_ref() {
+    let global_root = outcome
+      .code_trust
+      .as_ref()
+      .and_then(|ctx| ctx.global_root())
+      .expect("global root exists when audit enabled");
+    // GrantHook 注册在钩子链最前：命中改判 Allow
+    // 不短路链，用户钩子的显式 Deny / Ask 仍然优先。
+    let grants_path = global_root.join(GRANTS_FILE_NAME);
+    // 启动清理：session scope 授权是进程内存态的落盘投影，重启无意义。
+    let handle = Arc::new(crate::config::grants::GrantsHandle::new(
+      grants_path.clone(),
+      Some(Arc::clone(logger)),
+    ));
+    let cleaned = handle.cleanup_startup_session_grants();
+    if cleaned > 0 {
+      tracing::info!(
+        removed = cleaned,
+        "stale session grants cleaned during assemble"
+      );
+    }
+    grants_handle = Some(handle);
+    manager.register_hook(Arc::new(GrantHook::new(
+      grants_path,
+      Some(Arc::clone(logger)),
+    )));
+    // 钩子审计事件 → 审计文件（hook_decision 记录）。
+    // 专用线程 + blocking_recv：装配可能在无 tokio runtime 的同步
+    // 上下文被调用（skills_paths 等测试），不能依赖当前 runtime。
+    if let Some(mut rx) = manager.take_audit_events() {
+      let logger = Arc::clone(logger);
+      std::thread::Builder::new()
+        .name("audit-hook-drain".into())
+        .spawn(move || {
+          while let Some(event) = rx.blocking_recv() {
+            logger.log(AuditRecord::from_hook_event(event));
+          }
+        })
+        .map_err(|err| {
+          tracing::warn!(error = %err, "audit hook drain thread spawn failed");
+          err
+        })
+        .ok();
+    }
+  }
   if outcome.tools.builtin_enabled {
     // fs 只读挂载点（取代资源域）
     let mounts = validate_fs_mounts(outcome)?;
@@ -1541,11 +1718,35 @@ fn assemble_impl(
   let (plugin_registry, loaded_plugins, subscriptions) =
     if outcome.plugins.enabled && project_code_trusted {
       let registry = PluginRegistry::new(Arc::clone(&manager));
-      let (loaded, subscriptions) = load_and_register_plugins(
+      // 插件加载留痕：成功逐条、失败整体，均写
+      // plugin_load 审计记录（失败时装配中止，先留痕再返回错误）。
+      let (loaded, subscriptions) = match load_and_register_plugins(
         outcome,
         &registry,
         options.allow_duplicate_plugin_id,
-      )?;
+      ) {
+        Ok((loaded, subscriptions)) => {
+          if let Some(logger) = audit_logger.as_ref() {
+            for pid in &loaded {
+              logger.log(AuditRecord::now(
+                AuditKind::PluginLoad,
+                pid.clone(),
+                "loaded",
+              ));
+            }
+          }
+          (loaded, subscriptions)
+        }
+        Err(err) => {
+          if let Some(logger) = audit_logger.as_ref() {
+            let mut record =
+              AuditRecord::now(AuditKind::PluginLoad, "*", "failed");
+            record.reason = Some(err.message().to_string());
+            logger.log(record);
+          }
+          return Err(err);
+        }
+      };
       tracing::info!(plugins = ?loaded, "plugins assembled");
       (Some(Arc::new(registry)), loaded, subscriptions)
     } else {
@@ -1576,9 +1777,59 @@ fn assemble_impl(
     model_max_tokens = budget.model_max_tokens,
     "budget limits configured"
   );
-  let agent = BaseAgent::new(deps, provider.clone())
+  let mut agent = BaseAgent::new(deps, provider.clone())
     .with_max_iterations(outcome.session.max_iterations)
     .with_budget(budget);
+  // 审批通道：交互形态（REPL / TUI）装配桥、serve 模式装配 HTTP 路由，
+  // 两者互斥；其余非交互形态不注入——Ask 维持 fail-closed 拒绝。
+  let (approval_bridge, approval_rx) = if options.interactive_approval {
+    let (bridge, rx) = crate::approval::ApprovalBridge::new();
+    (bridge, Some(rx))
+  } else {
+    (crate::approval::ApprovalBridge::default(), None)
+  };
+  // HTTP 审批路由：取事件中心共享克隆作通知出口（与 Harness 的 SSE
+  // 订阅共用同一组会话通道）；Global 域启用时接线即席授权落盘。
+  let http_approval = if options.http_approval {
+    let router =
+      ra_server::approval::HttpApprovalRouter::new(agent.session_event_hub());
+    let router = match grants_handle.as_ref() {
+      Some(handle) => {
+        let handle = Arc::clone(handle);
+        router.with_grant_hook(Arc::new(move |spec, session_key| {
+          if let Err(err) = handle.add_grant_inprocess(spec, session_key) {
+            tracing::warn!(
+              tool = %spec.tool,
+              session_key = %session_key,
+              error = %err.message(),
+              "in-process grant persist failed; approval still honored"
+            );
+          }
+        }))
+      }
+      None => router,
+    };
+    agent = agent
+      .with_approval(Arc::new(router.clone())
+        as Arc<dyn ra_tools::approval::ApprovalChannel>);
+    Some(router)
+  } else {
+    None
+  };
+  let agent = if options.interactive_approval {
+    // Global 域启用时接线即席授权落盘（批准 /approve-session 生效）
+    let bridge = match grants_handle.as_ref() {
+      Some(handle) => approval_bridge
+        .clone()
+        .with_grant_writer(Arc::clone(handle)),
+      None => approval_bridge.clone(),
+    };
+    agent.with_approval(
+      Arc::new(bridge) as Arc<dyn ra_tools::approval::ApprovalChannel>
+    )
+  } else {
+    agent
+  };
   // checkpoint 软阈值：0 表示该维度禁用（映射 usize::MAX），其余原样注入。
   let checkpoint_policy = checkpoint_policy_from(&outcome.session);
   tracing::info!(
@@ -1592,6 +1843,14 @@ fn assemble_impl(
     store,
     checkpoint_policy,
   );
+  // 会话关闭清理：session scope 授权随会话移除失效（裸键精确匹配；
+  // HTTP 规范化键的残留为死记录——评估永不命中，启动清理兜底）
+  if let Some(handle) = &grants_handle {
+    let handle = Arc::clone(handle);
+    harness = harness.with_on_session_removed(Arc::new(move |key: &str| {
+      handle.remove_session_grants(key);
+    }));
+  }
   // 写后投影与注入共享同一 Store；extractor 当前固定规则版。
   if let Some(memory) = &memory_store {
     harness = harness.with_memory_projection(
@@ -1602,8 +1861,69 @@ fn assemble_impl(
   }
   // 回滚分支摘要与上下文压缩共享同一 Compactor（仅消费渲染文本）。
   harness = harness.with_compactor(compactor, branch_summary_model);
+  // 可达模型集快照：注册表全部 (provider, model) 二元组，
+  // 供 `set_session_model` 校验。Gateway 不提供运行期查询接口，
+  // 装配期快照与路由实际可用集一致。
+  let reachable_models: HashSet<(ProviderId, ModelId)> = {
+    let mut set: HashSet<(ProviderId, ModelId)> = match outcome.mode {
+      ConfigMode::Real => outcome
+        .provider
+        .providers
+        .iter()
+        .flat_map(|entry| {
+          entry
+            .models
+            .iter()
+            .map(move |m| (pid(&entry.provider_id), mid(&m.id)))
+        })
+        .collect(),
+      ConfigMode::Mock => HashSet::from([(pid("mock"), mid(MOCK_MODEL))]),
+    };
+    // 自定义 provider 的模型同步进可达集：注册即切换可达。
+    for provider in &custom_providers {
+      for m in provider.models() {
+        set.insert((provider.id().clone(), m.id.clone()));
+      }
+    }
+    set
+  };
+  harness = harness.with_reachable_models(reachable_models);
   let harness = Arc::new(harness);
   let events = harness.subscribe(); // 透传
+
+  // 高危工具兜底留痕：观察事件源，无钩子注册也留痕。
+  // 高危名单 = fs.write / fs.edit，与钩子审计通道互为补充，不共用过滤。
+  if let Some(logger) = audit_logger.as_ref() {
+    let logger = Arc::clone(logger);
+    let mut rx = harness.subscribe();
+    // 同钩子排空：专用线程 + blocking_recv，不依赖调用方 runtime。
+    let spawned = std::thread::Builder::new()
+      .name("audit-high-risk".into())
+      .spawn(move || {
+        loop {
+          match rx.blocking_recv() {
+            Ok(AgentEvent::ToolExecutionStart {
+              tool_name, args, ..
+            }) => {
+              if matches!(tool_name.as_str(), "fs.write" | "fs.edit") {
+                let mut record =
+                  AuditRecord::now(AuditKind::ToolCall, tool_name, "start");
+                record.args_digest = Some(crate::audit::args_digest(&args));
+                logger.log(record);
+              }
+            }
+            Ok(_) => {}
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+              continue;
+            }
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+          }
+        }
+      });
+    if spawned.is_err() {
+      tracing::warn!("audit high-risk watcher thread spawn failed");
+    }
+  }
 
   // 插件事件分发器（装配只构造、不 spawn；spawn 由入口负责）。
   // 无订阅插件 → None：不构造、零开销、零行为变化。
@@ -1624,6 +1944,9 @@ fn assemble_impl(
     events,
     mode: outcome.mode,
     warnings,
+    approval_bridge,
+    approval_rx,
+    http_approval,
     context_window,
     provider_id,
     model_name,
@@ -2057,5 +2380,160 @@ mod compat_config_tests {
       compat_config_for(&entry("openai-chat", Some(schema))).unwrap_err();
     assert_eq!(err.code(), "config.invalid_compat");
     assert!(err.to_string().contains("bogus"));
+  }
+}
+
+/// 场景：assemble_with_extensions 注册自定义 provider。
+///
+/// 覆盖三件事：注册成功（网关校验通过）、模型进入可达集
+/// （set_session_model 可切到自定义模型）、切换落 override。
+#[cfg(test)]
+mod custom_provider_extension_tests {
+  use std::sync::Arc;
+
+  use super::*;
+  use crate::config::LoadOutcome;
+  use ra_provider::custom_provider::LineProtocolProvider;
+  use ra_provider::ids::ProviderId;
+  use ra_provider::model::Model;
+  use ra_provider::traits::Provider;
+
+  /// 无 providers 配置 → mock 模式装配。
+  ///
+  /// 返回 TempDir 一并保活：装配会校验 workspace root 存在，
+  /// TempDir 提前释放会让注册校验踩到不存在的目录。
+  fn mock_outcome() -> (LoadOutcome, tempfile::TempDir) {
+    let dir = tempfile::tempdir().expect("temp");
+    let path = dir.path().join("ribo.toml");
+    std::fs::write(&path, "").expect("write config");
+    (LoadOutcome::load(Some(&path), None), dir)
+  }
+
+  /// 构造示例自定义 provider（模型 line-proto/line-model）。
+  fn custom() -> Arc<dyn Provider> {
+    let provider_id =
+      ProviderId::parse("line-proto").expect("示例 provider ID 合法");
+    let model = Model::new(
+      provider_id.clone(),
+      ra_provider::ids::ModelId::parse("line-model").expect("合法模型 ID"),
+      "Line Protocol Model",
+      "http://localhost",
+    )
+    .with_context_window(8192)
+    .with_max_tokens(1024);
+    Arc::new(LineProtocolProvider::new(
+      provider_id,
+      vec![model],
+      vec!["hi there".to_string()],
+    )) as Arc<dyn Provider>
+  }
+
+  #[tokio::test]
+  async fn custom_provider_model_is_reachable_and_switchable() {
+    let (outcome, _keep) = mock_outcome();
+    assert_eq!(outcome.mode, ConfigMode::Mock);
+
+    let session = assemble_with_extensions(
+      &outcome,
+      Vec::new(),
+      AssembleOptions::default(),
+      vec![custom()],
+    )
+    .expect("装配应成功");
+
+    // 自定义 provider 的模型在可达集内：切换成功并落 override
+    session
+      .harness
+      .set_session_model("ext", "line-proto", "line-model")
+      .await
+      .expect("自定义 provider 模型应可切换");
+    let override_now = session.harness.session_model_override("ext").await;
+    assert_eq!(
+      override_now.map(|(p, m)| format!("{p}/{m}")),
+      Some("line-proto/line-model".to_string()),
+      "切换应落在会话 override 上"
+    );
+  }
+
+  #[tokio::test]
+  async fn duplicate_custom_provider_registration_is_fatal() {
+    let (outcome, _keep) = mock_outcome();
+    let Err(err) = assemble_with_extensions(
+      &outcome,
+      Vec::new(),
+      AssembleOptions::default(),
+      vec![custom(), custom()],
+    ) else {
+      panic!("重复 provider ID 注册应启动致命");
+    };
+    assert_eq!(err.code(), "provider.duplicate_provider");
+  }
+}
+
+#[cfg(test)]
+mod validate_model_id_tests {
+  use super::*;
+  use crate::config::LoadOutcome;
+
+  /// 构造空配置的 mock outcome（含保活 TempDir）。
+  fn mock_outcome() -> (LoadOutcome, tempfile::TempDir) {
+    let dir = tempfile::tempdir().expect("temp");
+    let path = dir.path().join("ribo.toml");
+    std::fs::write(&path, "").expect("write config");
+    (LoadOutcome::load(Some(&path), None), dir)
+  }
+
+  /// 场景：默认 mock 配置的模型 ID 全部合法。
+  #[test]
+  fn legal_ids_pass_validation() {
+    let (outcome, _keep) = mock_outcome();
+    assert!(validate_model_ids(&outcome).is_ok());
+  }
+
+  /// 场景：routing.default.model 为空串（配置手误 / 变量替换落空）。
+  ///
+  /// 预期：`config.invalid_model_id` 结构化错误，消息含字段路径，
+  /// 而非装配期 `ModelId::parse().expect()` panic。ModelId 只拒绝
+  /// 空串 / 纯空白（模型名由提供方定义，不收窄字符集）。
+  #[test]
+  fn invalid_default_model_is_rejected() {
+    let (mut outcome, _keep) = mock_outcome();
+    outcome.provider.routing.default.model = "  ".to_string();
+    let Err(err) = validate_model_ids(&outcome) else {
+      panic!("非法模型 ID 应被拒绝");
+    };
+    assert_eq!(err.code(), "invalid_model_id");
+    assert!(
+      err.to_string().contains("[routing].default.model"),
+      "错误消息应携带字段路径: {err}"
+    );
+  }
+
+  /// 场景：providers 声明中的模型 ID 非法。
+  #[test]
+  fn invalid_provider_model_is_rejected() {
+    let (mut outcome, _keep) = mock_outcome();
+    outcome
+      .provider
+      .providers
+      .push(crate::config::schema::ProviderEntry {
+        provider_id: "p1".to_string(),
+        adapter: "openai-chat".to_string(),
+        base_url: "http://localhost".to_string(),
+        api_key: String::new(),
+        models: vec![crate::config::schema::ModelEntry {
+          id: "".to_string(), // 空串非法
+          context_window: 8192,
+        }],
+        compat: None,
+      });
+    let Err(err) = validate_model_ids(&outcome) else {
+      panic!("空模型 ID 应被拒绝");
+    };
+    assert_eq!(err.code(), "invalid_model_id");
+    assert!(
+      err.to_string().contains("models.id"),
+      "错误消息应指向 providers.models 字段: {err}"
+    );
   }
 }

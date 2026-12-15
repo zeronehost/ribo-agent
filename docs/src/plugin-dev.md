@@ -103,6 +103,43 @@ mod plugin {
 
 > 工具短名在宿主侧自动加 `{plugin_id}__` 前缀暴露给模型，例如 `demo__echo`。
 
+## 宿主注册自定义 provider
+
+插件解决「工具面」扩展；当扩展点在「模型面」（企业内网协议、私有网关、测试桩）时，宿主实现
+`ra_provider::traits::Provider` trait，并通过装配入口注册进 Gateway。
+
+注册纪律（D2）：注册只发生在装配层，Gateway 是唯一持有者，Agent 只见 Gateway。注册实例与内置
+适配器同批受网关校验约束——模型列表不能为空、模型归属须与 provider id 一致、自带重试的实现会被
+拒绝（`provider.retry_provider_refused`），重复 ID 报 `provider.duplicate_provider`，任一失败
+启动即终止。
+
+```rust
+use ra_provider::custom_provider::LineProtocolProvider; // 行式 mock 协议示例，实现可对照
+
+// SDK 入口（自己的 Rust main / 服务装配处）：
+let session = ra_cli::config::assemble::assemble_with_extensions(
+    &outcome,
+    Vec::new(),
+    Default::default(),
+    vec![std::sync::Arc::new(LineProtocolProvider::new(
+        provider_id,
+        models,
+        replies,
+    ))],
+)?;
+```
+
+注册实例的 `(provider, model)` 二元组自动进入可达模型集快照，因此 REPL `/model`、HTTP
+`POST /v1/sessions/{key}/model`、RPC `set_model` 都可以切到自定义 provider 的模型。协议实现
+要点（契约见 `Provider` trait 文档）：
+
+1. 建流阶段失败（连接、认证、限流）返回 `Err`，且错误 stage 为 PreStream；
+2. 流内失败经 `ProviderEventStreamProducer::error` 终结，不让 `stream` 返回 `Err`；
+3. 实现内部不得自行重试（重试归属网关）；
+4. 必须实现 `Send + Sync`。
+
+HTTP / RPC 入口的自定义 provider 会话同样受各入口既有的鉴权与串行化约束，无需额外配置。
+
 ## 下一步
 
 - 了解工具函数可调用的宿主能力、错误约束与组件封装：[宿主 API 与组件契约](./plugin-api.md)

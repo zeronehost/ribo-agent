@@ -108,7 +108,7 @@ pub trait SessionProvider: Send + Sync {
   async fn cleanup_expired(&self, idle_after: Duration) -> usize;
 }
 
-/// 循环向外的唯一事件出口（pi-rust 同名 trait 的 async-trait 版）。
+/// 循环向外的唯一事件出口。
 #[async_trait::async_trait]
 pub trait AgentEmitter: Send + Sync {
   /// 异步发射：循环按调用序 await，保证事件顺序与发射顺序一致。

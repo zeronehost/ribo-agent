@@ -37,11 +37,11 @@ pub use self::{
 pub struct FsRoot {
   /// 规范化后的工作区根目录。
   root: PathBuf,
-  /// 具名根表（v3 fs.mounts）：scheme → 独立 FsRoot（只读）。
+  /// 具名根表（`[fs.mounts]` 配置）：scheme → 独立 FsRoot（只读）。
   /// 与主根同等的 校验（词法 + canonicalize 归属），域间不渗透。
   /// 空表 = 无挂载点，行为与单根一致。
   named_roots: HashMap<String, FsRoot>,
-  /// 本域是否只读（v3 挂载点恒为 true）。仅对具名域有意义；
+  /// 本域是否只读（挂载域恒为 true）。仅对具名域有意义；
   /// 主根恒为可写（保持既有 fs 行为）。
   read_only: bool,
   /// 域标识（错误信息用）；主根为 `project`。
@@ -188,7 +188,7 @@ impl FsRoot {
 
   /// 本地路径解析（不做 scheme 分派）：供主根与具名域共用。
   fn resolve_local(&self, raw: &str) -> RiboResult<PathBuf> {
-    // v3：主沙箱路径禁止访问 .ribo/ 内部目录（签名公钥/会话/插件）；
+    // 主沙箱路径禁止访问 .ribo/ 内部目录（签名公钥/会话/插件）；
     // 具名挂载域（domain_id != "project"）不受此限——它们由用户全局声明。
     if self.domain_id == "project" {
       let candidate = Path::new(raw);
@@ -427,11 +427,11 @@ mod tests {
     assert_eq!(err.code(), INVALID_ARGUMENTS);
   }
 
-  /// 场景（T4b）：主沙箱内 `.ribo/` 内部子树（trusted_keys.json、
+  /// 场景：主沙箱内 `.ribo/` 内部子树（trusted_keys.json、
   /// sessions/ 等）读写均被拒——黑名单，签名公钥 / 会话 / 插件
   /// 对模型不可见。
   #[test]
-  fn t4b_ribo_internal_subtree_is_forbidden() {
+  fn ribo_internal_subtree_is_forbidden() {
     let (_tmp, root) = fs_root("ribo-forbidden");
 
     // 相对路径读

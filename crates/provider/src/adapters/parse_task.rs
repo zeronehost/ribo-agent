@@ -16,8 +16,8 @@ use crate::{
   ids::{ModelId, ProviderId},
   options::CancelToken,
   stream::{
-    LineFlow, ProviderEvent, ProviderEventStreamProducer, SseFrame, SseParser,
-    StreamAggregator,
+    LineFlow, ProviderEvent, ProviderEventStreamProducer,
+    SSE_SIZE_LIMIT_EXCEEDED, SseFrame, SseParser, StreamAggregator,
   },
 };
 use ra_core::message::StopReason;
@@ -159,6 +159,11 @@ pub(crate) fn spawn_sse_task<F>(
                 }
               }
             }
+            // EOF 冲刷也可能触发尺寸上限（恶意提供方以超限尾字节收尾）
+            if !terminated_early && !consumer_gone && parser.overflowed() {
+              invalid_response(&mut producer, &aggregator, SSE_SIZE_LIMIT_EXCEEDED);
+              return;
+            }
             // finalize 幂等；未收到方言终结事件时按截断终结
             if !terminated_early && !consumer_gone {
               aggregator.finalize(&mut producer);
@@ -180,6 +185,12 @@ pub(crate) fn spawn_sse_task<F>(
             }
             if consumer_gone {
               break; // 停止解析；response 随任务结束 drop
+            }
+            // 行 / 帧尺寸超限：解析器已进入终态，以 INVALID_RESPONSE 收场。
+            // 恶意提供方发送无换行超长流时不再无界占用内存
+            if parser.overflowed() {
+              invalid_response(&mut producer, &aggregator, SSE_SIZE_LIMIT_EXCEEDED);
+              return;
             }
           }
 

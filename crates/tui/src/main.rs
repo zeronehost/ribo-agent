@@ -154,6 +154,10 @@ async fn main() -> ExitCode {
     Vec::new(),
     AssembleOptions {
       allow_duplicate_plugin_id: args.allow_duplicate_plugin_id,
+      // TUI 装配交互审批通道：审批请求进浮层卡片（y/n/s/e 键盘决策，
+      // /approve-edit 改参），Ask 挂起等待人工决策而非 fail-closed
+      interactive_approval: true,
+      http_approval: false,
     },
   ) {
     Ok(session) => session,

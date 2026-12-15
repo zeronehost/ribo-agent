@@ -3,6 +3,20 @@
 //! 与具体服务商无关：只实现 text/event-stream 的传输层惯例——
 //! 行切分（`\r\n` / `\n`）、注释跳过（`:` 前缀）、字段提取、帧边界（空行）。
 //! `[DONE]` 哨兵与 JSON 语义属方言层，由各适配器的 `dispatch_frame` 处理。
+//!
+//! # 资源上限
+//!
+//! 行缓冲与帧 data 均有字节硬上限（[`MAX_LINE_BYTES`] / [`MAX_FRAME_DATA_BYTES`]）：
+//! 超限即清空缓冲并置溢出标志，由调用方以 `INVALID_RESPONSE` 终结流。
+//! 恶意提供方持续发送无换行字节时不会无界占用客户端内存。
+
+/// 单行缓冲上限（1 MiB）：正常 SSE 行（JSON 增量）为 KB 量级，余量充足。
+pub(crate) const MAX_LINE_BYTES: usize = 1024 * 1024;
+/// 单帧 data 载荷上限（4 MiB）：与插件响应体上限同量级，防多行 data 累积无界。
+pub(crate) const MAX_FRAME_DATA_BYTES: usize = 4 * 1024 * 1024;
+/// 溢出后供调用方写日志 / 携带错误消息的固定文本。
+pub(crate) const SSE_SIZE_LIMIT_EXCEEDED: &str =
+  "sse line/frame exceeds size limit";
 
 /// 一帧完整的 SSE 数据：事件名（可选）+ data 载荷。
 #[derive(Debug)]
@@ -18,16 +32,23 @@ pub(crate) struct SseFrame {
 /// 批次式接口：每次 `feed` 返回本轮完成的帧，EOF 时 `finish` 冲刷残余。
 #[derive(Debug, Default)]
 pub(crate) struct SseParser {
-  /// 未成行的字节缓冲。
+  /// 未成行的字节缓冲（`scan` 之前的字节已消费）。
   buf: Vec<u8>,
+  /// `buf` 中已扫描过的偏移：增量扫描游标，避免每轮从头全量扫描。
+  scan: usize,
   /// 当前帧已收集的 data 载荷。
   data: String,
   /// 当前帧的事件名。
   event: Option<String>,
+  /// 行 / 帧任一超限后置位；置位后解析器进入终态，不再产出帧。
+  overflow: bool,
 }
 
 impl SseParser {
   /// 喂入新字节，返回随之完成的帧（空行触发，一次喂入可能完成多帧）。
+  ///
+  /// 行缓冲超过 [`MAX_LINE_BYTES`] 时清空内部状态并置溢出标志；
+  /// 调用方应随后用 [`SseParser::overflowed`] 检查并以错误终结流。
   ///
   /// # 参数
   ///
@@ -37,16 +58,38 @@ impl SseParser {
   ///
   /// 本轮喂入期间完成的帧，按到达顺序排列。
   pub(crate) fn feed(&mut self, bytes: &[u8]) -> Vec<SseFrame> {
-    // 第一步：并入缓冲，逐行消费
+    if self.overflow {
+      return Vec::new();
+    }
     self.buf.extend_from_slice(bytes);
+
+    // ===== 第一步：增量扫描行界，逐行消费 =====
     let mut frames = Vec::new();
-    // 以 '\n' 为行界反复取行；'\r\n' 的 '\r' 在行处理时剥离
-    while let Some(pos) = self.buf.iter().position(|&b| b == b'\n') {
-      // drain(..=pos) 连 '\n' 一并取出，剩余字节自动前移
-      let line_bytes: Vec<u8> = self.buf.drain(..=pos).collect();
-      // 行内必为完整 UTF-8（续字节不含 '\n'）；lossy 仅防提供方发送非法序列
-      let line = String::from_utf8_lossy(&line_bytes[..pos]);
+    // 以 '\n' 为行界反复取行；'\r\n' 的 '\r' 在行处理时剥离。
+    // 游标从上次停驻位置继续，长流下总扫描量为 O(n) 而非 O(n²)
+    while let Some(pos) = self.buf[self.scan..].iter().position(|&b| b == b'\n')
+    {
+      let pos = self.scan + pos;
+      // 先拷贝行字节再推进游标：lossy Cow 借用局部变量，避免与
+      // push_line 的 &mut self 冲突；行内必为完整 UTF-8（续字节不含 '\n'）
+      let line_bytes: Vec<u8> = self.buf[self.scan..pos].to_vec();
+      self.scan = pos + 1;
+      let line = String::from_utf8_lossy(&line_bytes);
       self.push_line(line.trim_end_matches('\r'), &mut frames);
+      if self.overflow {
+        return frames;
+      }
+    }
+
+    // ===== 第二步：空间回收与行长度上限 =====
+    // 已消费超过一半时一次性前移压缩，均摊成本 O(n)
+    if self.scan * 2 > self.buf.len() {
+      self.buf.drain(..self.scan);
+      self.scan = 0;
+    }
+    // 无换行字节持续到达超过上限：清空缓冲，杜绝内存无界增长
+    if self.buf.len() - self.scan > MAX_LINE_BYTES {
+      self.enter_overflow(&mut frames);
     }
     frames
   }
@@ -58,25 +101,49 @@ impl SseParser {
   /// 冲刷产生的帧（可能为空：流以空行正常收尾时无残余）。
   pub(crate) fn finish(&mut self) -> Vec<SseFrame> {
     let mut frames = Vec::new();
+    if self.overflow {
+      return frames;
+    }
 
     // 第一步：残余未换行字节补作最后一行
-    if !self.buf.is_empty() {
-      // mem::take 取出缓冲：Cow 借用 bytes 局部变量，避免与 push_line
-      // 的可变借用（&mut self）冲突
-      let bytes = std::mem::take(&mut self.buf);
+    if self.buf.len() > self.scan {
+      let bytes = self.buf[self.scan..].to_vec();
       let line = String::from_utf8_lossy(&bytes);
+      self.buf.clear();
+      self.scan = 0;
       self.push_line(line.trim_end_matches('\r'), &mut frames);
     }
 
     // 第二步：data 非空则无条件成帧
     // 末帧无空行触发的宽松兜底
-    if !self.data.is_empty() {
+    if !self.overflow && !self.data.is_empty() {
       frames.push(SseFrame {
         event: self.event.take(),
         data: std::mem::take(&mut self.data),
       });
     }
     frames
+  }
+
+  /// 是否发生过行 / 帧超限；置位后 [`SseParser`] 不再产出任何帧。
+  pub(crate) fn overflowed(&self) -> bool {
+    self.overflow
+  }
+
+  /// 进入溢出终态：清空全部缓冲与帧状态，释放内存并阻止后续产出。
+  fn enter_overflow(&mut self, frames: &mut Vec<SseFrame>) {
+    tracing::warn!(
+      line_limit = MAX_LINE_BYTES,
+      frame_limit = MAX_FRAME_DATA_BYTES,
+      "sse parser size limit exceeded, dropping stream buffers"
+    );
+    self.buf.clear();
+    self.buf.shrink_to_fit();
+    self.scan = 0;
+    self.data.clear();
+    self.event = None;
+    self.overflow = true;
+    frames.clear();
   }
 
   /// 处理单行：帧边界 / 注释 / 字段提取（`feed` 与 `finish` 共用）。
@@ -105,7 +172,12 @@ impl SseParser {
       };
       match field {
         "data" => {
-          // 多行 data 以 '\n' 连接为单帧载荷（SSE 规范）
+          // 多行 data 以 '\n' 连接为单帧载荷（SSE 规范）；
+          // 累积超上限即进入溢出终态（先追加再检查，行本身已受行上限约束）
+          if self.data.len() + value.len() > MAX_FRAME_DATA_BYTES {
+            self.enter_overflow(frames);
+            return;
+          }
           if !self.data.is_empty() {
             self.data.push('\n');
           }
@@ -154,6 +226,46 @@ mod tests {
   fn parser_drops_event_without_data() {
     let mut parser = SseParser::default();
     assert!(parser.feed(b"event: ping\n\n").is_empty());
+    assert!(parser.finish().is_empty());
+  }
+
+  /// 场景：恶意提供方持续发送无换行超长行。
+  ///
+  /// 预期：行缓冲超过 [`MAX_LINE_BYTES`] 即置溢出标志、清空缓冲，
+  /// 后续 feed / finish 不再产出任何帧。
+  #[test]
+  fn oversized_line_triggers_overflow() {
+    let mut parser = SseParser::default();
+    // 前半段合法数据先正常消费，随后单轮喂入超限的无换行字节
+    assert_eq!(parser.feed(b"data: {\"ok\":1}\n\n").len(), 1);
+    let huge = vec![b'a'; MAX_LINE_BYTES + 1];
+    let frames = parser.feed(&huge);
+    assert!(parser.overflowed());
+    assert!(frames.is_empty());
+
+    // 溢出为终态：缓冲已清空，继续喂入与 EOF 冲刷都无产出
+    assert!(parser.feed(b"data: x\n\n").is_empty());
+    assert!(parser.finish().is_empty());
+    assert!(parser.buf.is_empty());
+  }
+
+  /// 场景：多行 data 累积超过单帧上限。
+  ///
+  /// 预期：data 载荷超过 [`MAX_FRAME_DATA_BYTES`] 即置溢出标志；
+  /// 行本身未超上限时该场景由帧上限兜底。
+  #[test]
+  fn oversized_frame_data_triggers_overflow() {
+    let mut parser = SseParser::default();
+    // 每行均小于行上限，但累积超过帧上限
+    let chunk = "x".repeat(MAX_LINE_BYTES - 16);
+    for _ in 0..(MAX_FRAME_DATA_BYTES / chunk.len() + 2) {
+      let line = format!("data: {chunk}\n");
+      parser.feed(line.as_bytes());
+      if parser.overflowed() {
+        break;
+      }
+    }
+    assert!(parser.overflowed());
     assert!(parser.finish().is_empty());
   }
 }

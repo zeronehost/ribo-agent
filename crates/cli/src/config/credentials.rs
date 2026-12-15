@@ -1,10 +1,10 @@
 //! 凭证文件 `auth.toml` 的读写（首次使用即创建，无 migrate 概念）。
 //!
-//! 对应设计：`auth.toml` 是用户可编辑的 TOML，凭证不落 `ribo.toml`。
+//! `auth.toml` 是用户可编辑的 TOML，凭证不落 `ribo.toml`。
 //! 本模块用 [`toml_edit::DocumentMut`] 承载内容，从而**保留用户手写注释**
 //! ——重新登录只更新目标 provider 的字段，其他 provider 与注释原样保留。
 //!
-//! # 权限纪律（设计 R11）
+//! # 权限纪律
 //!
 //! 凭证文件在创建时设为 `0600`（Unix）；改写走"临时文件 + rename"，
 //! 并显式保留原文件权限（Windows 上退化为 ACL 检查）。日志不记录任何
@@ -259,7 +259,7 @@ fn set_credentials_permissions(temp: &Path, target: &Path) -> RiboResult<()> {
   #[cfg(not(unix))]
   {
     // Windows：凭证文件继承 temp 文件的默认 ACL；此处仅确认目标可写，
-    // 复杂的 ACL 精调留给部署侧（设计 R11 的退化策略）。
+    // 细粒度的 ACL 精调留给部署侧。
     let _ = temp;
     if target.exists() {
       let _ = std::fs::metadata(target);

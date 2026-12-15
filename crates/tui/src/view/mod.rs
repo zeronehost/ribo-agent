@@ -120,7 +120,30 @@ impl RootLayout {
     if let Some(text) = &state.overlay_text {
       render_text_overlay(frame, area, "提示", text);
     }
+    // 审批浮层最顶层（模态）：挂起未决策且非改参编辑态时显示
+    if let Some(req) = &state.pending_approval
+      && !state.approval_editing
+    {
+      render_text_overlay(frame, area, "待审批", &approval_card(req));
+    }
   }
+}
+
+/// 审批卡片正文：请求详情 + 键位提示（渲染与测试共用同一构造）。
+fn approval_card(req: &ra_tools::approval::ApprovalRequest) -> String {
+  let mut text =
+    format!("⛔ 待审批 {}（request_id: {}）\n", req.tool, req.request_id);
+  if !req.reason.is_empty() {
+    text.push_str(&format!("原因：{}\n", req.reason));
+  }
+  text.push_str(&format!("参数：{}\n", req.args_display));
+  if let Some(suggestion) = &req.suggested_edit {
+    text.push_str(&format!("改参建议：{suggestion}\n"));
+  }
+  text.push_str(
+    "\n[y] 批准  [n] 拒绝  [s] 批准并生成本会话授权  [e] 改参批准\n（挂起期间回合等待；/stop 取消回合，超时 fail-closed）",
+  );
+  text
 }
 
 impl Default for RootLayout {

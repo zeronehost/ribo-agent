@@ -11,6 +11,7 @@ use ra_core::error::for_error;
 
 use ra_cli::app::{Repl, StdinLineSource};
 use ra_cli::config::{LoadOutcome, resolve_config_path};
+use ra_cli::headless;
 use ra_cli::logging::init_file_logging_with_fallback;
 use ra_cli::render::TerminalRenderer;
 
@@ -52,6 +53,37 @@ async fn main() -> ExitCode {
       return ExitCode::FAILURE;
     }
   };
+
+  // serve 是长驻异步服务：先加载配置 + 装配 Harness，再交给服务层。
+  if let Some(ra_cli::cli_commands::SubCommand::Serve { bind }) = &args.command
+  {
+    return run_serve(&args, bind.as_deref()).await;
+  }
+
+  // 三种无头模式：装配 Harness 后驱动单次运行或 RPC 命令循环。
+  let headless_mode = match &args.command {
+    Some(ra_cli::cli_commands::SubCommand::Print { prompt, session }) => {
+      Some(HeadlessMode::Print {
+        prompt: prompt.clone(),
+        session: session.clone(),
+      })
+    }
+    Some(ra_cli::cli_commands::SubCommand::Json { prompt, session }) => {
+      Some(HeadlessMode::Json {
+        prompt: prompt.clone(),
+        session: session.clone(),
+      })
+    }
+    Some(ra_cli::cli_commands::SubCommand::Rpc { session }) => {
+      Some(HeadlessMode::Rpc {
+        session: session.clone(),
+      })
+    }
+    _ => None,
+  };
+  if let Some(mode) = headless_mode {
+    return run_headless(&args, mode).await;
+  }
 
   // 一次性子命令（装配前执行、打印后退出）
   if let Some(command) = &args.command {
@@ -111,9 +143,11 @@ async fn main() -> ExitCode {
     tracing::warn!(warning = %w, "config warning");
   }
 
-  // 装配
+  // 装配（REPL 交互形态：装配审批通道桥）
   let options = ra_cli::config::assemble::AssembleOptions {
     allow_duplicate_plugin_id: args.allow_duplicate_plugin_id,
+    interactive_approval: true,
+    http_approval: false,
   };
   let mut session = match ra_cli::config::assemble::assemble_with_options(
     &outcome,
@@ -146,6 +180,200 @@ async fn main() -> ExitCode {
   }
 }
 
+/// 启动 HTTP 服务模式：加载配置 → 装配 Harness → 交给 `ra-server`。
+async fn run_serve(args: &CliArgs, bind_override: Option<&str>) -> ExitCode {
+  let config_path = match resolve_config_path(args.config.as_deref()) {
+    Ok(path) => path,
+    Err(err) => {
+      eprintln!("配置路径错误：{}", for_error(&err));
+      return ExitCode::FAILURE;
+    }
+  };
+  let outcome = LoadOutcome::load_with_global(
+    config_path.as_deref(),
+    args.root.as_deref(),
+    args.global_dir.as_deref(),
+  );
+  if let Some(err) = &outcome.fatal_error {
+    eprintln!("配置错误：{}", for_error(err));
+    return ExitCode::FAILURE;
+  }
+
+  let bind = bind_override
+    .map(str::to_string)
+    .unwrap_or_else(|| outcome.server.bind.clone());
+  let bind = match bind.parse() {
+    Ok(addr) => addr,
+    Err(err) => {
+      eprintln!("监听地址 `{bind}` 非法：{err}");
+      return ExitCode::FAILURE;
+    }
+  };
+  let config =
+    match ra_server::ServerConfig::new(bind, outcome.server.tokens.clone()) {
+      Ok(config) => config,
+      Err(err) => {
+        eprintln!("服务配置错误：{}", for_error(&err));
+        return ExitCode::FAILURE;
+      }
+    };
+
+  let _log_guard = match init_file_logging_with_fallback(
+    &outcome.log_root(),
+    &outcome.harness.root,
+  ) {
+    Ok(guard) => guard,
+    Err(err) => {
+      eprintln!("日志初始化失败：{err}");
+      return ExitCode::FAILURE;
+    }
+  };
+
+  let options = ra_cli::config::assemble::AssembleOptions {
+    allow_duplicate_plugin_id: args.allow_duplicate_plugin_id,
+    // 服务模式：审批决策经 HTTP 端点回传、通知经 SSE approval_request 帧
+    interactive_approval: false,
+    http_approval: true,
+  };
+  let session = match ra_cli::config::assemble::assemble_with_options(
+    &outcome,
+    Vec::new(),
+    options,
+  ) {
+    Ok(session) => session,
+    Err(err) => {
+      tracing::error!(error = %for_error(&err), "serve harness assembly failed");
+      eprintln!("装配失败：{}", for_error(&err));
+      return ExitCode::FAILURE;
+    }
+  };
+  tracing::info!(address = %bind, "serve harness assembled");
+  // 审批路由注入服务状态：通知经会话事件中心广播、决策经审批端点回传
+  let approval_enabled = session.http_approval.is_some();
+  let state = match session.http_approval.clone() {
+    Some(router) => ra_server::server_state(session.harness.clone(), config)
+      .with_approval_router(router),
+    None => ra_server::server_state(session.harness.clone(), config),
+  };
+  tracing::info!(
+    address = %bind,
+    approval_enabled,
+    "http approval channel wired into server state"
+  );
+  match ra_server::serve_state(state).await {
+    Ok(()) => ExitCode::SUCCESS,
+    Err(err) => {
+      tracing::error!(error = %for_error(&err), "http server stopped with error");
+      eprintln!("服务错误：{}", for_error(&err));
+      ExitCode::FAILURE
+    }
+  }
+}
+
+/// 无头模式：装配 Harness 后按 print / json / rpc 分流。
+enum HeadlessMode {
+  Print { prompt: String, session: String },
+  Json { prompt: String, session: String },
+  Rpc { session: String },
+}
+
+/// 启动无头模式：加载配置 → 装配 Harness → 驱动对应入口。
+async fn run_headless(args: &CliArgs, mode: HeadlessMode) -> ExitCode {
+  let config_path = match resolve_config_path(args.config.as_deref()) {
+    Ok(path) => path,
+    Err(err) => {
+      eprintln!("配置路径错误：{}", for_error(&err));
+      return ExitCode::FAILURE;
+    }
+  };
+  let outcome = LoadOutcome::load_with_global(
+    config_path.as_deref(),
+    args.root.as_deref(),
+    args.global_dir.as_deref(),
+  );
+  if let Some(err) = &outcome.fatal_error {
+    eprintln!("配置错误：{}", for_error(err));
+    return ExitCode::FAILURE;
+  }
+
+  let _log_guard = match init_file_logging_with_fallback(
+    &outcome.log_root(),
+    &outcome.harness.root,
+  ) {
+    Ok(guard) => guard,
+    Err(err) => {
+      eprintln!("日志初始化失败：{err}");
+      return ExitCode::FAILURE;
+    }
+  };
+  tracing::info!(mode = ?outcome.mode, "headless mode config loaded");
+
+  let options = ra_cli::config::assemble::AssembleOptions {
+    allow_duplicate_plugin_id: args.allow_duplicate_plugin_id,
+    // rpc 模式经 NDJSON 协议回传审批决策，装配审批桥；print / json
+    // 无人工通道，Ask 维持 fail-closed 拒绝
+    interactive_approval: matches!(mode, HeadlessMode::Rpc { .. }),
+    http_approval: false,
+  };
+  let mut session = match ra_cli::config::assemble::assemble_with_options(
+    &outcome,
+    Vec::new(),
+    options,
+  ) {
+    Ok(session) => session,
+    Err(err) => {
+      eprintln!("装配失败：{}", for_error(&err));
+      return ExitCode::FAILURE;
+    }
+  };
+  session.spawn_event_dispatcher();
+
+  let result = match mode {
+    HeadlessMode::Print {
+      prompt,
+      session: key,
+    } => match headless::run_print(&session, &key, &prompt).await {
+      Ok(text) => {
+        println!("{text}");
+        Ok(true)
+      }
+      Err(err) => {
+        eprintln!("{}: {}", err.code(), err.message());
+        Err(())
+      }
+    },
+    HeadlessMode::Json {
+      prompt,
+      session: key,
+    } => match headless::run_json(&session, &key, &prompt).await {
+      Ok(ok) => Ok(ok),
+      Err(err) => {
+        eprintln!("{}: {}", err.code(), err.message());
+        Err(())
+      }
+    },
+    HeadlessMode::Rpc { session: key } => {
+      // rpc 装配形态下审批流必然存在；take 后交给 run_rpc 主循环分发
+      let approval = match session.approval_rx.take() {
+        Some(rx) => Some((session.approval_bridge.clone(), rx)),
+        None => None,
+      };
+      match headless::run_rpc(&session, &key, approval).await {
+        Ok(()) => Ok(true),
+        Err(err) => {
+          eprintln!("{}: {}", err.code(), err.message());
+          Err(())
+        }
+      }
+    }
+  };
+  session.shutdown_event_dispatcher().await;
+  match result {
+    Ok(true) => ExitCode::SUCCESS,
+    Ok(false) | Err(()) => ExitCode::FAILURE,
+  }
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
@@ -175,6 +403,11 @@ mod tests {
       (vec!["ribo", "plugins", "list"], "plugins list"),
       (vec!["ribo", "doctor"], "doctor"),
       (vec!["ribo", "doctor", "--live"], "doctor --live"),
+      (vec!["ribo", "serve"], "serve"),
+      (vec!["ribo", "print", "hi"], "print"),
+      (vec!["ribo", "json", "hi"], "json"),
+      (vec!["ribo", "rpc"], "rpc"),
+      (vec!["ribo", "replay", "--session", "s"], "replay"),
     ];
     for (argv, label) in cases {
       let args = CliArgs::try_parse_from(argv)

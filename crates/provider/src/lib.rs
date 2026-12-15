@@ -18,6 +18,7 @@
 pub mod adapters;
 pub mod compat;
 pub mod context;
+pub mod custom_provider;
 pub mod error;
 pub mod gateway;
 pub mod ids;

@@ -237,7 +237,7 @@ pub fn memory_record_id(
     .collect()
 }
 
-/// 记忆提取器（F2 实现具体规则）。签名不含时间戳：提取器把
+/// 记忆提取器。签名不含时间戳：提取器把
 /// `created_at` 填 0 占位，由投影器统一回填。
 #[async_trait]
 pub trait MemoryExtractor: Send + Sync {

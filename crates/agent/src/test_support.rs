@@ -181,6 +181,9 @@ pub enum ToolBehavior {
   Hang,
   /// 真实睡眠指定毫秒后成功（并行完成序 / 顺序执行测试用）。
   Sleep(u64),
+  /// 置位 ctx 批量终止标志后成功（after 钩子 EarlyStop 的等价模拟，
+  /// 顺序批调度器跳过后续调用测试用）。
+  HaltBatch,
 }
 
 /// 可编程工具桩：替代真实 `ToolManager`，记录调用并按调用 ID 派发行为。
@@ -299,6 +302,11 @@ impl ToolProvider for MockTools {
         ..text_result("terminate")
       }),
       ToolBehavior::Panic => panic!("mock tool panic"),
+      ToolBehavior::HaltBatch => {
+        // 等价模拟 after 钩子 EarlyStop：置位共享批量终止标志
+        ctx.halt_batch();
+        Ok(text_result("halted batch"))
+      }
       ToolBehavior::Steer => {
         // 执行期间向会话注入 steering，验证轮间排水语义
         if let Some(session) = &self.session {

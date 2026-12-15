@@ -12,6 +12,7 @@
 - **compression 层**：上下文压缩
 - **session 层**：REPL 会话状态
 - **tools 层**：内置工具开关
+- **approval 层**：人工审批（HITL）风险策略
 - **harness 层**：运行环境（工作空间根）
 - **global 层**：全局域（跨项目目录）
 
@@ -92,7 +93,7 @@ API 端点。
 - 类型：`[providers.compat]` 表（可选）
 - 默认值：缺省（全部字段等于现行为）
 
-per-provider 兼容开关（43 号），给「号称 OpenAI 兼容」的内网网关关掉
+per-provider 兼容开关，给「号称 OpenAI 兼容」的内网网关关掉
 小差异用，不改代码。不写此段配置零行为变化。
 
 ```toml
@@ -345,6 +346,82 @@ checkpoint 兜底写盘的轮次阈值，按本回合自上次快照以来经过
 
 > 与 compat 开关的衔接：若 provider 配了 `supports_usage_in_streaming = false`，其用量上报为 0，账本如实累计为 0，不会误判为超限，也不会推断补值——此时预算额度实际不起作用，需要换用上报 usage 的通道。
 
+## approval 层
+
+人工审批（HITL）风险策略：按规则把工具调用改判为放行 / 拒绝 / 人工确认，审批交互形态见[工具钩子](./hooks.md#人工审批)。整段缺省时无规则、不干预（未装配风险策略，工具调用维持既有钩子语义），旧配置零行为变化。
+
+### approval.timeout_secs
+
+- 类型：`u64`
+- 默认值：`120`
+
+审批等待超时秒数，到期 fail-closed 拒绝（`tool.denied`，理由标注超时）。
+
+### approval.max_edit_retries
+
+- 类型：`usize`
+- 默认值：`3`
+
+同一请求改参校验失败上限：`edit` 决策的新参数重过 schema 校验，失败保持挂起等待再次决策，累计失败达上限后拒绝（防死循环）。
+
+### approval.rules
+
+- 类型：`[[approval.rules]]` 数组
+- 默认值：空
+
+风险策略规则，按声明顺序求值、首条命中生效。装配层据此注入钩子链尾策略（在授权钩子与用户钩子之后评估）：命中 `allow` 直接放行、`deny` 拒绝执行、`ask` 转人工审批、`ask_with_edit` 转审批并附改参建议。授权（grants）命中后仍会过本策略——授权只降默认审批要求，不越过显式规则。
+
+单条规则字段：
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `tool` | string | 必填，工具名精确匹配 |
+| `params` | map<string, string> | 参数谓词：顶层键 → 值模式，`*` 全段 / `前缀*` 前缀 / 精确；缺省不比对参数 |
+| `action` | string | 必填：`allow` / `deny` / `ask` / `ask_with_edit` |
+| `edit_suggestion` | map<string, string>? | 改参预填建议（仅 `ask_with_edit` 有意义；缺省时该动作退化为 `ask`，装配层输出警告） |
+| `note` | string? | 策略说明（deny 理由与审批卡片展示） |
+
+```toml
+[approval]
+timeout_secs = 60
+
+[[approval.rules]]
+tool = "fs.write"
+params = { path = "/etc/*" }
+action = "ask_with_edit"
+edit_suggestion = { path = "/tmp/out" }
+note = "系统目录写入需人工确认"
+
+[[approval.rules]]
+tool = "fs.rm"
+action = "deny"
+note = "删除操作一律拒绝"
+```
+
+## server 层
+
+HTTP 服务模式的绑定地址与 token 映射。只在 `ribo serve` 下生效，REPL 与其他子命令不读取这一段。
+
+### server.bind
+
+- 类型：`String`
+- 默认值：`127.0.0.1:8080`
+
+监听地址。`--bind` 命令行参数优先。生产环境应放在反向代理后面，由反代负责 HTTPS 终结。
+
+### server.tokens
+
+- 类型：`map<string, string>`（token → 用户标识）
+- 默认值：空表
+
+```toml
+[server.tokens]
+"my-secret-token" = "alice"
+"another-token" = "bob"
+```
+
+每个 token 映射一个用户标识。请求必须在 `Authorization: Bearer <token>` 里带一个完全匹配的 token；token 为空表时服务拒绝启动。token 映射决定会话命名空间：`{用户}/{请求键}`，不同用户的同名键互不可见。详见[HTTP 服务模式](./server.md)。
+
 ## tools 层
 
 ### tools.builtin_enabled
@@ -401,8 +478,10 @@ checkpoint 兜底写盘的轮次阈值，按本回合自上次快照以来经过
 ## global 层
 
 `[global]` 控制全局域本身（用户级配置的存放位置）。全局域目录内的
-`settings.toml` / `auth.toml` / `trusted_projects.toml` / 只读挂载点，
-见[用户级配置（全局域）](./global.md)。
+`settings.toml` / `auth.toml` / `trusted_projects.toml` / `grants.toml` /
+只读挂载点，见[用户级配置（全局域）](./global.md)。`audit/` 目录是
+审计日志落点（见[审计与授权](./audit-grants.md)）：审计默认开启、
+**无关闭开关**（验收即不可关闭，只能定位目录），随 Global 域生效。
 
 ### global.enabled
 

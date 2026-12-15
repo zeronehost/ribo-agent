@@ -92,6 +92,12 @@ pub struct RunAttribution {
   pub run_id: String,
   /// 产出归集器：失败路径由 `run_agent_loop` 填充，成功路径保持为空。
   pub produced: Arc<Mutex<Vec<Message>>>,
+  /// 会话键（门面入口自动填充；工具钩子 / 审计按会话区分时使用）。
+  pub session_key: Option<String>,
+  /// 请求主体标识（token 对应的用户；服务层贯通后填充，当前留空）。
+  pub actor: Option<String>,
+  /// 外部请求标识（HTTP 请求 ID / RPC 命令 ID；同上留空）。
+  pub request_id: Option<String>,
 }
 
 impl RunAttribution {
@@ -100,6 +106,9 @@ impl RunAttribution {
     Self {
       run_id: generate_run_id(),
       produced: Arc::new(Mutex::new(Vec::new())),
+      session_key: None,
+      actor: None,
+      request_id: None,
     }
   }
 }
@@ -177,7 +186,7 @@ impl core::fmt::Debug for CheckpointSink {
 /// 队列与取消信号按会话注入：[`LoopConfig::for_session`] 复用会话内聚的
 /// 队列与取消根，使外部注入（steer / follow_up）与停止（stop）能
 /// 直接影响运行中的循环。
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct LoopConfig {
   /// 最大迭代轮数（一"轮" = 一次助手响应 + 其工具批），超限返回
   /// `agent.max_iterations` 错误。
@@ -199,6 +208,10 @@ pub struct LoopConfig {
   /// 会话用量账本句柄；由 [`LoopConfig::for_session`] 从会话
   /// 取得同一份 `Arc`，使循环记账与展示端读到同一累计值。
   pub usage: std::sync::Arc<UsageLedger>,
+  /// 审批通道：`None` = 非交互模式，before 钩子 `Ask` 维持 fail-closed
+  /// 拒绝；交互形态（REPL / TUI / RPC / HTTP）装配时注入，使工具执行
+  /// 链能挂起等待人工决策。
+  pub approval: Option<Arc<dyn ra_tools::approval::ApprovalChannel>>,
 }
 
 impl LoopConfig {
@@ -222,6 +235,8 @@ impl LoopConfig {
       checkpoint: None,
       budget: BudgetConfig::default(),
       usage: session.usage().clone(),
+      // 审批通道由宿主装配层按交互形态注入；缺省无通道
+      approval: None,
     }
   }
 
@@ -255,6 +270,31 @@ impl LoopConfig {
   pub fn with_budget(mut self, budget: BudgetConfig) -> Self {
     self.budget = budget;
     self
+  }
+
+  /// 注入审批通道（builder 风格，消费并返回自身）。
+  ///
+  /// 交互形态装配时调用；非交互模式（print / json）不注入，工具执行
+  /// 链遇 `Ask` 时维持 fail-closed 拒绝。
+  pub fn with_approval(
+    mut self,
+    approval: Arc<dyn ra_tools::approval::ApprovalChannel>,
+  ) -> Self {
+    self.approval = Some(approval);
+    self
+  }
+}
+
+impl core::fmt::Debug for LoopConfig {
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    // 审批通道为 trait 对象不可打印，只输出通道有无与确定性字段
+    f.debug_struct("LoopConfig")
+      .field("max_iterations", &self.max_iterations)
+      .field("signal_cancelled", &self.signal.is_cancelled())
+      .field("run_id", &self.attribution.run_id)
+      .field("has_checkpoint", &self.checkpoint.is_some())
+      .field("has_approval", &self.approval.is_some())
+      .finish()
   }
 }
 

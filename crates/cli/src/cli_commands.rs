@@ -13,7 +13,9 @@ use clap::Subcommand;
 use ra_core::error::{RiboError, RiboResult, Severity};
 use ra_harness::{SkillDiagnosticCode, SkillsLoader};
 
+use crate::audit::{AuditKind, AuditLogger, AuditRecord};
 use crate::config::credentials::AuthConfig;
+use crate::config::grants::{GRANTS_FILE_NAME, GrantInput, GrantScope, Grants};
 use crate::config::trust::TrustedProjects;
 use crate::config::{ConfigMode, ConfigOrigin, LoadOutcome};
 
@@ -36,6 +38,11 @@ pub enum SubCommand {
     #[command(subcommand)]
     action: TrustAction,
   },
+  /// 工具授权：`grants add|list|revoke`（临时 / 限时授权）
+  Grants {
+    #[command(subcommand)]
+    action: GrantsAction,
+  },
   /// 配置诊断：`config --show-origin | --explain`
   Config {
     /// 显示每个字段的来源域
@@ -55,6 +62,34 @@ pub enum SubCommand {
     /// 开启真实模型连通探测（默认关闭，不访问网络、不要求密钥）
     #[arg(long)]
     live: bool,
+  },
+  /// HTTP 服务模式：多用户隔离，按 token 分配会话命名空间
+  Serve {
+    /// 覆盖 `[server].bind` 的监听地址
+    #[arg(long, value_name = "ADDR")]
+    bind: Option<String>,
+  },
+  /// 无头单次运行：stdout 只输出最终助手文本，错误摘要走 stderr
+  Print {
+    /// 用户提示文本
+    prompt: String,
+    /// 会话键（默认 `default`）
+    #[arg(long, value_name = "KEY", default_value = "default")]
+    session: String,
+  },
+  /// 无头单次运行：stdout 输出 NDJSON 事件流，末行附 run_end 摘要
+  Json {
+    /// 用户提示文本
+    prompt: String,
+    /// 会话键（默认 `default`）
+    #[arg(long, value_name = "KEY", default_value = "default")]
+    session: String,
+  },
+  /// 无头 RPC：stdin 逐行读 NDJSON 命令，stdout 逐行回 NDJSON 响应与事件
+  Rpc {
+    /// 未显式指定 session 时使用的会话键
+    #[arg(long, value_name = "KEY", default_value = "default")]
+    session: String,
   },
   /// 调试回放：只读回放历史 run，逐步推进停在工具调用边界
   Replay {
@@ -118,6 +153,34 @@ pub enum TrustAction {
 }
 
 #[derive(Debug, Subcommand)]
+pub enum GrantsAction {
+  /// 添加工具授权（默认 oneshot；授权动作本身写审计）
+  Add {
+    /// 精确工具名（如 fs.write；不做参数谓词模式授权）
+    tool: String,
+    /// 范围：oneshot（默认，命中一次即失效）| ttl（限时）
+    #[arg(long, value_name = "SCOPE")]
+    scope: Option<String>,
+    /// ttl 有效秒数（仅 --scope ttl 时允许）
+    #[arg(long, value_name = "SECS")]
+    ttl_secs: Option<u64>,
+    /// 会话限定（仅 ttl：该授权只在指定会话键生效）
+    #[arg(long, value_name = "KEY")]
+    session: Option<String>,
+    /// 备注（审批人信息等）
+    #[arg(long)]
+    note: Option<String>,
+  },
+  /// 列出全部授权
+  List,
+  /// 撤销指定 id 的授权
+  Revoke {
+    /// 授权 id（grants list 查看）
+    id: String,
+  },
+}
+
+#[derive(Debug, Subcommand)]
 pub enum PluginsAction {
   /// 列出插件条目与只读挂载点（取代插件域）
   List,
@@ -163,11 +226,25 @@ pub fn execute(
   global_dir: Option<&Path>,
 ) -> RiboResult<String> {
   match command {
+    // serve 与三种无头模式都需装配 Harness，由 main 异步入口拦截。
+    SubCommand::Serve { .. } => Err(cmd_error(
+      "serve.not_in_sync_path",
+      "serve must be started from the async entrypoint",
+    )),
+    SubCommand::Print { .. }
+    | SubCommand::Json { .. }
+    | SubCommand::Rpc { .. } => Err(cmd_error(
+      "headless.not_in_sync_path",
+      "headless modes must be started from the async entrypoint",
+    )),
     SubCommand::Auth { action } => {
       execute_auth(action, global_dir, config_path)
     }
     SubCommand::Trust { action } => {
       execute_trust(action, global_dir, config_path)
+    }
+    SubCommand::Grants { action } => {
+      execute_grants(action, global_dir, config_path)
     }
     SubCommand::Config {
       show_origin,
@@ -286,6 +363,12 @@ fn execute_trust(
       let key = project.to_string_lossy();
       trust.add_project(&key, note.as_deref());
       trust.save(&path)?;
+      audit_global_action(&root, |logger| {
+        let mut record =
+          AuditRecord::now(AuditKind::TrustChange, key.to_string(), "add");
+        record.reason = note.clone();
+        logger.log(record);
+      });
       Ok(format!("已授予项目 `{key}` 代码信任"))
     }
     TrustAction::Remove { path: project } => {
@@ -293,6 +376,13 @@ fn execute_trust(
       let ok = trust.revoke_project(&key);
       if ok {
         trust.save(&path)?;
+        audit_global_action(&root, |logger| {
+          logger.log(AuditRecord::now(
+            AuditKind::TrustChange,
+            key.to_string(),
+            "revoke",
+          ));
+        });
         Ok(format!("已撤销项目 `{key}` 的代码信任"))
       } else {
         Ok(format!("项目 `{key}` 无信任记录，无需撤销"))
@@ -319,6 +409,172 @@ fn execute_trust(
         ));
       }
       Ok(out)
+    }
+  }
+}
+
+/// global 根目录上的审计动作：打开临时 AuditLogger 写一条记录。
+///
+/// CLI 子命令是短命进程：logger Drop 时写线程排空后才退出，保证
+/// 落盘。审计目录不可用 → 降级 disabled（不中断子命令主流程）。
+fn audit_global_action(root: &Path, write: impl FnOnce(&AuditLogger)) {
+  let logger = AuditLogger::open(&root.join(crate::audit::AUDIT_DIR_NAME))
+    .unwrap_or_else(|err| {
+      tracing::warn!(error = %err, "audit disabled: cannot open audit dir");
+      AuditLogger::disabled()
+    });
+  write(&logger);
+  // Drop 排空写线程。
+}
+
+/// grants 子命令：工具授权管理（临时 / 限时授权的 CLI 入口）。
+fn execute_grants(
+  action: &GrantsAction,
+  global_dir: Option<&Path>,
+  config_path: Option<&Path>,
+) -> RiboResult<String> {
+  let root = resolve_or_create_global_root(global_dir, config_path)?;
+  let path = root.join(GRANTS_FILE_NAME);
+  match action {
+    GrantsAction::Add {
+      tool,
+      scope,
+      ttl_secs,
+      session,
+      note,
+    } => {
+      // scope 校验：oneshot / ttl / session 三种
+      let scope = match scope.as_deref().unwrap_or("oneshot") {
+        "oneshot" => GrantScope::Oneshot,
+        "ttl" => GrantScope::Ttl,
+        "session" => GrantScope::Session,
+        other => {
+          return Err(cmd_error(
+            "grants_invalid_scope",
+            format!("未知 scope `{other}`；可选值：oneshot | ttl | session"),
+          ));
+        }
+      };
+      if scope == GrantScope::Ttl && ttl_secs.is_none() {
+        return Err(cmd_error(
+          "grants_ttl_requires_secs",
+          "--scope ttl 需要 --ttl-secs N",
+        ));
+      }
+      if scope == GrantScope::Session && session.is_none() {
+        return Err(cmd_error(
+          "grants_session_requires_key",
+          "--scope session 需要 --session <key>（会话键必填）",
+        ));
+      }
+      if scope == GrantScope::Oneshot && ttl_secs.is_some() {
+        return Err(cmd_error(
+          "grants_oneshot_rejects_ttl",
+          "--ttl-secs 仅在 --scope ttl 时有效",
+        ));
+      }
+      if scope == GrantScope::Oneshot && session.is_some() {
+        return Err(cmd_error(
+          "grants_oneshot_rejects_session",
+          "--session 仅在 --scope ttl 时有效（会话限定维度）",
+        ));
+      }
+      let mut grants = Grants::load(&path)?;
+      let input = GrantInput {
+        tool: tool.clone(),
+        scope,
+        expires_at: ttl_secs
+          .map(|secs| jiff::Timestamp::now().as_second() + secs as i64),
+        session_key: session.clone(),
+        note: note.clone(),
+      };
+      let added = grants.add(input);
+      grants.save(&path)?;
+      let scope_text = match added.scope {
+        GrantScope::Oneshot => "oneshot".to_string(),
+        GrantScope::Ttl => format!(
+          "ttl（至 {}）",
+          jiff::Timestamp::from_second(added.expires_at.unwrap_or_default())
+            .map(|t| t.to_string())
+            .unwrap_or_else(|_| "invalid".into())
+        ),
+        GrantScope::Session => "session（会话关闭即失效）".to_string(),
+      };
+      audit_global_action(&root, |logger| {
+        let mut record =
+          AuditRecord::now(AuditKind::GrantChange, &added.tool, "add");
+        record.reason = note.clone();
+        record.args_digest =
+          Some(serde_json::json!({ "id": added.id, "scope": scope_text }));
+        logger.log(record);
+      });
+      Ok(format!(
+        "已添加授权 {}：{} {}{}",
+        added.id,
+        added.tool,
+        scope_text,
+        added
+          .session_key
+          .as_ref()
+          .map(|s| format!("，限定会话 {s}"))
+          .unwrap_or_default()
+      ))
+    }
+    GrantsAction::List => {
+      let grants = Grants::load(&path)?;
+      let list = grants.list();
+      if list.is_empty() {
+        return Ok(format!("无授权记录（{}）", path.display()));
+      }
+      let mut out = String::from("工具授权：\n");
+      for grant in list {
+        let scope_text = match grant.scope {
+          GrantScope::Oneshot => "oneshot".to_string(),
+          GrantScope::Session => {
+            "session（进程内生成，重启即失效）".to_string()
+          }
+          GrantScope::Ttl => {
+            let expired = grant
+              .expires_at
+              .is_some_and(|e| e <= jiff::Timestamp::now().as_second());
+            format!("ttl{}", if expired { "（已过期）" } else { "" })
+          }
+        };
+        out.push_str(&format!(
+          "  - {} {} {}{}{}\n",
+          grant.id,
+          grant.tool,
+          scope_text,
+          grant
+            .session_key
+            .as_ref()
+            .map(|s| format!(" @ {s}"))
+            .unwrap_or_default(),
+          grant
+            .note
+            .as_ref()
+            .map(|n| format!("（{n}）"))
+            .unwrap_or_default()
+        ));
+      }
+      Ok(out)
+    }
+    GrantsAction::Revoke { id } => {
+      let mut grants = Grants::load(&path)?;
+      let ok = grants.revoke(id);
+      if ok {
+        grants.save(&path)?;
+        audit_global_action(&root, |logger| {
+          logger.log(AuditRecord::now(
+            AuditKind::GrantChange,
+            id.clone(),
+            "revoke",
+          ));
+        });
+        Ok(format!("已撤销授权 `{id}`"))
+      } else {
+        Ok(format!("授权 `{id}` 不存在，无需撤销"))
+      }
     }
   }
 }
@@ -399,12 +655,13 @@ impl CheckStatus {
   }
 }
 
-/// 自检报告：三段输出 + 状态计数。
+/// 自检报告：四段输出 + 状态计数。
 #[derive(Debug, Default)]
 struct DoctorReport {
   config: Vec<String>,
   credentials: Vec<String>,
   workspace: Vec<String>,
+  audit: Vec<String>,
   ok: usize,
   warn: usize,
   fail: usize,
@@ -424,6 +681,7 @@ impl DoctorReport {
       DoctorSection::Config => self.config.push(line),
       DoctorSection::Credentials => self.credentials.push(line),
       DoctorSection::Workspace => self.workspace.push(line),
+      DoctorSection::Audit => self.audit.push(line),
     }
   }
 
@@ -434,6 +692,8 @@ impl DoctorReport {
     out.push_str(&self.credentials.join("\n"));
     out.push_str("\n\n工作区\n");
     out.push_str(&self.workspace.join("\n"));
+    out.push_str("\n\n审计\n");
+    out.push_str(&self.audit.join("\n"));
     out.push_str(&format!(
       "\n\n{} 项通过 / {} 项告警 / {} 项失败",
       self.ok, self.warn, self.fail
@@ -631,12 +891,13 @@ fn render_kept_message(message: &ra_core::message::Message) -> String {
   format!("  kept: {}", ra_harness::truncate_chars(&text, 120))
 }
 
-/// 自检输出的三个分组。
+/// 自检输出的四个分组。
 #[derive(Debug, Clone, Copy)]
 enum DoctorSection {
   Config,
   Credentials,
   Workspace,
+  Audit,
 }
 
 /// 把绝对路径收敛为相对工作区的展示形式，避免终端打印用户主目录。
@@ -984,6 +1245,66 @@ fn check_skills(report: &mut DoctorReport, outcome: &LoadOutcome) {
   }
 }
 
+/// 静态检查 9：审计目录可用性。
+///
+/// 审计不可被日志配置关闭（无开关），doctor 只报告落点状态：
+/// Global 域未启用 → SKIP（审计与授权均未启用）；目录可创建 →
+/// OK（列出既有审计文件数与授权记录数）；创建失败 → FAIL。
+/// 写失败计数是进程内状态，doctor 独立进程不可见，仅报告静态可用性。
+fn check_audit(report: &mut DoctorReport, outcome: &LoadOutcome) {
+  let Some(global_root) = outcome
+    .code_trust
+    .as_ref()
+    .and_then(|ctx| ctx.global_root())
+  else {
+    report.add(
+      DoctorSection::Audit,
+      CheckStatus::Skip,
+      "审计：未启用（无 Global 域，审计与授权随 Global 域生效）".to_string(),
+    );
+    return;
+  };
+  let audit_dir = global_root.join(crate::audit::AUDIT_DIR_NAME);
+  match crate::audit::AuditLogger::open(&audit_dir) {
+    Ok(logger) => {
+      drop(logger);
+      let files = std::fs::read_dir(&audit_dir)
+        .map(|entries| {
+          entries
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().starts_with("audit-"))
+            .count()
+        })
+        .unwrap_or(0);
+      let grants_file =
+        global_root.join(crate::config::grants::GRANTS_FILE_NAME);
+      let grants_note = if grants_file.exists() {
+        crate::config::grants::Grants::load(&grants_file)
+          .map(|g| format!("，授权 {} 条", g.list().len()))
+          .unwrap_or_else(|_| "，授权文件损坏（评估按空表处理）".to_string())
+      } else {
+        String::new()
+      };
+      report.add(
+        DoctorSection::Audit,
+        CheckStatus::Ok,
+        format!(
+          "审计：{} 可写（既有 {} 个按天文件{grants_note}）",
+          audit_dir.display(),
+          files
+        ),
+      );
+    }
+    Err(err) => {
+      report.add(
+        DoctorSection::Audit,
+        CheckStatus::Fail,
+        format!("审计：{} 不可用（{err}）", audit_dir.display()),
+      );
+    }
+  }
+}
+
 /// 静态检查 8：工作区可写与会话目录可创建。
 ///
 /// doctor 只读，不真正创建目录：逐层向上找第一个已存在的祖先，
@@ -1101,6 +1422,7 @@ fn execute_doctor(
   check_plugins(&mut report, outcome);
   check_skills(&mut report, outcome);
   check_workspace(&mut report, outcome);
+  check_audit(&mut report, outcome);
   check_live(&mut report, outcome, live);
   // 关键检查项名称与状态留痕；子命令阶段文件日志未初始化，仅进程内可见。
   tracing::debug!(
@@ -1466,5 +1788,227 @@ path = "plugin.wasm"
     )
     .expect("doctor");
     assert!(out.contains("ribo trust add"), "缺少信任建议: {out}");
+  }
+  /// 场景：grants add → list → revoke 全链路 + 审计互留痕。
+  ///
+  /// 预期：add 输出授权 id；list 可见同一条；revoke 后 list 为空；
+  /// 审计文件含 add / revoke 两条 grant_change 记录（验收：授权
+  /// 动作本身写审计）。
+  #[test]
+  fn grants_add_list_revoke_writes_audit() {
+    let dir = tempfile::tempdir().expect("temp");
+    let global = dir.path().join("global");
+    std::fs::create_dir_all(&global).expect("mkdir");
+
+    let added = execute(
+      &SubCommand::Grants {
+        action: GrantsAction::Add {
+          tool: "fs.write".into(),
+          scope: Some("ttl".into()),
+          ttl_secs: Some(3600),
+          session: Some("work".into()),
+          note: Some("approved by alice".into()),
+        },
+      },
+      None,
+      None,
+      Some(&global),
+    )
+    .expect("grants add");
+    assert!(added.contains("g-"), "输出应含授权 id: {added}");
+    assert!(added.contains("work"), "输出应含会话限定: {added}");
+
+    let list = execute(
+      &SubCommand::Grants {
+        action: GrantsAction::List,
+      },
+      None,
+      None,
+      Some(&global),
+    )
+    .expect("grants list");
+    assert!(list.contains("fs.write"), "list 应含工具名: {list}");
+
+    // revoke
+    // 输出形态 `已添加授权 g-<ts>：<tool> ...`（全角冒号连接），
+    // 提取时按冒号切掉工具名。
+    let id = added
+      .split_whitespace()
+      .find(|t| t.starts_with("g-"))
+      .expect("id")
+      .split('：')
+      .next()
+      .expect("id token")
+      .to_string();
+    let revoked = execute(
+      &SubCommand::Grants {
+        action: GrantsAction::Revoke { id: id.clone() },
+      },
+      None,
+      None,
+      Some(&global),
+    )
+    .expect("grants revoke");
+    assert!(revoked.contains(&id), "revoke 输出应含 id: {revoked}");
+
+    let list2 = execute(
+      &SubCommand::Grants {
+        action: GrantsAction::List,
+      },
+      None,
+      None,
+      Some(&global),
+    )
+    .expect("grants list after revoke");
+    assert!(list2.contains("无授权记录"), "revoke 后应为空: {list2}");
+
+    // 审计互留痕：add / revoke 各一条 grant_change。
+    let audit_dir = global.join(crate::audit::AUDIT_DIR_NAME);
+    let date = jiff::Timestamp::now().to_string()[..10].replace('-', "");
+    let content =
+      std::fs::read_to_string(audit_dir.join(format!("audit-{date}.jsonl")))
+        .expect("审计文件存在");
+    let kinds: Vec<String> = content
+      .lines()
+      .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+      .filter(|v| v["kind"] == "grant_change")
+      .map(|v| v["decision"].as_str().expect("decision").to_string())
+      .collect();
+    assert_eq!(
+      kinds,
+      vec!["add".to_string(), "revoke".to_string()],
+      "审计应含 add 与 revoke: {content}"
+    );
+  }
+
+  /// 场景：scope 校验——session 冻结推迟、ttl 缺 --ttl-secs、
+  /// oneshot 带 --ttl-secs / --session。
+  #[test]
+  fn grants_add_rejects_invalid_scope_combinations() {
+    let dir = tempfile::tempdir().expect("temp");
+    let global = dir.path().join("global");
+    std::fs::create_dir_all(&global).expect("mkdir");
+
+    // session scope 已解冻：缺 --session 键时拒绝（键必填）
+    let session_scope = execute(
+      &SubCommand::Grants {
+        action: GrantsAction::Add {
+          tool: "fs.write".into(),
+          scope: Some("session".into()),
+          ttl_secs: None,
+          session: None,
+          note: None,
+        },
+      },
+      None,
+      None,
+      Some(&global),
+    )
+    .expect_err("session scope 需要 --session 键");
+    assert_eq!(session_scope.code(), "grants_session_requires_key");
+
+    let ttl_no_secs = execute(
+      &SubCommand::Grants {
+        action: GrantsAction::Add {
+          tool: "fs.write".into(),
+          scope: Some("ttl".into()),
+          ttl_secs: None,
+          session: None,
+          note: None,
+        },
+      },
+      None,
+      None,
+      Some(&global),
+    )
+    .expect_err("ttl 需要 --ttl-secs");
+    assert_eq!(ttl_no_secs.code(), "grants_ttl_requires_secs");
+
+    let oneshot_with_secs = execute(
+      &SubCommand::Grants {
+        action: GrantsAction::Add {
+          tool: "fs.write".into(),
+          scope: None,
+          ttl_secs: Some(60),
+          session: None,
+          note: None,
+        },
+      },
+      None,
+      None,
+      Some(&global),
+    )
+    .expect_err("oneshot 不接受 --ttl-secs");
+    assert_eq!(oneshot_with_secs.code(), "grants_oneshot_rejects_ttl");
+
+    let oneshot_with_session = execute(
+      &SubCommand::Grants {
+        action: GrantsAction::Add {
+          tool: "fs.write".into(),
+          scope: None,
+          ttl_secs: None,
+          session: Some("work".into()),
+          note: None,
+        },
+      },
+      None,
+      None,
+      Some(&global),
+    )
+    .expect_err("oneshot 不接受 --session");
+    assert_eq!(
+      oneshot_with_session.code(),
+      "grants_oneshot_rejects_session"
+    );
+  }
+
+  /// 场景：trust add / remove 写 trust_change 审计。
+  #[test]
+  fn trust_add_remove_writes_audit() {
+    let dir = tempfile::tempdir().expect("temp");
+    let global = dir.path().join("global");
+    std::fs::create_dir_all(&global).expect("mkdir");
+    let project = dir.path().join("proj");
+
+    execute(
+      &SubCommand::Trust {
+        action: TrustAction::Add {
+          path: project.clone(),
+          note: None,
+        },
+      },
+      None,
+      None,
+      Some(&global),
+    )
+    .expect("trust add");
+    execute(
+      &SubCommand::Trust {
+        action: TrustAction::Remove {
+          path: project.clone(),
+        },
+      },
+      None,
+      None,
+      Some(&global),
+    )
+    .expect("trust remove");
+
+    let audit_dir = global.join(crate::audit::AUDIT_DIR_NAME);
+    let date = jiff::Timestamp::now().to_string()[..10].replace('-', "");
+    let content =
+      std::fs::read_to_string(audit_dir.join(format!("audit-{date}.jsonl")))
+        .expect("审计文件存在");
+    let kinds: Vec<String> = content
+      .lines()
+      .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+      .filter(|v| v["kind"] == "trust_change")
+      .map(|v| v["decision"].as_str().expect("decision").to_string())
+      .collect();
+    assert_eq!(
+      kinds,
+      vec!["add".to_string(), "revoke".to_string()],
+      "审计应含 add 与 revoke: {content}"
+    );
   }
 }

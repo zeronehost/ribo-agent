@@ -100,7 +100,7 @@ impl AgentTool for ReadTool {
     let text = String::from_utf8(bytes)
       .map_err(|_| exec_failed("read", "file is not valid utf-8"))?;
     // 行窗口
-    // 按行切分（\n 语义对齐 pi-tools read.rs 的 split 行为）
+    // 按行切分：`text.lines()` 以 \n 为界，兼容 \r\n（\r 由 lines 剥离）
     let lines: Vec<&str> = text.lines().collect();
     let total_lines = lines.len();
     if total_lines == 0 {

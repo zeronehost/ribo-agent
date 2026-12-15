@@ -4,11 +4,12 @@
 //! `AppState`（含 `RefCell<TextArea>`，非 `Sync`）由本任务独占持有；
 //! 键盘 task 只投喂 `AppInput`，不触碰状态树。
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ra_agent::events::AgentEvent;
 use ra_agent::turn_state::TurnProgress;
 use ra_cli::commands::{Command, parse_line};
 use ra_cli::config::assemble::CliSession;
+use ra_tools::approval::{ApprovalOutcome, GrantSpec, GrantSpecKind};
 use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinHandle;
 
@@ -37,6 +38,16 @@ fn warnings_overlay_text(warnings: &[String]) -> Option<String> {
   Some(text)
 }
 
+/// 审批请求流的 select 辅助：未装配通道（`None`）时永不触发。
+async fn approval_request(
+  rx: &mut Option<mpsc::UnboundedReceiver<ra_tools::approval::ApprovalRequest>>,
+) -> Option<ra_tools::approval::ApprovalRequest> {
+  match rx {
+    Some(rx) => rx.recv().await,
+    None => std::future::pending().await,
+  }
+}
+
 /// TUI 应用：状态树 + 会话门面 + 输入通道 + 视图根布局。
 pub struct App {
   /// 集中式状态树（主循环独占）。
@@ -45,6 +56,9 @@ pub struct App {
   session: CliSession,
   /// 键盘事件接收端（键盘 task 投喂）。
   key_rx: mpsc::Receiver<AppInput>,
+  /// 审批请求接收端（装配注入交互审批通道时非 `None`）。
+  approval_rx:
+    Option<mpsc::UnboundedReceiver<ra_tools::approval::ApprovalRequest>>,
   /// 视图根布局（无状态渲染）。
   layout: RootLayout,
   /// 绘制计数（测试观测：一轮至多一次 draw）。
@@ -53,7 +67,10 @@ pub struct App {
 
 impl App {
   /// 构造应用（`key_rx` 为 [`keyboard::start_keyboard`] 的对端）。
-  pub fn new(session: CliSession, key_rx: mpsc::Receiver<AppInput>) -> Self {
+  pub fn new(
+    mut session: CliSession,
+    key_rx: mpsc::Receiver<AppInput>,
+  ) -> Self {
     let state = AppState::new(
       session.mode,
       session.provider_id.clone(),
@@ -61,10 +78,13 @@ impl App {
       session.warnings.clone(),
       session.default_key.clone(),
     );
+    // 审批请求流：装配未注入审批通道时为 None（分支永不触发）
+    let approval_rx = session.approval_rx.take();
     Self {
       state,
       session,
       key_rx,
+      approval_rx,
       layout: RootLayout::new(),
       draws: 0,
     }
@@ -156,7 +176,7 @@ impl App {
     self.state.scroll.offset = 0;
   }
 
-  /// 主循环：三源 select → 批处理 → 至多一次 draw。
+  /// 主循环：四源 select → 批处理 → 至多一次 draw。
   ///
   /// 退出：`exiting` 置位（Ctrl-C / `/exit` / 事件源关闭 / 键盘 task
   /// 死亡）后跳出循环进入 [`App::exit_flow`]——该函数**总是**
@@ -221,6 +241,12 @@ impl App {
           Err(broadcast::error::RecvError::Closed) => self.state.exiting = true,
           }
         },
+        // 审批请求（工具执行链挂起，等待人工决策）
+        req = approval_request(&mut self.approval_rx) => {
+          if let Some(req) = req {
+            self.on_approval_request(req);
+          }
+        },
       }
       if self.state.exiting {
         break;
@@ -261,8 +287,67 @@ impl App {
     Ok(())
   }
 
-  /// 键盘分派：先查键位表，未命中交给编辑器。
+  /// 键盘分派：审批浮层接管 → 先查键位表 → 未命中交给编辑器。
   async fn on_key(&mut self, key: KeyEvent) {
+    // ===== 审批浮层态：模态接管 =====
+    // 挂起未决策时浮层拦截按键：动作键（Ctrl-C 退出 / Esc）放行，
+    // 其余只认 y / n / s / e 决策键；仅响应按下事件（conPTY 双发）。
+    if self.state.pending_approval.is_some() && !self.state.approval_editing {
+      if key.kind == KeyEventKind::Press {
+        if let Some(action) = keybindings::map_key(&key) {
+          if action == Action::Exit {
+            self.state.exiting = true;
+          }
+          // 其余动作键（Esc / 滚动 / 补全）在浮层态忽略：
+          // 审批必须被应答，Esc 不作决策
+          return;
+        }
+        match key.code {
+          KeyCode::Char('y') => self
+            .send_approval_decision(ApprovalOutcome::Approve { grant: None }),
+          KeyCode::Char('n') => {
+            self.send_approval_decision(ApprovalOutcome::Deny { note: None })
+          }
+          KeyCode::Char('s') => {
+            // 会话级即席授权：工具名取当前挂起请求
+            let tool = self
+              .state
+              .pending_approval
+              .as_ref()
+              .map(|req| req.tool.clone())
+              .unwrap_or_default();
+            self.send_approval_decision(ApprovalOutcome::Approve {
+              grant: Some(GrantSpec {
+                kind: GrantSpecKind::Session,
+                tool,
+                note: None,
+              }),
+            });
+          }
+          KeyCode::Char('e') => {
+            // 改参批准：浮层收起，编辑器预填改参命令（完整参数 JSON
+            // 由用户补齐后回车提交；Esc 收起编辑回浮层）
+            self.state.approval_editing = true;
+            input_view::set_editor_text(&self.state, "/approve-edit ");
+            self
+              .state
+              .editor
+              .borrow_mut()
+              .input(KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
+          }
+          _ => {}
+        }
+      }
+      return;
+    }
+    // ===== 改参编辑态：Esc 收起编辑回浮层，其余照常 =====
+    if self.state.approval_editing
+      && key.kind == KeyEventKind::Press
+      && keybindings::map_key(&key) == Some(Action::Cancel)
+    {
+      self.state.approval_editing = false;
+      return;
+    }
     let Some(action) = keybindings::map_key(&key) else {
       self
         .state
@@ -409,12 +494,57 @@ impl App {
         self.set_overlay("/usage 仅 CLI 可用——用量聚合请在 CLI REPL 中执行。");
         input_view::clear_editor(&self.state);
       }
-      // CliOnly 的快照 / 回滚命令在 TUI 中同样降级为指引
-      Ok(Command::Snapshot(_) | Command::Snapshots | Command::Rollback(_)) => {
+      // CliOnly 的快照 / 回滚 / 切模型命令在 TUI 中同样降级为指引
+      Ok(
+        Command::Snapshot(_)
+        | Command::Snapshots
+        | Command::Rollback(_)
+        | Command::Model(_),
+      ) => {
         self.set_overlay(
-          "/snapshot、/snapshots、/rollback 仅 CLI 可用——快照回滚操作请在 CLI REPL 中执行。",
+          "/snapshot、/snapshots、/rollback、/model 仅 CLI 可用——会话快照回滚与切模型请在 CLI REPL 中执行。",
         );
         input_view::clear_editor(&self.state);
+      }
+      // 审批命令：按当前挂起请求送出决策（无挂起提示，对齐 CLI）
+      Ok(Command::Approve { .. }) => {
+        input_view::clear_editor(&self.state);
+        self.send_approval_decision(ApprovalOutcome::Approve { grant: None });
+      }
+      Ok(Command::Deny { note }) => {
+        input_view::clear_editor(&self.state);
+        self.send_approval_decision(ApprovalOutcome::Deny { note });
+      }
+      Ok(Command::ApproveEdit(json_text)) => {
+        match serde_json::from_str::<serde_json::Value>(&json_text) {
+          Ok(args) => {
+            input_view::clear_editor(&self.state);
+            self.state.approval_editing = false;
+            self.send_approval_decision(ApprovalOutcome::Edit {
+              args,
+              note: None,
+            });
+          }
+          // 解析失败保持挂起，等待再次决策（浮层 / 编辑态均不变）
+          Err(err) => self.set_overlay(format!("参数 JSON 解析失败：{err}")),
+        }
+      }
+      Ok(Command::ApproveSession { note }) => {
+        input_view::clear_editor(&self.state);
+        // 会话级即席授权：工具名取当前挂起请求
+        let tool = self
+          .state
+          .pending_approval
+          .as_ref()
+          .map(|req| req.tool.clone())
+          .unwrap_or_default();
+        self.send_approval_decision(ApprovalOutcome::Approve {
+          grant: Some(GrantSpec {
+            kind: GrantSpecKind::Session,
+            tool,
+            note,
+          }),
+        });
       }
       Ok(Command::Exit) => self.state.exiting = true,
       Err(err) => {
@@ -502,6 +632,44 @@ impl App {
   /// 设置通用浮层文本。
   fn set_overlay(&mut self, text: impl Into<String>) {
     self.state.overlay_text = Some(text.into());
+  }
+
+  /// 收到审批请求：登记挂起态（浮层接管按键）。
+  ///
+  /// 回合已收尾（审批请求与回合结束竞态）：丢弃请求——manager 侧
+  /// pending 无人应答将随超时 fail-closed，与 CLI 行为一致。
+  fn on_approval_request(&mut self, req: ra_tools::approval::ApprovalRequest) {
+    if matches!(self.state.turn, TurnState::Idle) {
+      tracing::warn!(
+        request_id = %req.request_id,
+        "approval request arrived after turn end; dropped");
+      self.set_overlay("回合已结束，该审批请求已丢弃（超时将 fail-closed）。");
+      return;
+    }
+    tracing::info!(
+      request_id = %req.request_id,
+      tool = %req.tool,
+      "approval request shown in tui");
+    self.state.pending_approval = Some(Box::new(req));
+    self.state.approval_editing = false;
+  }
+
+  /// 送出审批决策：按当前挂起请求的 `request_id` 取走 oneshot 发送。
+  ///
+  /// 迟到决策（请求已应答 / 已丢弃）经 bridge 静默忽略；决策送达后
+  /// 挂起态复位，浮层随之关闭。
+  fn send_approval_decision(&mut self, outcome: ApprovalOutcome) {
+    let Some(req) = self.state.pending_approval.take() else {
+      self.set_overlay("当前没有待审批请求。");
+      return;
+    };
+    if let Some(sender) = self.session.approval_bridge.take(&req.request_id) {
+      let _ = sender.send(outcome);
+      tracing::info!(request_id = %req.request_id, "approval decided in tui");
+      self.set_overlay(format!("决策已送达（{} 等待执行结果）。", req.tool));
+    } else {
+      self.set_overlay("决策未送达（请求已被丢弃或已应答）。");
+    }
   }
 
   /// `AgentEvent` → `AppState` 映射。
@@ -701,6 +869,10 @@ impl App {
         self.state.turn_phase = None;
         self.state.turn_progress = TurnProgress::default();
         self.state.status.in_flight = false;
+        // 回合收敛即审批随之收敛（取消 / 超时已 fail-closed）：清挂起态，
+        // 浮层关闭；迟到决策经 bridge 静默忽略
+        self.state.pending_approval = None;
+        self.state.approval_editing = false;
       }
     }
   }
@@ -1514,5 +1686,276 @@ mod tests {
     // 无助手消息（空转录）→ 累计为 0
     let (input, output) = usage_totals(&[user_msg("hi")]);
     assert_eq!((input, output), (0, 0));
+  }
+
+  // ===== 审批浮层 =====
+
+  use ra_tools::approval::{ApprovalChannel, ApprovalOutcome, GrantSpecKind};
+
+  /// 构造待审批请求样本。
+  fn sample_request(request_id: &str) -> ra_tools::approval::ApprovalRequest {
+    ra_tools::approval::ApprovalRequest {
+      request_id: request_id.to_string(),
+      session_key: "default".to_string(),
+      run_id: None,
+      tool: "fs.write".to_string(),
+      call_id: "c1".to_string(),
+      args_display: "{\"path\": \"/etc/hosts\"}".to_string(),
+      suggested_edit: None,
+      reason: "系统目录写入需人工确认".to_string(),
+    }
+  }
+
+  /// 构造带审批通道的测试 App：桥 + 请求接收端接入 mock 装配产物。
+  fn test_app_with_approval()
+  -> (App, tempfile::TempDir, Arc<dyn ApprovalChannel>) {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let outcome = LoadOutcome::load(None, Some(dir.path()));
+    let mut session =
+      assemble_with_steps(&outcome, Vec::new()).expect("mock 装配成功");
+    let (bridge, rx) = ra_cli::approval::ApprovalBridge::new();
+    session.approval_bridge = bridge.clone();
+    session.approval_rx = Some(rx);
+    let (_tx, key_rx) = mpsc::channel(64);
+    drop(_tx);
+    let channel: Arc<dyn ApprovalChannel> = Arc::new(bridge);
+    (App::new(session, key_rx), dir, channel)
+  }
+
+  /// 置于在途回合状态（假句柄：立即完成的空任务）。
+  fn set_running(app: &mut App) {
+    let handle = ra_cli::config::assemble::TurnHandle {
+      task: tokio::spawn(async {}),
+      done: mpsc::channel(1).1,
+    };
+    app.state.turn = TurnState::Running {
+      key: "default".into(),
+      handle,
+    };
+  }
+
+  /// 经桥发起一条审批请求并等待 App 侧收到（注册先于转发，try_recv
+  /// Ok 即桥内 pending 表已就绪）。返回请求任务的回执句柄。
+  async fn deliver_request(
+    app: &mut App,
+    channel: &Arc<dyn ApprovalChannel>,
+    request_id: &str,
+  ) -> tokio::task::JoinHandle<Option<ApprovalOutcome>> {
+    let channel = Arc::clone(channel);
+    let request_id = request_id.to_string();
+    let handle = tokio::spawn(async move {
+      channel.request(sample_request(&request_id)).await
+    });
+    let rx = app.approval_rx.as_mut().expect("交互装配应携带审批请求流");
+    let req = loop {
+      match rx.try_recv() {
+        Ok(req) => break req,
+        Err(mpsc::error::TryRecvError::Empty) => {
+          tokio::task::yield_now().await;
+        }
+        Err(err) => panic!("审批请求流异常关闭: {err}"),
+      }
+    };
+    app.on_approval_request(req);
+    handle
+  }
+
+  // 场景：挂起请求登记后浮层接管按键，y 送出批准决策。
+  #[tokio::test]
+  async fn approve_key_sends_decision_to_bridge() {
+    let (mut app, _dir, channel) = test_app_with_approval();
+    set_running(&mut app);
+    let handle = deliver_request(&mut app, &channel, "req-t1").await;
+    assert!(app.state.pending_approval.is_some());
+
+    app
+      .on_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE))
+      .await;
+    assert!(app.state.pending_approval.is_none(), "决策送达后挂起态复位");
+    assert!(
+      app
+        .state
+        .overlay_text
+        .as_deref()
+        .unwrap_or_default()
+        .contains("决策已送达")
+    );
+    assert!(
+      matches!(
+        handle.await.expect("no panic"),
+        Some(ApprovalOutcome::Approve { grant: None })
+      ),
+      "桥端应收到批准回执"
+    );
+  }
+
+  // 场景：s 键送出会话级即席授权批准（工具名取挂起请求）。
+  #[tokio::test]
+  async fn approve_session_key_grants_session_spec() {
+    let (mut app, _dir, channel) = test_app_with_approval();
+    set_running(&mut app);
+    let handle = deliver_request(&mut app, &channel, "req-t2").await;
+
+    app
+      .on_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE))
+      .await;
+    let outcome = handle.await.expect("no panic");
+    assert!(
+      matches!(
+        outcome,
+        Some(ApprovalOutcome::Approve { grant: Some(spec) })
+          if matches!(spec.kind, GrantSpecKind::Session) && spec.tool == "fs.write"
+      ),
+      "应生成 session scope 授权指令"
+    );
+  }
+
+  // 场景：n 键拒绝；e 进改参编辑态（Esc 收起回浮层）；坏 JSON 保持
+  // 挂起、好 JSON 送出 Edit 决策。
+  #[tokio::test]
+  async fn deny_key_and_edit_flow_send_outcomes() {
+    let (mut app, _dir, channel) = test_app_with_approval();
+    set_running(&mut app);
+
+    // n 键拒绝（无备注）
+    let handle = deliver_request(&mut app, &channel, "req-t3").await;
+    app
+      .on_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE))
+      .await;
+    assert!(
+      matches!(
+        handle.await.expect("no panic"),
+        Some(ApprovalOutcome::Deny { note: None })
+      ),
+      "n 键应送出拒绝"
+    );
+
+    // e 进改参编辑态：编辑器预填命令、浮层收起
+    let handle = deliver_request(&mut app, &channel, "req-t4").await;
+    app
+      .on_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE))
+      .await;
+    assert!(app.state.approval_editing);
+    assert!(
+      input_view::editor_text(&app.state).starts_with("/approve-edit "),
+      "编辑器应预填改参命令"
+    );
+    // Esc 收起编辑回浮层（请求仍挂起）
+    app
+      .on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
+      .await;
+    assert!(!app.state.approval_editing);
+    assert!(app.state.pending_approval.is_some());
+
+    // 再次进入编辑态：坏 JSON → 保持挂起
+    app
+      .on_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE))
+      .await;
+    input_view::set_editor_text(&app.state, "/approve-edit not-json");
+    app
+      .on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+      .await;
+    assert!(app.state.pending_approval.is_some(), "坏 JSON 应保持挂起");
+
+    // 好 JSON → Edit 决策送达
+    input_view::set_editor_text(
+      &app.state,
+      "/approve-edit {\"path\":\"/tmp/x\"}",
+    );
+    app
+      .on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+      .await;
+    assert!(app.state.pending_approval.is_none());
+    assert!(
+      matches!(
+        handle.await.expect("no panic"),
+        Some(ApprovalOutcome::Edit { ref args, .. })
+          if args["path"] == "/tmp/x"
+      ),
+      "应送出改参批准"
+    );
+  }
+
+  // 场景：无挂起时审批命令提示（对齐 CLI），不触碰桥。
+  #[tokio::test]
+  async fn approve_commands_without_pending_show_hint() {
+    let (mut app, _dir, _channel) = test_app_with_approval();
+    input_view::set_editor_text(&app.state, "/approve");
+    app
+      .on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+      .await;
+    assert!(
+      app
+        .state
+        .overlay_text
+        .as_deref()
+        .unwrap_or_default()
+        .contains("当前没有待审批请求")
+    );
+  }
+
+  // 场景：回合已收尾时到达的审批请求被丢弃（与 CLI 竞态语义一致）。
+  #[tokio::test]
+  async fn late_request_after_turn_end_is_dropped() {
+    let (mut app, _dir) = test_app();
+    // turn 保持 Idle（回合已收尾）
+    app.on_approval_request(sample_request("req-t5"));
+    assert!(app.state.pending_approval.is_none(), "迟到请求应丢弃");
+    assert!(
+      app
+        .state
+        .overlay_text
+        .as_deref()
+        .unwrap_or_default()
+        .contains("已丢弃")
+    );
+  }
+
+  // 场景：AgentEnd 收敛清挂起态（取消 / 超时路径浮层关闭）。
+  #[tokio::test]
+  async fn agent_end_clears_pending() {
+    let (mut app, _dir) = test_app();
+    set_running(&mut app);
+    app.on_approval_request(sample_request("req-t6"));
+    assert!(app.state.pending_approval.is_some());
+    app.apply_event(&AgentEvent::AgentEnd {
+      messages: Vec::new(),
+    });
+    assert!(app.state.pending_approval.is_none());
+    assert!(!app.state.approval_editing);
+  }
+
+  // 场景：审批浮层渲染卡片（工具名、request_id、键位提示）；改参
+  // 编辑态浮层收起。
+  #[tokio::test]
+  async fn approval_overlay_renders_card() {
+    let (mut app, _dir) = test_app();
+    set_running(&mut app);
+    app.on_approval_request(sample_request("req-t7"));
+    let mut terminal =
+      ratatui::Terminal::new(TestBackend::new(100, 30)).expect("backend");
+    app.draw(&mut terminal).expect("draw");
+    let text: String = terminal
+      .backend()
+      .buffer()
+      .content()
+      .iter()
+      .map(|c| c.symbol())
+      .collect();
+    assert!(text.contains("fs.write"), "工具名缺失: {text:?}");
+    assert!(text.contains("req-t7"), "request_id 缺失");
+    assert!(text.contains("[y]"), "键位提示缺失");
+
+    // 改参编辑态：浮层收起（卡片不出现在缓冲区）
+    app.state.approval_editing = true;
+    app.draw(&mut terminal).expect("draw editing");
+    let text: String = terminal
+      .backend()
+      .buffer()
+      .content()
+      .iter()
+      .map(|c| c.symbol())
+      .collect();
+    assert!(!text.contains("[y]"), "编辑态不应渲染审批卡片");
   }
 }

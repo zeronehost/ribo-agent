@@ -19,13 +19,14 @@ pub mod test_util;
 /// 私有模块：分支拓扑辅助（LCA / 祖先链）。
 mod branch;
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use dashmap::DashMap;
 
 use ra_agent::{
   agent::BaseAgent,
-  error::{SESSION_BUSY, context_build_error, session_busy},
+  error::{SESSION_BUSY, context_build_error, model_not_found, session_busy},
   traits::{RunPersister, SessionProvider, user_text_message},
   types::{CheckpointPolicy, CheckpointSink, RunAttribution},
 };
@@ -34,6 +35,7 @@ use ra_core::{
   message::{Message, UserContent, UserMessage},
   utils::time::now_ms,
 };
+use ra_provider::ids::{ModelId, ModelRef, ProviderId};
 
 pub use self::compaction::{
   CompactionOutcome, CompactionReason, Compactor, estimate_context_tokens,
@@ -143,7 +145,20 @@ pub struct Harness {
   compactor: Option<Arc<Compactor>>,
   /// 分支摘要使用的摘要模型；`None` 时回滚不调 LLM，直接占位文本。
   branch_summary_model: Option<ra_provider::ids::ModelId>,
+  /// 可达模型集快照：装配层从注册表汇总的
+  /// `(provider, model)` 二元组，供 `set_session_model` 校验。
+  /// 空集 = 未配置（跳过快照校验，模型是否真实可用在请求期仍由
+  /// Gateway 目录兜底返回 `provider.model_not_found`）。
+  reachable_models: HashSet<ModelRef>,
+  /// 会话移除回调（装配层接线；`None` = 无清理动作）。传参为被移除
+  /// 的裸 key——HTTP 多用户的规范化键（`{actor}/{key}`）由回调实现方
+  /// 自行决定匹配策略；不匹配的残留记录不会被评估命中（死记录），
+  /// 由启动清理兜底。
+  on_session_removed: Option<SessionRemovedCallback>,
 }
+
+/// 会话移除回调类型：入参为被移除的裸会话键。
+type SessionRemovedCallback = Arc<dyn Fn(&str) + Send + Sync>;
 
 impl Harness {
   /// 组装门面。
@@ -191,7 +206,18 @@ impl Harness {
       memory: None,
       compactor: None,
       branch_summary_model: None,
+      reachable_models: HashSet::new(),
+      on_session_removed: None,
     }
+  }
+
+  /// 装配会话移除回调（session scope 授权的会话关闭清理入口）。
+  pub fn with_on_session_removed(
+    mut self,
+    hook: Arc<dyn Fn(&str) + Send + Sync>,
+  ) -> Self {
+    self.on_session_removed = Some(hook);
+    self
   }
 
   /// 装配写后长期记忆投影。
@@ -231,6 +257,111 @@ impl Harness {
     self
   }
 
+  /// 注入可达模型集快照（builder 风格，消费并返回自身）。
+  ///
+  /// 由装配层在构造时从注册表汇总传入（Gateway 不提供运行期查询
+  /// 接口）。空集 = 未配置，跳过快照校验。
+  pub fn with_reachable_models(mut self, models: HashSet<ModelRef>) -> Self {
+    self.reachable_models = models;
+    self
+  }
+
+  /// 会话内运行时切换模型。
+  ///
+  /// 校验链：`(provider, model)` 先过可达模型集快照（未配置则跳过，
+  /// 解析失败的输入直接按 `agent.model_not_found` 拒绝），再过运行态
+  /// 双门禁（`is_running` + `run_lock.try_lock`，与回滚同口径）。
+  /// 切换成功后：
+  ///
+  /// - 会话 override 生效于下一回合（内存态，重启回落默认）；
+  /// - 落一条 `<model-switched>` 标签消息（与分支摘要同一套做法）：
+  ///   写入 store 成为新活跃叶，并追加进内存转录，下一回合起模型
+  ///   可见。标签文本自带临时语义说明，避免重启后历史误导。
+  ///
+  /// # Returns
+  ///
+  /// 切换后的展示标识 `provider/model`。
+  ///
+  /// # Errors
+  ///
+  /// - 模型不可达 → `agent.model_not_found`；
+  /// - 会话运行中 → `agent.session_busy`；
+  /// - 标签落盘失败 → `store.*` 域错误（override 已写，但转录与内存
+  ///   视图不一致时以落盘错误为准上抛）。
+  pub async fn set_session_model(
+    &self,
+    key: &str,
+    provider: &str,
+    model: &str,
+  ) -> RiboResult<String> {
+    let pid = ProviderId::parse(provider)
+      .map_err(|_| model_not_found(provider, model))?;
+    let mid =
+      ModelId::parse(model).map_err(|_| model_not_found(provider, model))?;
+    if !self.reachable_models.is_empty()
+      && !self.reachable_models.contains(&(pid.clone(), mid.clone()))
+    {
+      tracing::debug!(
+        session_key = %key,
+        provider = %provider,
+        model = %model,
+        "model switch rejected: model not reachable"
+      );
+      return Err(model_not_found(provider, model));
+    }
+
+    let session = self.provider.get_or_create(key).await?;
+    if session.is_running() {
+      tracing::debug!(
+        session_key = %key,
+        provider = %provider,
+        model = %model,
+        "model switch rejected: session is running"
+      );
+      return Err(session_busy(key));
+    }
+    let guard = session.run_lock.try_lock().map_err(|_| session_busy(key))?;
+    session.set_model_override(Some((pid.clone(), mid.clone())));
+
+    let model_label = format!("{pid}/{mid}");
+    let body = format!(
+      "<model-switched>\n\
+       System-generated notice. Model temporarily switched to {model_label} \
+       for this session; it reverts to the configured default model on \
+       restart. This is not a new user instruction.\n\
+       </model-switched>"
+    );
+    let label = Message::User(UserMessage {
+      content: UserContent::Text(body),
+      timestamp: now_ms(),
+    });
+    let attribution = RunAttribution::new();
+    self
+      .store
+      .append_with_parent(
+        key,
+        &attribution.run_id,
+        None,
+        std::slice::from_ref(&label),
+      )
+      .await?;
+    session.append_messages(std::slice::from_ref(&label));
+    drop(guard);
+    tracing::info!(
+      session_key = %key,
+      model = %model_label,
+      "session model switched; takes effect from next run"
+    );
+    Ok(model_label)
+  }
+
+  /// 读取会话当前的模型 override（`None` = 未切换，走装配默认）。
+  ///
+  /// 不物化会话：会话不存在（未创建）返回 `None`。
+  pub async fn session_model_override(&self, key: &str) -> Option<ModelRef> {
+    self.provider.get(key).await?.model_override()
+  }
+
   /// 订阅生命周期事件流。
   ///
   /// 透传 [`BaseAgent::subscribe`](ra_agent::agent::BaseAgent::subscribe)
@@ -246,6 +377,34 @@ impl Harness {
   ) -> tokio::sync::broadcast::Receiver<ra_agent::events::AgentEvent> {
     use ra_agent::traits::Agent;
     self.agent.subscribe()
+  }
+
+  /// 订阅指定会话的事件流（服务模式多用户隔离入口）。
+  ///
+  /// 与全局 [`subscribe`](Self::subscribe) 的广播不同：只投递该会话键的
+  /// 事件，订阅方不会收到其他会话的运行事件。`session_key` 应为服务层
+  /// 拼接命名空间后的完整键。
+  pub fn subscribe_session(
+    &self,
+    session_key: &str,
+  ) -> tokio::sync::broadcast::Receiver<ra_agent::events::AgentEvent> {
+    self.agent.subscribe_session(session_key)
+  }
+
+  /// 订阅指定会话的宿主投影帧流（审批通知等；与事件流独立）。
+  ///
+  /// 服务模式 SSE 据此把 `approval_request` 帧合并进事件流；投影帧
+  /// 不进 `AgentEvent` 生命周期序，无晚订阅补发。
+  pub fn subscribe_session_notifications(
+    &self,
+    session_key: &str,
+  ) -> tokio::sync::broadcast::Receiver<serde_json::Value> {
+    self.agent.subscribe_session_notifications(session_key)
+  }
+
+  /// 取会话级事件中心的共享克隆（审批通道等投影发射方的构造入口）。
+  pub fn session_event_hub(&self) -> ra_agent::emit::SessionEventHub {
+    self.agent.session_event_hub()
   }
 
   /// 发送一条用户文本并驱动完整回合。
@@ -761,18 +920,43 @@ impl Harness {
       .compaction_stats()
   }
 
+  /// 判断会话是否已有落盘记录（不创建会话）。
+  ///
+  /// 服务模式据此对不存在的会话键返回 404，避免 `session_messages`
+  /// 的 `get_or_create` 语义把跨用户探测变成空会话创建。
+  pub async fn session_exists(&self, key: &str) -> bool {
+    self.store.exists(key).await
+  }
+
   /// 列出全部会话键（内存 ∪ 磁盘，已排序）。
   pub async fn list_sessions(&self) -> Vec<String> {
     self.provider.list().await
   }
 
   /// 删除会话（内存 + 磁盘 + 回放锁）。
+  ///
+  /// 删除成功后触发会话移除回调（装配层接线：session scope 授权的
+  /// 会话关闭清理）；回调失败不影响删除结果。
   pub async fn remove_session(&self, key: &str) -> bool {
-    self.provider.remove(key).await
+    let removed = self.provider.remove(key).await;
+    if removed && let Some(hook) = &self.on_session_removed {
+      hook(key);
+    }
+    removed
   }
 
   /// 请求取消某会话的当前运行。
   pub async fn stop(&self, key: &str) -> bool {
     self.agent.stop(key).await
+  }
+
+  /// 向运行中会话插队一条 steering 消息（人工干预入口）。
+  ///
+  /// 挂起审批期间 REPL / TUI 把普通 prompt 经此注入：审批决策返回后
+  /// 回合继续，消息在下一次模型调用前生效。会话不存在或无活动运行
+  /// 返回 `false`（不排队）。
+  pub async fn steer(&self, key: &str, text: &str) -> bool {
+    let message = ra_agent::traits::user_text_message(text);
+    self.agent.steer(key, message).await
   }
 }

@@ -30,6 +30,25 @@ impl Default for BudgetSchema {
   }
 }
 
+/// server 层：HTTP 服务模式的绑定地址与 token → 用户映射。
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct ServerSchema {
+  /// 监听地址（默认 `127.0.0.1:8080`）。
+  pub bind: String,
+  /// token → 用户标识；空表时 `serve` 拒绝启动。
+  pub tokens: HashMap<String, String>,
+}
+
+impl Default for ServerSchema {
+  fn default() -> Self {
+    Self {
+      bind: "127.0.0.1:8080".to_string(),
+      tokens: HashMap::new(),
+    }
+  }
+}
+
 /// global 层：全局域开关与目录。
 ///
 /// `enabled` 默认 `true`，但全局目录不存在时自动禁用（非致命，不主动创建）。
@@ -444,6 +463,50 @@ impl Default for MemorySchema {
   }
 }
 
+/// `[approval]`：人工审批（HITL）风险策略层。
+///
+/// 规则按声明顺序求值、命中即停；缺省整段为空（无规则 = 不干预），
+/// 装配层据此不注入链尾策略，老配置零行为变化。
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct ApprovalSchema {
+  /// 审批等待超时秒数，到期 fail-closed 拒绝。
+  pub timeout_secs: u64,
+  /// 同一请求改参校验失败上限，超限 fail-closed 拒绝。
+  pub max_edit_retries: usize,
+  /// 风险策略规则（按声明顺序求值）。
+  pub rules: Vec<ApprovalRuleSchema>,
+}
+
+impl Default for ApprovalSchema {
+  fn default() -> Self {
+    Self {
+      timeout_secs: 120,
+      max_edit_retries: 3,
+      rules: Vec::new(),
+    }
+  }
+}
+
+/// `[[approval.rules]]`：单条风险策略规则。
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+pub struct ApprovalRuleSchema {
+  /// 工具名（精确匹配，必填）。
+  pub tool: String,
+  /// 参数谓词：顶层键 → 值模式（`*` 全段 / `前缀*` 前缀 / 精确）。
+  #[serde(default)]
+  pub params: HashMap<String, String>,
+  /// 动作：`allow` / `deny` / `ask` / `ask_with_edit`。
+  pub action: String,
+  /// 改参预填建议（仅 `ask_with_edit` 有意义；缺省时该动作退化为
+  /// `ask`，装配层输出警告）。
+  #[serde(default)]
+  pub edit_suggestion: Option<HashMap<String, String>>,
+  /// 策略说明（deny 理由与审批卡片展示）。
+  #[serde(default)]
+  pub note: Option<String>,
+}
+
 /// harness 层：存储与技能目录（不含 compaction）。
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
@@ -707,6 +770,65 @@ extractor = "rule"
     assert_eq!(memory.max_chars, 2048);
     assert!((memory.min_score - 0.5).abs() < f32::EPSILON);
     assert_eq!(memory.extractor, "rule");
+  }
+
+  /// 场景：`[approval]` 层解析与缺省空规则。
+  #[test]
+  fn approval_layer_parses_with_defaults() {
+    // 缺省：120s / 3 次 / 无规则
+    let table: toml::Table = toml::from_str("").expect("valid TOML");
+    let approval: ApprovalSchema = if let Some(v) = table.get("approval") {
+      v.clone().try_into().expect("approval table is valid")
+    } else {
+      ApprovalSchema::default()
+    };
+    assert_eq!(approval.timeout_secs, 120);
+    assert_eq!(approval.max_edit_retries, 3);
+    assert!(approval.rules.is_empty());
+
+    // 显式规则：ask_with_edit 携带建议；deny 携带说明
+    let table: toml::Table = toml::from_str(
+      r#"
+[approval]
+timeout_secs = 60
+max_edit_retries = 5
+
+[[approval.rules]]
+tool = "fs.write"
+params = { path = "/etc/*" }
+action = "ask_with_edit"
+edit_suggestion = { path = "/tmp/out" }
+note = "系统目录写入需人工确认"
+
+[[approval.rules]]
+tool = "fs.rm"
+action = "deny"
+"#,
+    )
+    .expect("valid TOML");
+    let approval: ApprovalSchema = table["approval"]
+      .clone()
+      .try_into()
+      .expect("approval table is valid");
+    assert_eq!(approval.timeout_secs, 60);
+    assert_eq!(approval.max_edit_retries, 5);
+    assert_eq!(approval.rules.len(), 2);
+    assert_eq!(approval.rules[0].tool, "fs.write");
+    assert_eq!(approval.rules[0].action, "ask_with_edit");
+    assert_eq!(
+      approval.rules[0]
+        .edit_suggestion
+        .as_ref()
+        .expect("suggestion")["path"],
+      "/tmp/out"
+    );
+    assert_eq!(
+      approval.rules[0].note.as_deref(),
+      Some("系统目录写入需人工确认")
+    );
+    assert_eq!(approval.rules[1].action, "deny");
+    assert!(approval.rules[1].edit_suggestion.is_none());
+    assert!(approval.rules[1].params.is_empty());
   }
 
   /// 场景：域 id 正则 `^[a-z][a-z0-9_]{0,31}$`。

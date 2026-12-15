@@ -320,9 +320,9 @@ impl HostState {
     }
   }
 
-  /// 取 owned 快照，供 host function 闭包在 `&mut caller` 之前调用
-  /// （-#10：消除 `caller.data()` 不可变借用与 `&mut caller`
-  /// 的借用冲突）。字段均为 Clone 且共享底层资源（非深拷贝）。
+  /// 取 owned 快照，供 host function 闭包在 `&mut caller` 之前调用：
+  /// 消除 `caller.data()` 不可变借用与 `&mut caller` 的借用冲突。
+  /// 字段均为 Clone 且共享底层资源（非深拷贝）。
   pub fn snapshot(&self) -> HostStateSnapshot {
     HostStateSnapshot {
       acl: self.acl.clone(),
@@ -336,7 +336,7 @@ impl HostState {
   }
 }
 
-/// host function 闭包专用的 owned 快照（-#10）。
+/// host function 闭包专用的 owned 快照。
 ///
 /// `func_wrap` 闭包里先 `snapshot()` 取 owned 数据，`caller` 的不可变
 /// 借用即结束，之后 `&mut caller` 合法（NLL 不总能证明生命周期不重叠，

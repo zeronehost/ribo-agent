@@ -29,8 +29,30 @@ pub enum Command {
   Snapshots,
   /// `/rollback <name|node-id>`：回滚到目标节点，旧分支保留。
   Rollback(String),
+  /// `/model [provider/]model`：无参查看当前生效模型与来源；
+  /// 带参切换会话模型（临时，重启回落默认）。
+  Model(Option<String>),
   /// `/usage`：三维用量聚合快照。
   Usage,
+  /// `/approve [note]`：批准当前待审批请求（仅挂起态有效）。
+  Approve {
+    /// 人工备注（可空）。
+    note: Option<String>,
+  },
+  /// `/deny [note]`：拒绝当前待审批请求（仅挂起态有效）。
+  Deny {
+    /// 人工备注（可空）。
+    note: Option<String>,
+  },
+  /// `/approve-edit <json>`：以改后参数批准（仅挂起态有效；JSON
+  /// 原文由主循环解析，失败保持挂起）。
+  ApproveEdit(String),
+  /// `/approve-session [note]`：批准并为同类调用生成本会话授权
+  ///（仅挂起态有效）。
+  ApproveSession {
+    /// 授权说明（可空）。
+    note: Option<String>,
+  },
   /// `/exit` / `/quit`：退出。
   Exit,
 }
@@ -126,11 +148,46 @@ pub const COMMANDS: &[CommandMeta] = &[
     target: Target::CliOnly,
   },
   CommandMeta {
+    name: "/model",
+    aliases: &[],
+    args: "[provider/]model",
+    description: "查看或切换会话模型（临时，重启回落）",
+    target: Target::CliOnly,
+  },
+  CommandMeta {
     name: "/usage",
     aliases: &[],
     args: "",
     description: "会话用量聚合（总量/模型/工具）",
     target: Target::CliOnly,
+  },
+  CommandMeta {
+    name: "/approve",
+    aliases: &[],
+    args: "[note]",
+    description: "批准待审批请求",
+    target: Target::Both,
+  },
+  CommandMeta {
+    name: "/deny",
+    aliases: &[],
+    args: "[note]",
+    description: "拒绝待审批请求",
+    target: Target::Both,
+  },
+  CommandMeta {
+    name: "/approve-edit",
+    aliases: &[],
+    args: "<json>",
+    description: "以改后参数批准（完整参数 JSON）",
+    target: Target::Both,
+  },
+  CommandMeta {
+    name: "/approve-session",
+    aliases: &[],
+    args: "[note]",
+    description: "批准并生成本会话授权",
+    target: Target::Both,
   },
   CommandMeta {
     name: "/exit",
@@ -192,7 +249,24 @@ pub fn parse_line(line: &str) -> Result<Command, ParseError> {
     "/rollback" => {
       Err(ParseError::BadArgs("用法：/rollback <name|node-id>".into()))
     }
+    "/model" if !rest.is_empty() => Ok(Command::Model(Some(rest.to_string()))),
+    "/model" => Ok(Command::Model(None)),
     "/usage" => Ok(Command::Usage),
+    "/approve" => Ok(Command::Approve {
+      note: (!rest.is_empty()).then(|| rest.to_string()),
+    }),
+    "/deny" => Ok(Command::Deny {
+      note: (!rest.is_empty()).then(|| rest.to_string()),
+    }),
+    "/approve-edit" if !rest.is_empty() => {
+      Ok(Command::ApproveEdit(rest.to_string()))
+    }
+    "/approve-edit" => {
+      Err(ParseError::BadArgs("用法：/approve-edit <json>".into()))
+    }
+    "/approve-session" => Ok(Command::ApproveSession {
+      note: (!rest.is_empty()).then(|| rest.to_string()),
+    }),
     "/exit" | "/quit" => Ok(Command::Exit),
     other => Err(ParseError::UnknownCommand(other.to_string())),
   }

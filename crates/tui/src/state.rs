@@ -26,6 +26,11 @@ pub struct AppState {
   pub help_open: bool,
   /// 通用浮层正文（`/skills` `/sessions` `/history` `/status` 输出）。
   pub overlay_text: Option<String>,
+  /// 当前展示的待审批请求（`None` = 无挂起；非空时审批浮层接管按键）。
+  pub pending_approval: Option<Box<ra_tools::approval::ApprovalRequest>>,
+  /// 审批改参编辑态：浮层收起、编辑器可输入 `/approve-edit <json>`；
+  /// Esc 收起编辑回浮层，决策送达或回合结束即复位。
+  pub approval_editing: bool,
   /// 回合在途状态。
   pub turn: TurnState,
   /// 当前进行中阶段（`None` 表示空闲）。
@@ -72,6 +77,8 @@ impl AppState {
       editor: RefCell::new(TextArea::new(vec![String::new()])),
       help_open: false,
       overlay_text: None,
+      pending_approval: None,
+      approval_editing: false,
       turn: TurnState::Idle,
       turn_phase: None,
       turn_progress: TurnProgress::default(),
@@ -228,7 +235,7 @@ pub enum TurnState {
   Running { key: String, handle: TurnHandle },
 }
 
-/// 对话区粘底滚动状态机（pi-tui ScrollViewState 语义移植）。
+/// 对话区粘底滚动状态机：用户上滚脱离粘底，滚到底部后自动恢复跟随新消息。
 ///
 /// `line_cache` 为「气泡 id → (上次计算宽度, 折行行数)」缓存：Resize 时
 /// 仅宽度变化的气泡才重算。

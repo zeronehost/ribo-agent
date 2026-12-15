@@ -4,7 +4,7 @@
 //! - 只认精确文件名 `AGENTS.md`（`agents.md` / `CLAUDE.md` / `AGENTS.txt`
 //!   一律不识别）；
 //! - 只读**域根单文件**：不向上递归（`root/../AGENTS.md`），不向下递归
-//!   （`root/sub/AGENTS.md`）——本产品与 pi-agent 的关键行为差异；
+//!   （`root/sub/AGENTS.md`）——指令域边界固定为域根自身；
 //! - 拼接顺序 Global → Project → Plugin[*]（声明序），每段带
 //!   `<!-- source: ... -->` 标注；矛盾不自动裁决，全文保留；
 //! - 单文件 32KB 上限，超长按 UTF-8 字符边界截断并附提示；
@@ -156,7 +156,7 @@ mod tests {
     std::fs::write(parent.join("AGENTS.md"), "PARENT CONTENT").expect("seed");
 
     let out = load_instructions(&[InstructionRoot::new(child, "project")]);
-    assert!(out.is_empty(), "parent AGENTS.md must NOT be loaded (P2)");
+    assert!(out.is_empty(), "parent AGENTS.md must NOT be loaded");
     assert!(!out.content.contains("PARENT CONTENT"));
   }
 
@@ -169,7 +169,7 @@ mod tests {
     std::fs::write(sub.join("AGENTS.md"), "SUB CONTENT").expect("seed");
 
     let out = load_instructions(&[InstructionRoot::new(root, "project")]);
-    assert!(out.is_empty(), "sub AGENTS.md must NOT be loaded (P2)");
+    assert!(out.is_empty(), "sub AGENTS.md must NOT be loaded");
   }
 
   /// 场景：文件名变体不识别。

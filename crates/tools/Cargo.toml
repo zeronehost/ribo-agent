@@ -12,6 +12,7 @@ license.workspace = true
 [dependencies]
 async-trait.workspace = true
 dashmap.workspace = true
+futures.workspace = true
 ra-core.workspace = true
 glob.workspace = true
 jiff.workspace = true

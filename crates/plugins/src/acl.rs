@@ -163,8 +163,15 @@ fn is_blocked_ipv4(ip: core::net::Ipv4Addr) -> bool {
     || (o[0] == 100 && (64..=127).contains(&o[1])) // 100.64/10 CGNAT（RFC 6598）
 }
 
-/// IPv6 保留段判定：`::1` / `::` / `fc00::/7`（ULA）/ `fe80::/10`（链路本地）。
+/// IPv6 保留段判定：`::1` / `::` / `fc00::/7`（ULA）/ `fe80::/10`（链路本地）；
+/// IPv4-mapped 形式（`::ffff:0:0/96`）先归一化为 IPv4 后按 [`is_blocked_ipv4`] 复检。
 fn is_blocked_ipv6(ip: core::net::Ipv6Addr) -> bool {
+  // IPv4-mapped IPv6（::ffff:0:0/96）在双栈内核上按 IPv4 语义路由，
+  // 必须归一化后按 IPv4 保留段复检，防止 ::ffff:169.254.169.254 之类的
+  // mapped 形式绕过本清单直连内网 / 云元数据端点
+  if let Some(v4) = ip.to_ipv4_mapped() {
+    return is_blocked_ipv4(v4);
+  }
   let seg = ip.segments();
   ip.is_loopback()
     || ip.is_unspecified()
@@ -267,6 +274,36 @@ mod tests {
     // 公网 IPv6 在白名单内可放行
     let ok = "http://[2606:4700::1111]/x".parse().unwrap();
     assert!(policy.check_url(&ok).is_ok());
+  }
+
+  /// 场景：IPv4-mapped IPv6（::ffff:0:0/96）必须归一化为 IPv4 复检——
+  /// mapped 形式的回环 / RFC1918 / 元数据端点不得绕过保留段清单；
+  /// URL 字面 host 与 DNS 解析复检（is_blocked_ip）两条路径都要拦。
+  #[test]
+  fn ipv4_mapped_ipv6_addrs_are_blocked() {
+    let policy = UrlPolicy::new(["2606:4700::1111"]);
+    for url in [
+      "http://[::ffff:127.0.0.1]/x",   // mapped 回环
+      "http://[::ffff:10.0.0.1]/x",    // mapped RFC 1918
+      "http://[::ffff:192.168.1.1]/x", // mapped RFC 1918
+      "http://[::ffff:169.254.169.254]/latest", // mapped 元数据端点
+      "http://[::ffff:100.64.0.1]/x",  // mapped CGNAT
+    ] {
+      let err = policy.check_url(&url.parse().unwrap()).unwrap_err();
+      assert!(matches!(err, UrlPolicyError::PrivateAddress(_)), "{url}");
+    }
+    // DNS 解析复检路径（SSRF 第 3 层）同样拦截 mapped 地址
+    for addr in [
+      "::ffff:127.0.0.1",
+      "::ffff:10.0.0.1",
+      "::ffff:169.254.169.254",
+    ] {
+      let ip: core::net::IpAddr = addr.parse().unwrap();
+      assert!(is_blocked_ip(ip), "{addr} must be blocked");
+    }
+    // 公网 IPv4 的 mapped 形式不受影响（验证归一化不误伤合法流量）
+    let public: core::net::IpAddr = "::ffff:8.8.8.8".parse().unwrap();
+    assert!(!is_blocked_ip(public));
   }
 
   /// 场景：`allowing_loopback` 仅豁免 loopback——127.0.0.1

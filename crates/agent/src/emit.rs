@@ -4,11 +4,95 @@
 //!   观测循环生命周期；
 //! - [`CollectorEmitter`]：存全量事件快照，供测试断言事件序列。
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
+use dashmap::DashMap;
 use tokio::sync::broadcast;
 
 use crate::{events::AgentEvent, traits::AgentEmitter};
+
+/// 会话级事件中心：按会话键维护独立广播通道，供服务模式隔离事件流。
+///
+/// 与全局 [`BroadcastEmitter`] 并存：循环发射时同时投递全局通道与
+/// 会话通道，订阅方按需要选择。`subscribe` 首次触达某键时 lazily 建通道，
+/// 不为未订阅会话预分配资源。
+#[derive(Debug, Clone, Default)]
+pub struct SessionEventHub {
+  channels: Arc<DashMap<String, broadcast::Sender<AgentEvent>>>,
+  /// 会话级宿主投影帧通道（如审批请求的 `approval_request` 帧）：
+  /// 载荷为已序列化的 JSON 帧，独立于 [`AgentEvent`] 12 变体。
+  notifications: Arc<DashMap<String, broadcast::Sender<serde_json::Value>>>,
+  buffer: usize,
+}
+
+impl SessionEventHub {
+  /// 创建事件中心；`buffer` 为每个会话通道的容量（满载覆盖最旧）。
+  pub fn new(buffer: usize) -> Self {
+    Self {
+      channels: Arc::new(DashMap::new()),
+      notifications: Arc::new(DashMap::new()),
+      buffer,
+    }
+  }
+
+  /// 订阅指定会话的事件流（首次订阅时建通道）。
+  pub fn subscribe(
+    &self,
+    session_key: &str,
+  ) -> broadcast::Receiver<AgentEvent> {
+    let sender = self
+      .channels
+      .entry(session_key.to_string())
+      .or_insert_with(|| {
+        let (tx, _) = broadcast::channel(self.buffer);
+        tx
+      })
+      .clone();
+    sender.subscribe()
+  }
+
+  /// 向指定会话投递事件；无订阅者时静默丢弃（记 debug）。
+  pub fn emit(&self, session_key: &str, event: AgentEvent) {
+    if let Some(sender) = self.channels.get(session_key)
+      && let Err(err) = sender.send(event)
+    {
+      tracing::debug!(
+        session_key = %session_key,
+        tag = err.0.type_tag(),
+        "session event dropped: no subscribers"
+      );
+    }
+  }
+
+  /// 订阅指定会话的宿主投影帧流（首次订阅时建通道）。
+  ///
+  /// 与 [`Self::subscribe`] 的事件流相互独立：投影帧是宿主层（审批
+  /// 通知等）的观察副本，不进 `AgentEvent` 生命周期序。无晚订阅补发
+  /// ——订阅前发出的帧不重放。
+  pub fn subscribe_notifications(
+    &self,
+    session_key: &str,
+  ) -> broadcast::Receiver<serde_json::Value> {
+    let sender = self
+      .notifications
+      .entry(session_key.to_string())
+      .or_insert_with(|| broadcast::channel(self.buffer).0)
+      .clone();
+    sender.subscribe()
+  }
+
+  /// 向指定会话投递一条宿主投影帧；无订阅者时静默丢弃（记 debug）。
+  pub fn emit_notification(&self, session_key: &str, frame: serde_json::Value) {
+    if let Some(sender) = self.notifications.get(session_key)
+      && sender.send(frame).is_err()
+    {
+      tracing::debug!(
+        session_key = %session_key,
+        "session notification dropped: no subscribers"
+      );
+    }
+  }
+}
 
 /// 广播实现：`tokio::sync::broadcast` 扇出，绝不反压循环。
 ///
@@ -48,6 +132,44 @@ impl AgentEmitter for BroadcastEmitter {
 
   fn try_emit(&self, event: AgentEvent) {
     self.send(event);
+  }
+}
+
+/// 双投出口：一次发射同时投递全局广播与会话专属通道。
+///
+/// 由门面按会话构造，循环体只持有 `Arc<dyn AgentEmitter>` 不感知双投；
+/// 两个通道各自独立（`Lagged` / 无订阅者互不影响）。
+pub struct DualEmitter {
+  global: BroadcastEmitter,
+  hub: SessionEventHub,
+  session_key: String,
+}
+
+impl DualEmitter {
+  /// 创建双投出口：`session_key` 为该次运行绑定的会话键。
+  pub fn new(
+    global: BroadcastEmitter,
+    hub: SessionEventHub,
+    session_key: impl Into<String>,
+  ) -> Self {
+    Self {
+      global,
+      hub,
+      session_key: session_key.into(),
+    }
+  }
+}
+
+#[async_trait::async_trait]
+impl AgentEmitter for DualEmitter {
+  async fn emit(&self, event: AgentEvent) {
+    self.global.emit(event.clone()).await;
+    self.hub.emit(&self.session_key, event);
+  }
+
+  fn try_emit(&self, event: AgentEvent) {
+    self.global.try_emit(event.clone());
+    self.hub.emit(&self.session_key, event);
   }
 }
 
@@ -221,5 +343,87 @@ mod tests {
 
     assert!(collector.snapshot().is_empty());
     assert!(collector.tags().is_empty());
+  }
+
+  // 场景：两个用户订阅各自的会话事件流。
+  // 预期：向 alice 投递的事件只进 alice 的接收端，bob 的流收不到。
+  #[test]
+  fn session_events_are_isolated_per_key() {
+    let hub = SessionEventHub::new(16);
+    let mut alice = hub.subscribe("alice/chat");
+    let mut bob = hub.subscribe("bob/chat");
+
+    hub.emit("alice/chat", AgentEvent::AgentStart);
+
+    assert!(matches!(alice.try_recv(), Ok(AgentEvent::AgentStart)));
+    assert!(matches!(
+      bob.try_recv(),
+      Err(broadcast::error::TryRecvError::Empty)
+    ));
+  }
+
+  // 场景：DualEmitter 同时投递全局与会话通道。
+  // 预期：两个订阅端各自收到一份事件，会话端只收本会话。
+  #[tokio::test]
+  async fn dual_emitter_reaches_both_channels() {
+    let (global, mut global_rx) = BroadcastEmitter::new(16);
+    let hub = SessionEventHub::new(16);
+    let mut session_rx = hub.subscribe("alice/chat");
+    let emitter = DualEmitter::new(global, hub, "alice/chat");
+
+    emitter.emit(AgentEvent::TurnStart).await;
+
+    assert!(matches!(global_rx.try_recv(), Ok(AgentEvent::TurnStart)));
+    assert!(matches!(session_rx.try_recv(), Ok(AgentEvent::TurnStart)));
+  }
+
+  // 场景：投影帧按会话隔离投递，且与事件流互不干扰。
+  // 预期：alice 的投影帧只进 alice 的通知订阅端；事件订阅端不受影响。
+  #[test]
+  fn notifications_are_isolated_per_key() {
+    let hub = SessionEventHub::new(16);
+    let mut alice = hub.subscribe_notifications("alice/chat");
+    let mut bob = hub.subscribe_notifications("bob/chat");
+    let mut alice_events = hub.subscribe("alice/chat");
+
+    hub.emit_notification(
+      "alice/chat",
+      serde_json::json!({"type": "approval_request"}),
+    );
+
+    assert_eq!(
+      alice.try_recv().expect("alice 应收到投影帧")["type"],
+      "approval_request"
+    );
+    assert!(matches!(
+      bob.try_recv(),
+      Err(broadcast::error::TryRecvError::Empty)
+    ));
+    // 通知与事件互不串流：事件订阅端收不到投影帧
+    assert!(matches!(
+      alice_events.try_recv(),
+      Err(broadcast::error::TryRecvError::Empty)
+    ));
+  }
+
+  // 场景：无订阅者时投递投影帧。
+  // 预期：静默丢弃不 panic；重新订阅后可接收后续帧（无补发）。
+  #[test]
+  fn notifications_without_subscribers_do_not_panic() {
+    let hub = SessionEventHub::new(16);
+    hub.emit_notification(
+      "alice/chat",
+      serde_json::json!({"type": "approval_request"}),
+    );
+
+    let mut late = hub.subscribe_notifications("alice/chat");
+    hub.emit_notification(
+      "alice/chat",
+      serde_json::json!({"type": "approval_request"}),
+    );
+    assert_eq!(
+      late.try_recv().expect("订阅后应收到新帧")["type"],
+      "approval_request"
+    );
   }
 }

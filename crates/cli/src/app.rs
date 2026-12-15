@@ -28,16 +28,32 @@ pub trait LineSource {
   fn next_line(&mut self) -> impl Future<Output = Option<String>> + Send;
 }
 
+/// 审批请求流的 select 辅助：未装配通道（`None`）时永不触发。
+async fn approval_request(
+  rx: &mut Option<mpsc::UnboundedReceiver<ra_tools::approval::ApprovalRequest>>,
+) -> Option<ra_tools::approval::ApprovalRequest> {
+  match rx {
+    Some(rx) => rx.recv().await,
+    None => std::future::pending().await,
+  }
+}
+
 /// 在途回合状态：在途 key 与当前会话键解耦。
 enum TurnState {
   /// 空闲：可发起新回合。
   Idle,
   /// 回合进行中：`key` 为在途会话键（与当前会话键可不同）。
+  ///
+  /// `pending_approval` 非空表示回合挂起等待人工审批（工具执行链
+  /// 内挂起，回合任务未结束）：输入分流按此进入审批应答模式，普通
+  /// prompt 转 steering 注入。
   Running {
     /// 在途回合的会话键（`/stop` 定位用）。
     key: String,
     /// prompt 任务句柄（结果经 `turn_done_rx` 回传；EOF 收尾时等待）。
     task: tokio::task::JoinHandle<()>,
+    /// 当前展示的待审批请求（`None` = 无挂起）；装箱避免枚举变体过大。
+    pending_approval: Option<Box<ra_tools::approval::ApprovalRequest>>,
   },
 }
 
@@ -83,9 +99,11 @@ impl<S: LineSource + Send + 'static> Repl<S> {
   /// # Errors
   ///
   /// 当前实现始终返回 `Ok`；保留 `RiboResult` 签名与装配/落盘错误
-  /// 上浮路径对齐（后续阶段扩展）。
+  /// 上浮路径对齐。
   pub async fn run(mut self) -> RiboResult<()> {
     banner(&self.session);
+    // 审批请求流：装配未注入审批通道时为 None（分支永不触发）
+    let mut approval_rx = self.session.approval_rx.take();
     loop {
       tokio::select! {
         biased;
@@ -95,6 +113,12 @@ impl<S: LineSource + Send + 'static> Repl<S> {
         {
           self.reset_turn(result);
         }
+        // 审批请求（工具执行链挂起，等待人工决策）
+        req = approval_request(&mut approval_rx) => {
+          if let Some(req) = req {
+            self.handle_approval_request(req);
+          }
+        }
         // 输入行
         line = self.source.next_line() => match line {
           // EOF：请求取消在途回合后退出（不等待收尾——进程即将结束）
@@ -103,8 +127,13 @@ impl<S: LineSource + Send + 'static> Repl<S> {
             break;
           }
           Some(line) => match parse_line(&line) {
+            // 挂起审批期间普通 prompt 转 steering（人工干预入口）
             Ok(Command::Chat(text)) if !text.is_empty() => {
-              self.handle_chat(text).await;
+              if self.pending_approval().is_some() {
+                self.handle_steer(&text).await;
+              } else {
+                self.handle_chat(text).await;
+              }
             }
             Ok(Command::Chat(_)) => {} // 空行忽略
             Ok(Command::Exit) => break,
@@ -153,7 +182,11 @@ impl<S: LineSource + Send + 'static> Repl<S> {
     });
     // 登记在途状态（key 与当前会话键解耦快照）
     self.turn_done_rx = rx;
-    self.turn = TurnState::Running { key, task };
+    self.turn = TurnState::Running {
+      key,
+      task,
+      pending_approval: None,
+    };
   }
 
   /// `/stop`：触发取消并等待复位（终止渲染先于提示符）。
@@ -230,6 +263,88 @@ impl<S: LineSource + Send + 'static> Repl<S> {
     }
   }
 
+  /// 当前展示的待审批请求（无挂起为 `None`）。
+  fn pending_approval(&self) -> Option<&ra_tools::approval::ApprovalRequest> {
+    match &self.turn {
+      TurnState::Running {
+        pending_approval: Some(req),
+        ..
+      } => Some(req.as_ref()),
+      _ => None,
+    }
+  }
+
+  /// 收到审批请求：展示卡片并进入挂起态（输入分流生效）。
+  fn handle_approval_request(
+    &mut self,
+    req: ra_tools::approval::ApprovalRequest,
+  ) {
+    println!();
+    println!("⛔ 待审批 {}（request_id: {}）", req.tool, req.request_id);
+    if !req.reason.is_empty() {
+      println!("   原因：{}", req.reason);
+    }
+    println!("   参数：{}", req.args_display);
+    if let Some(suggestion) = &req.suggested_edit {
+      println!("   改参建议：{suggestion}");
+    }
+    println!(
+      "   /approve [note]｜/deny [note]｜/approve-edit <json>｜/approve-session｜/stop 取消"
+    );
+    let TurnState::Running {
+      pending_approval, ..
+    } = &mut self.turn
+    else {
+      // 回合已收尾（审批请求与回合结束竞态）：丢弃请求，manager 侧
+      // pending 无人应答将随超时 fail-closed
+      println!("   （回合已结束，该请求将被丢弃）");
+      return;
+    };
+    *pending_approval = Some(Box::new(req));
+  }
+
+  /// 挂起审批期间的普通 prompt：读入即转 steering（不等待决策）。
+  async fn handle_steer(&mut self, text: &str) {
+    let TurnState::Running { key, .. } = &self.turn else {
+      return;
+    };
+    let key = key.clone();
+    match self.session.harness.steer(&key, text).await {
+      true => println!("已注入 steer，将在审批结束后生效。"),
+      false => println!("steer 注入失败（会话或运行不可达）。"),
+    }
+  }
+
+  /// 送出审批决策：按当前挂起请求的 `request_id` 取走 oneshot 发送。
+  ///
+  /// 迟到决策（回合已收尾）静默丢弃；`/approve-session` 生成会话级
+  /// 授权指令（落盘由桥在通道返回前完成）。
+  fn send_approval_decision(
+    &mut self,
+    outcome: ra_tools::approval::ApprovalOutcome,
+  ) {
+    let TurnState::Running {
+      key,
+      pending_approval,
+      ..
+    } = &mut self.turn
+    else {
+      println!("当前没有待审批请求。");
+      return;
+    };
+    let Some(req) = pending_approval.take() else {
+      println!("当前没有待审批请求。");
+      return;
+    };
+    let _ = key;
+    if let Some(sender) = self.session.approval_bridge.take(&req.request_id) {
+      let _ = sender.send(outcome);
+      println!("决策已送达（{req} 等待执行结果）。", req = req.tool);
+    } else {
+      println!("决策未送达（请求已被丢弃或已应答）。");
+    }
+  }
+
   /// 复位在途回合：`turn_done` 结果三分支（复位唯一权威）。
   fn reset_turn(
     &mut self,
@@ -269,9 +384,48 @@ impl<S: LineSource + Send + 'static> Repl<S> {
       Command::Snapshot(name) => self.handle_snapshot(name).await,
       Command::Snapshots => self.handle_snapshots().await,
       Command::Rollback(target) => self.handle_rollback(target).await,
+      Command::Model(arg) => self.handle_model(arg).await,
       Command::Status => self.print_status().await,
       Command::Usage => self.print_usage().await,
       Command::History(n) => self.print_history(n).await,
+      Command::Approve { note } => {
+        self.send_approval_decision(
+          ra_tools::approval::ApprovalOutcome::Approve { grant: None },
+        );
+        let _ = note;
+      }
+      Command::Deny { note } => {
+        self.send_approval_decision(
+          ra_tools::approval::ApprovalOutcome::Deny { note },
+        );
+      }
+      Command::ApproveEdit(json_text) => {
+        match serde_json::from_str::<serde_json::Value>(&json_text) {
+          Ok(args) => {
+            self.send_approval_decision(
+              ra_tools::approval::ApprovalOutcome::Edit { args, note: None },
+            );
+          }
+          // 解析失败保持挂起，等待再次决策
+          Err(e) => println!("参数 JSON 解析失败：{e}"),
+        }
+      }
+      Command::ApproveSession { note } => {
+        // 会话级即席授权：工具名取当前挂起请求
+        let tool = self
+          .pending_approval()
+          .map(|req| req.tool.clone())
+          .unwrap_or_default();
+        self.send_approval_decision(
+          ra_tools::approval::ApprovalOutcome::Approve {
+            grant: Some(ra_tools::approval::GrantSpec {
+              kind: ra_tools::approval::GrantSpecKind::Session,
+              tool,
+              note,
+            }),
+          },
+        );
+      }
       Command::Exit => unreachable!("Exit 已在主循环分流"),
     }
   }
@@ -376,6 +530,50 @@ impl<S: LineSource + Send + 'static> Repl<S> {
         }
       }
       Err(err) => println!("回滚失败：{err}"),
+    }
+  }
+
+  /// `/model [provider/]model`：查看或切换会话模型。
+  ///
+  /// 无参显示当前生效模型与来源（会话 override 或 routing.default）；
+  /// 带参切换——provider 省略时沿用装配默认 provider。切换走
+  /// `Harness::set_session_model`：可达模型集校验 + 运行中拒绝 +
+  /// 落 `<model-switched>` 标签，重启回落默认（临时语义）。
+  async fn handle_model(&mut self, arg: Option<String>) {
+    let Some(spec) = arg else {
+      match self
+        .session
+        .harness
+        .session_model_override(&self.current_key)
+        .await
+      {
+        Some((provider, model)) => {
+          println!("当前模型：{provider}/{model}（会话内切换，重启回落默认）");
+        }
+        None => println!(
+          "当前模型：{}/{}（routing.default）",
+          self.session.provider_id, self.session.model_name
+        ),
+      }
+      return;
+    };
+    let (provider, model) = match spec.split_once('/') {
+      Some((p, m)) if !p.is_empty() && !m.is_empty() => {
+        (p.to_string(), m.to_string())
+      }
+      _ => {
+        // 只有 model 段：沿用装配默认 provider
+        (self.session.provider_id.clone(), spec)
+      }
+    };
+    match self
+      .session
+      .harness
+      .set_session_model(&self.current_key, &provider, &model)
+      .await
+    {
+      Ok(display) => println!("已切换到 {display}（临时生效，重启回落默认）。"),
+      Err(err) => println!("切换失败：{err}"),
     }
   }
 

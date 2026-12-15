@@ -29,9 +29,11 @@
 //! # Ok::<(), ra_core::error::RiboError>(())
 //! ```
 
+pub mod approval;
 pub mod builtin;
 pub mod context;
 pub mod error;
+pub mod hook;
 pub mod manager;
 pub mod output_limit;
 pub mod registry;

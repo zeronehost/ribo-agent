@@ -1,5 +1,5 @@
-//! 键位表：`KeyEvent → Action` 集中管理（对齐 pi-tui
-//! keybindings；组合键进表统一管理，禁止散落 `if`）。
+//! 键位表：`KeyEvent → Action` 集中管理；组合键进表统一管理，
+//! 禁止散落 `if`。
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 

@@ -24,6 +24,12 @@
   cargo run -p ra-agent --example agent_mock_loop
   ```
 
+- **compaction_probe**：上下文压缩探针。加载项目根目录的 `ribo_compaction_mock.toml`，用脚本化 mock 连续跑多轮长对话，在文件日志中观察 Compactor 的触发时机（零 API 成本）。
+
+  ```bash
+  cargo run -p ra-cli --example compaction_probe
+  ```
+
 - **structured_output**：结构化输出强校验。mock 第一轮返回类型违规的 JSON，第二轮自动修复后拿到合规结果。
 
   ```bash
