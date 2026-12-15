@@ -13,6 +13,8 @@ pub mod codes {
   pub const INVALID_KEY: &str = "validation.invalid_key";
   pub const INVALID_REQUEST: &str = "validation.invalid_request";
   pub const MODEL_NOT_FOUND: &str = "validation.model_not_found";
+  pub const APPROVAL_NOT_FOUND: &str = "validation.approval_not_found";
+  pub const APPROVAL_UNAVAILABLE: &str = "approval.not_found";
   pub const INTERNAL: &str = "server.internal";
 }
 

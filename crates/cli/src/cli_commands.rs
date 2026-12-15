@@ -443,20 +443,15 @@ fn execute_grants(
       session,
       note,
     } => {
-      // scope 校验：当前提供 oneshot / ttl 两种，session 尚未提供。
+      // scope 校验：oneshot / ttl / session 三种
       let scope = match scope.as_deref().unwrap_or("oneshot") {
         "oneshot" => GrantScope::Oneshot,
         "ttl" => GrantScope::Ttl,
-        "session" => {
-          return Err(cmd_error(
-            "grants_invalid_scope",
-            "scope `session` 暂未提供；可选值：oneshot | ttl",
-          ));
-        }
+        "session" => GrantScope::Session,
         other => {
           return Err(cmd_error(
             "grants_invalid_scope",
-            format!("未知 scope `{other}`；可选值：oneshot | ttl"),
+            format!("未知 scope `{other}`；可选值：oneshot | ttl | session"),
           ));
         }
       };
@@ -464,6 +459,12 @@ fn execute_grants(
         return Err(cmd_error(
           "grants_ttl_requires_secs",
           "--scope ttl 需要 --ttl-secs N",
+        ));
+      }
+      if scope == GrantScope::Session && session.is_none() {
+        return Err(cmd_error(
+          "grants_session_requires_key",
+          "--scope session 需要 --session <key>（会话键必填）",
         ));
       }
       if scope == GrantScope::Oneshot && ttl_secs.is_some() {
@@ -497,6 +498,7 @@ fn execute_grants(
             .map(|t| t.to_string())
             .unwrap_or_else(|_| "invalid".into())
         ),
+        GrantScope::Session => "session（会话关闭即失效）".to_string(),
       };
       audit_global_action(&root, |logger| {
         let mut record =
@@ -528,6 +530,9 @@ fn execute_grants(
       for grant in list {
         let scope_text = match grant.scope {
           GrantScope::Oneshot => "oneshot".to_string(),
+          GrantScope::Session => {
+            "session（进程内生成，重启即失效）".to_string()
+          }
           GrantScope::Ttl => {
             let expired = grant
               .expires_at
@@ -1884,6 +1889,7 @@ path = "plugin.wasm"
     let global = dir.path().join("global");
     std::fs::create_dir_all(&global).expect("mkdir");
 
+    // session scope 已解冻：缺 --session 键时拒绝（键必填）
     let session_scope = execute(
       &SubCommand::Grants {
         action: GrantsAction::Add {
@@ -1898,8 +1904,8 @@ path = "plugin.wasm"
       None,
       Some(&global),
     )
-    .expect_err("session scope 已冻结推迟");
-    assert_eq!(session_scope.code(), "grants_invalid_scope");
+    .expect_err("session scope 需要 --session 键");
+    assert_eq!(session_scope.code(), "grants_session_requires_key");
 
     let ttl_no_secs = execute(
       &SubCommand::Grants {

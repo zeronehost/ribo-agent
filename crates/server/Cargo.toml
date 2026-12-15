@@ -13,6 +13,8 @@ description = "HTTP 服务模式：多用户会话隔离与事件流"
 ra-core = { workspace = true }
 ra-agent = { workspace = true }
 ra-harness = { workspace = true }
+ra-tools = { workspace = true }
+async-trait = { workspace = true }
 axum = { workspace = true }
 utoipa = { workspace = true }
 futures = { workspace = true }

@@ -29,12 +29,15 @@ pub fn authenticate(
   config: &ServerConfig,
 ) -> Result<String, (StatusCode, &'static str)> {
   let Some(value) = headers.get(header::AUTHORIZATION) else {
+    tracing::warn!(reason = "missing_header", "http auth rejected");
     return Err((StatusCode::UNAUTHORIZED, codes::AUTH_INVALID));
   };
   let Ok(raw) = value.to_str() else {
+    tracing::warn!(reason = "invalid_header", "http auth rejected");
     return Err((StatusCode::UNAUTHORIZED, codes::AUTH_INVALID));
   };
   let Some(token) = raw.strip_prefix("Bearer ") else {
+    tracing::warn!(reason = "not_bearer", "http auth rejected");
     return Err((StatusCode::UNAUTHORIZED, codes::AUTH_INVALID));
   };
   let token = token.trim();
@@ -43,6 +46,7 @@ pub fn authenticate(
       return Ok(actor.clone());
     }
   }
+  tracing::warn!(reason = "token_mismatch", "http auth rejected");
   Err((StatusCode::UNAUTHORIZED, codes::AUTH_INVALID))
 }
 

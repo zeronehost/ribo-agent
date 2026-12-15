@@ -17,6 +17,10 @@
 | `/snapshots` | **仅 CLI** | 列出命名快照（重名以最新一条为准展示） |
 | `/rollback <name\|node-id>` | **仅 CLI** | 回滚到目标节点；参数先按节点 id 精确匹配，未命中再按快照名（重名取最新）。分叉段非空时生成一条系统生成的分支摘要挂到目标节点，模型能看到「之前走过哪条路、为什么放弃」；旧分支记录保留，不删除。回合进行中拒绝 |
 | `/model [provider/]model` | **仅 CLI** | 无参显示当前生效模型与来源（会话内切换 / `routing.default`）；带参切换会话模型，provider 省略时沿用装配默认 provider。目标不在可达模型集内报 `agent.model_not_found`，回合进行中拒绝。切换是**临时的**：落一条 `<model-switched>` 标签进转录（模型能看到），进程重启后回落 `routing.default` |
+| `/approve [note]` | CLI + TUI | 批准当前待审批请求（仅挂起态有效，见[人工审批](#人工审批)） |
+| `/deny [note]` | CLI + TUI | 拒绝当前待审批请求，note 作为拒绝理由回灌模型（仅挂起态有效） |
+| `/approve-edit <json>` | CLI + TUI | 以改后参数批准：`<json>` 为完整参数对象（仅挂起态有效；JSON 解析失败保持挂起，可重新决策） |
+| `/approve-session [note]` | CLI + TUI | 批准并为同类调用生成本会话授权（会话关闭即失效，见[审计与授权](./audit-grants.md)） |
 | `/exit`（`/quit`） | CLI + TUI | 退出 |
 
 > 注意：REPL 内的 `/status` 是**会话状态**命令，与一次性子命令 `ribo auth status`（查看凭证）无关。
@@ -56,6 +60,29 @@ skill: company-guide（来自全局技能）
   - 回滚到当前叶或其祖先延伸时不生成摘要（延伸段不是被放弃的分支）；
   - 旧分支的记录原样保留，`/rollback <node-id>` 随时可以回去；
   - 回合进行中拒绝执行（快照与回滚都要求会话空闲）。
+
+## 人工审批
+
+风险策略命中 `ask` / `ask_with_edit` 动作（`[approval]` 配置层，见[配置详解](./configuration.md#approval-层)）时，工具调用挂起等待人工决策。
+
+**CLI REPL** 展示审批卡片（工具名、`request_id`、原因、参数全文、改参建议），提示符照常可输入：
+
+```text
+⛔ 待审批 fs.write（request_id: req-1799999999999-1）
+   原因：系统目录写入需人工确认
+   参数：{"path": "/etc/hosts"}
+   /approve [note]｜/deny [note]｜/approve-edit <json>｜/approve-session｜/stop 取消
+```
+
+**TUI** 收到请求时弹出模态审批浮层（同样的卡片内容），浮层态按键接管：`y` 批准、`n` 拒绝、`s` 批准并生成本会话授权、`e` 收起浮层进入改参编辑（编辑器预填 `/approve-edit `，补全参数 JSON 后回车提交，Esc 收起编辑回浮层）；Ctrl-C 退出不受影响。四条 `/approve` 系命令在 TUI 输入框同样可用（改参编辑态下输入，支持备注）。
+
+两种形态共同的挂起期行为：
+
+- 四条审批命令只对当前挂起请求有效，无挂起时提示「当前没有待审批请求」；
+- 普通文本转 steering 注入（人工干预入口），在审批结束后按轮间注入语义生效；
+- `/stop` 取消回合，挂起请求随取消收敛（审计记 `approval_cancelled`）；
+- 回合已收尾后的迟到决策静默丢弃——工具链此时已按超时 fail-closed 收敛；
+- `/approve-session` 生成的授权限定本会话键，会话关闭或进程重启即失效。
 
 ## 中断与退出
 

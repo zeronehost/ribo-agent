@@ -4,9 +4,12 @@
 //! 存储沿用 [`super::trust`] 的读写范式（toml_edit 保留注释、原子
 //! 保存），但**独立文件** `grants.toml`，不污染项目代码信任语义。
 //!
-//! scope 枚举当前提供两种（`session` 尚未提供）：
+//! scope 枚举三种：
 //! - `oneshot`：命中一次即删除，第二次调用重新走审批；
-//! - `ttl`：到期惰性失效，`session_key` 可选限定会话维度命中。
+//! - `ttl`：到期惰性失效，`session_key` 可选限定会话维度命中；
+//! - `session`：随会话失效，`session_key` 必填。启动时清理全部残留
+//!   记录、会话关闭时按键清理（见 [`GrantsHandle`]），授权落盘仍走
+//!   本文件——`ribo grants list` 可见、重启即失效。
 //!
 //! 评估点：钩子链**最前**（装配层保证注册顺序）。命中改判
 //! `Allow` 后**按链继续传递，不短路后续 before 钩子**——grant 的语义
@@ -41,13 +44,15 @@ fn grants_error(code: &'static str, message: impl Into<String>) -> RiboError {
   RiboError::new(DOMAIN, code, message)
 }
 
-/// 授权范围（当前只有 `oneshot` / `ttl`，`session` 尚未提供）。
+/// 授权范围：`oneshot` / `ttl` / `session`。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GrantScope {
   /// 一次性：命中即消费。
   Oneshot,
   /// 限时：到期惰性失效。
   Ttl,
+  /// 会话级：随会话关闭失效（重启由启动清理兜底），命中不消费。
+  Session,
 }
 
 impl GrantScope {
@@ -55,6 +60,7 @@ impl GrantScope {
     match self {
       Self::Oneshot => "oneshot",
       Self::Ttl => "ttl",
+      Self::Session => "session",
     }
   }
 
@@ -62,6 +68,7 @@ impl GrantScope {
     match raw {
       "oneshot" => Some(Self::Oneshot),
       "ttl" => Some(Self::Ttl),
+      "session" => Some(Self::Session),
       _ => None,
     }
   }
@@ -78,7 +85,8 @@ pub struct Grant {
   pub scope: GrantScope,
   /// 过期时间（Unix 秒；仅 ttl）。
   pub expires_at: Option<i64>,
-  /// 会话限定（仅 ttl；限定该 grant 只在指定会话键生效）。
+  /// 会话限定（ttl 可选限定会话维度命中；session 必填——Harness 层
+  /// 规范化键：HTTP 为 `{actor}/{key}`、CLI 单用户为裸 key）。
   pub session_key: Option<String>,
   /// 创建时间（Unix 秒）。
   pub created_at: i64,
@@ -93,6 +101,9 @@ impl Grant {
   }
 
   /// 是否命中指定调用（工具精确匹配 + 会话过滤 + 未过期）。
+  ///
+  /// session scope 要求条目与调用的会话键精确一致（规范化键）；无
+  /// 过期判定（随会话失效）。
   fn matches(&self, tool: &str, session_key: Option<&str>, now: i64) -> bool {
     if self.tool != tool {
       return false;
@@ -385,11 +396,8 @@ fn insert_raw(table: &mut Table, key: &str, raw: &str) {
 /// 语义不变，manager 会为本钩子记 allow 审计）。两个分支都不短路
 /// 后续 before 钩子——用户钩子的显式 `Deny` / `Ask` 仍然优先。
 pub struct GrantHook {
-  path: PathBuf,
-  audit: Option<Arc<AuditLogger>>,
-  /// 进程内评估互斥：oneshot 的读-判-删收敛为原子序列（跨进程
-  /// 不做文件锁——边界见模块文档）。
-  eval_lock: Mutex<()>,
+  /// 进程内授权句柄（评估锁与进程内添加共用一把锁）。
+  handle: GrantsHandle,
 }
 
 impl GrantHook {
@@ -397,9 +405,7 @@ impl GrantHook {
   /// 授权仍可用，只是不留痕）。
   pub fn new(path: PathBuf, audit: Option<Arc<AuditLogger>>) -> Self {
     Self {
-      path,
-      audit,
-      eval_lock: Mutex::new(()),
+      handle: GrantsHandle::new(path, audit),
     }
   }
 }
@@ -411,16 +417,13 @@ impl ToolHook for GrantHook {
     call: &ra_core::message::ToolCall,
     ctx: &ToolContext,
   ) -> BeforeDecision {
-    let _guard = self.eval_lock.lock().expect("grant eval lock");
-    let hit = Grants::evaluate_and_consume(
-      &self.path,
+    let hit = self.handle.evaluate_and_consume(
       call.name.as_str(),
       ctx.session_key(),
       Grant::unix_now(),
     );
-    drop(_guard);
     if let Some(grant) = hit
-      && let Some(audit) = &self.audit
+      && let Some(audit) = &self.handle.audit
     {
       let mut record = AuditRecord::now(
         AuditKind::HookDecision,
@@ -446,6 +449,160 @@ impl ToolHook for GrantHook {
     _ctx: &ToolContext,
   ) -> ra_tools::hook::AfterDecision {
     ra_tools::hook::AfterDecision::Passthrough
+  }
+}
+
+/// 进程内授权句柄：评估（GrantHook）与进程内添加 / 清理共用一把锁。
+///
+/// 添加、评估、删除三操作在进程内串行（并发互斥）；跨进程
+/// 不做文件锁——`ribo grants` CLI 与 REPL 并存的边界见模块文档。
+#[derive(Clone)]
+pub struct GrantsHandle {
+  path: PathBuf,
+  audit: Option<Arc<AuditLogger>>,
+  lock: Arc<Mutex<()>>,
+}
+
+impl GrantsHandle {
+  /// 构造句柄。
+  pub fn new(path: PathBuf, audit: Option<Arc<AuditLogger>>) -> Self {
+    Self {
+      path,
+      audit,
+      lock: Arc::new(Mutex::new(())),
+    }
+  }
+
+  /// 评估 + 消费（锁内执行；oneshot 命中即删，session 命中保留）。
+  fn evaluate_and_consume(
+    &self,
+    tool: &str,
+    session_key: Option<&str>,
+    now: i64,
+  ) -> Option<Grant> {
+    let _guard = self.lock.lock().expect("grant lock");
+    Grants::evaluate_and_consume(&self.path, tool, session_key, now)
+  }
+
+  /// 进程内添加授权（审批批准即席授权时调用；锁内 add + save）。
+  ///
+  /// session scope 的 `session_key` 必须是 Harness 层规范化键：HTTP
+  /// 为 `{actor}/{key}`、CLI 单用户为裸 key。写 `grant_change` 审计
+  /// （reason 标注 inprocess 来源）。
+  ///
+  /// # Errors
+  ///
+  /// 落盘失败 → `config.grants_write_failed`（本次调用仍按审批回执
+  /// 放行，授权不生效——失败只 warn + 审计计数）。
+  pub fn add_grant_inprocess(
+    &self,
+    spec: &ra_tools::approval::GrantSpec,
+    session_key: &str,
+  ) -> RiboResult<Grant> {
+    let _guard = self.lock.lock().expect("grant lock");
+    let mut grants = Grants::load_quiet(&self.path);
+    let (scope, expires_at) = match &spec.kind {
+      ra_tools::approval::GrantSpecKind::Oneshot => (GrantScope::Oneshot, None),
+      ra_tools::approval::GrantSpecKind::Session => (GrantScope::Session, None),
+      ra_tools::approval::GrantSpecKind::Ttl { secs } => (
+        GrantScope::Ttl,
+        Some(Grant::unix_now() + (*secs).min(i64::MAX as u64) as i64),
+      ),
+    };
+    let record = grants.add(GrantInput {
+      tool: spec.tool.clone(),
+      scope,
+      expires_at,
+      session_key: Some(session_key.to_string()),
+      note: spec.note.clone(),
+    });
+    grants.save(&self.path)?;
+    tracing::info!(
+      grant_id = %record.id,
+      tool = %record.tool,
+      scope = record.scope.as_str(),
+      session_key = %session_key,
+      "in-process grant added");
+    if let Some(audit) = &self.audit {
+      let mut rec =
+        AuditRecord::now(AuditKind::GrantChange, &record.tool, "grant_change");
+      rec.session = Some(session_key.to_string());
+      rec.decision = "added_inprocess".to_string();
+      rec.reason = Some(format!("grant {}", record.id));
+      audit.log(rec);
+    }
+    Ok(record)
+  }
+
+  /// 启动清理：删除全部 session scope 记录（残留的进程内存态投影，
+  /// 重启无意义）并逐条写 `grant_change` 审计。
+  ///
+  /// 装配层在注册 GrantHook 前调用；返回清理条数。
+  pub fn cleanup_startup_session_grants(&self) -> usize {
+    let _guard = self.lock.lock().expect("grant lock");
+    let mut grants = Grants::load_quiet(&self.path);
+    let stale: Vec<Grant> = grants
+      .list()
+      .into_iter()
+      .filter(|g| g.scope == GrantScope::Session)
+      .collect();
+    let count = stale.len();
+    for grant in &stale {
+      grants.revoke(&grant.id);
+      if let Some(audit) = &self.audit {
+        let mut rec =
+          AuditRecord::now(AuditKind::GrantChange, &grant.tool, "grant_change");
+        rec.session = grant.session_key.clone();
+        rec.decision = "removed_stale_session".to_string();
+        rec.reason = Some(format!("grant {}", grant.id));
+        audit.log(rec);
+      }
+    }
+    if count > 0 {
+      if let Err(err) = grants.save(&self.path) {
+        tracing::warn!(error = %err.message(), "startup session grant cleanup save failed");
+      }
+      tracing::info!(
+        removed = count,
+        "stale session grants cleaned on startup"
+      );
+    }
+    count
+  }
+
+  /// 会话关闭清理：删除 `session_key` 精确匹配的 session 记录并写
+  /// `grant_change` 审计（HTTP 多用户按规范化键精确匹配，只清理本
+  /// 用户命名空间）。返回清理条数。
+  pub fn remove_session_grants(&self, session_key: &str) -> usize {
+    let _guard = self.lock.lock().expect("grant lock");
+    let mut grants = Grants::load_quiet(&self.path);
+    let stale: Vec<Grant> = grants
+      .list()
+      .into_iter()
+      .filter(|g| {
+        g.scope == GrantScope::Session
+          && g.session_key.as_deref() == Some(session_key)
+      })
+      .collect();
+    let count = stale.len();
+    for grant in &stale {
+      grants.revoke(&grant.id);
+      if let Some(audit) = &self.audit {
+        let mut rec =
+          AuditRecord::now(AuditKind::GrantChange, &grant.tool, "grant_change");
+        rec.session = grant.session_key.clone();
+        rec.decision = "removed_session_close".to_string();
+        rec.reason = Some(format!("grant {}", grant.id));
+        audit.log(rec);
+      }
+    }
+    if count > 0 {
+      if let Err(err) = grants.save(&self.path) {
+        tracing::warn!(error = %err.message(), "session close grant cleanup save failed");
+      }
+      tracing::info!(session_key = %session_key, removed = count, "session grants cleaned on close");
+    }
+    count
   }
 }
 
@@ -790,12 +947,97 @@ mod tests {
     let path = dir.path().join("grants.toml");
     std::fs::write(
       &path,
-      "version = 1\n\n[[grants]]\nid = \"g-a\"\ntool = \"fs.write\"\nscope = \"session\"\ncreated_at = 1\n\n[[grants]]\nid = \"g-b\"\ntool = \"fs.edit\"\nscope = \"ttl\"\ncreated_at = 1\nexpires_at = 9999999999\n",
+      "version = 1\n\n[[grants]]\nid = \"g-a\"\ntool = \"fs.write\"\nscope = \"session\"\nsession_key = \"work\"\ncreated_at = 1\n\n[[grants]]\nid = \"g-b\"\ntool = \"fs.edit\"\nscope = \"nonsense\"\ncreated_at = 1\n\n[[grants]]\nid = \"g-c\"\ntool = \"fs.edit\"\nscope = \"ttl\"\ncreated_at = 1\nexpires_at = 9999999999\n",
     )
     .expect("write");
     let store = Grants::load(&path).expect("load");
     let list = store.list();
-    assert_eq!(list.len(), 1, "session scope 已冻结推迟，应跳过");
-    assert_eq!(list[0].id, "g-b");
+    // session scope 合法，条目被保留；真正未知的
+    // scope（nonsense）跳过
+    assert_eq!(list.len(), 2);
+    assert_eq!(list[0].id, "g-a");
+    assert_eq!(list[0].scope, GrantScope::Session);
+    assert_eq!(list[1].id, "g-c");
+  }
+
+  // 场景：session scope 命中不消费——同一会话内同类调用重复命中，
+  // 记录保留（随会话失效，不做 TTL 判定）。
+  #[test]
+  fn session_grant_hits_repeatedly_without_consumption() {
+    let dir = TempDir::new("session-grant");
+    let path = dir.path().join("grants.toml");
+    std::fs::write(
+      &path,
+      "version = 1\n\n[[grants]]\nid = \"g-s\"\ntool = \"fs.write\"\nscope = \"session\"\nsession_key = \"work\"\ncreated_at = 1\n",
+    )
+    .expect("write");
+    // 同一会话两次评估：均命中
+    for _ in 0..2 {
+      let hit =
+        Grants::evaluate_and_consume(&path, "fs.write", Some("work"), 100);
+      assert!(hit.is_some(), "session grant must match repeatedly");
+    }
+    // 其他会话不命中
+    assert!(
+      Grants::evaluate_and_consume(&path, "fs.write", Some("other"), 100)
+        .is_none()
+    );
+    // 记录未被消费
+    assert_eq!(Grants::load(&path).expect("load").list().len(), 1);
+  }
+
+  // 场景：启动清理删除全部 session 记录。
+  // 预期：session 条目移除（写审计，此处无 logger 不落审计），
+  // oneshot / ttl 保留。
+  #[test]
+  fn startup_cleanup_removes_all_session_grants() {
+    let dir = TempDir::new("startup-cleanup");
+    let path = dir.path().join("grants.toml");
+    std::fs::write(
+      &path,
+      "version = 1\n\n[[grants]]\nid = \"g-s1\"\ntool = \"fs.write\"\nscope = \"session\"\nsession_key = \"work\"\ncreated_at = 1\n\n[[grants]]\nid = \"g-s2\"\ntool = \"fs.edit\"\nscope = \"session\"\nsession_key = \"other\"\ncreated_at = 1\n\n[[grants]]\nid = \"g-o\"\ntool = \"fs.read\"\nscope = \"oneshot\"\ncreated_at = 1\n",
+    )
+    .expect("write");
+    let handle = GrantsHandle::new(path.clone(), None);
+    assert_eq!(handle.cleanup_startup_session_grants(), 2);
+    let list = Grants::load(&path).expect("load").list();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].id, "g-o");
+    // 二次清理无残留
+    assert_eq!(handle.cleanup_startup_session_grants(), 0);
+  }
+
+  // 场景：进程内添加 session grant + 会话关闭清理。
+  // 预期：add_grant_inprocess 写入成功（评估命中）；按会话键清理
+  // 只删本会话条目。
+  #[test]
+  fn inprocess_add_and_session_close_cleanup() {
+    let dir = TempDir::new("inprocess-add");
+    let path = dir.path().join("grants.toml");
+    let handle = GrantsHandle::new(path.clone(), None);
+    let record = handle
+      .add_grant_inprocess(
+        &ra_tools::approval::GrantSpec {
+          kind: ra_tools::approval::GrantSpecKind::Session,
+          tool: "fs.write".to_string(),
+          note: Some("审批批准".to_string()),
+        },
+        "work",
+      )
+      .expect("add in-process");
+    assert_eq!(record.scope, GrantScope::Session);
+    // 命中
+    assert!(
+      Grants::evaluate_and_consume(&path, "fs.write", Some("work"), 100)
+        .is_some()
+    );
+    // 会话关闭清理：只删本会话
+    assert_eq!(handle.remove_session_grants("work"), 1);
+    assert!(
+      Grants::evaluate_and_consume(&path, "fs.write", Some("work"), 100)
+        .is_none()
+    );
+    // 再清理无残留
+    assert_eq!(handle.remove_session_grants("work"), 0);
   }
 }

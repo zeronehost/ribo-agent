@@ -29,3 +29,29 @@ pub struct ModelBody {
   /// 目标模型 id；不得为空。
   pub model: Option<String>,
 }
+
+/// 即席授权指令（approve 决策的可选携带项；落盘由审批通道实现方完成）。
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct ApprovalGrantBody {
+  /// 授权种类：`oneshot`（仅本次）/ `session`（本会话）/ `ttl`（限时）。
+  pub kind: Option<String>,
+  /// 授权的工具名（精确匹配）；缺省时不落盘（无效授权）。
+  pub tool: Option<String>,
+  /// 授权说明（写入授权记录的 note 字段）。
+  pub note: Option<String>,
+  /// `kind = ttl` 时的有效秒数。
+  pub secs: Option<u64>,
+}
+
+/// 审批决策请求体（`POST /v1/sessions/{key}/approvals/{request_id}`）。
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct ApprovalBody {
+  /// 决策动作：`approve` / `deny` / `edit`。
+  pub action: Option<String>,
+  /// 人工备注：deny 并入拒绝理由回灌模型；edit 随参数一并传递。
+  pub note: Option<String>,
+  /// `action = edit` 时的改后完整参数对象。
+  pub args: Option<serde_json::Value>,
+  /// `action = approve` 时的即席授权指令（缺省 = 仅本次批准不落盘）。
+  pub grant: Option<ApprovalGrantBody>,
+}

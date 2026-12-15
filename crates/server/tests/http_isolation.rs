@@ -22,8 +22,9 @@ use ra_provider::{
   ids::{ModelId, ProviderId},
   model::Model,
 };
-use ra_server::{ServerConfig, ServerState, router};
+use ra_server::{HttpApprovalRouter, ServerConfig, ServerState, router};
 use ra_tools::{
+  approval::ApprovalRequest,
   context::ToolContext,
   types::{ToolExecutionMode, ToolExecutionResult},
 };
@@ -67,6 +68,11 @@ fn stop_step(text: &'static str) -> MockStep {
 
 /// 构造 mock Harness 与服务状态。
 fn build_state(caller: &str) -> ServerState {
+  ServerState::new(build_harness(caller), build_config())
+}
+
+/// 构造 mock Harness（服务状态与审批路由共用同一事件中心）。
+fn build_harness(caller: &str) -> Arc<Harness> {
   let root = test_dir(caller);
   let store = Arc::new(JsonlSessionStore::new(root.clone()));
   let provider = Arc::new(PersistentSessionProvider::new(store.clone()));
@@ -100,13 +106,54 @@ fn build_state(caller: &str) -> ServerState {
   )]);
   let harness =
     Harness::new(agent, provider, store).with_reachable_models(reachable);
+  Arc::new(harness)
+}
+
+/// 构造服务配置（双用户 token）。
+fn build_config() -> ServerConfig {
   let tokens = HashMap::from([
     ("token-a".to_string(), "alice".to_string()),
     ("token-b".to_string(), "bob".to_string()),
   ]);
-  let config = ServerConfig::new("127.0.0.1:0".parse().unwrap(), tokens)
-    .expect("服务配置构造成功");
-  ServerState::new(Arc::new(harness), config)
+  ServerConfig::new("127.0.0.1:0".parse().unwrap(), tokens)
+    .expect("服务配置构造成功")
+}
+
+/// 构造带审批路由的服务状态，并返回路由句柄（挂起请求注册用）。
+///
+/// 路由的通知出口与 Harness 共享同一会话事件中心，SSE 事件流据此
+/// 合并 `approval_request` 帧。
+fn build_approval_state(caller: &str) -> (ServerState, HttpApprovalRouter) {
+  let harness = build_harness(caller);
+  let router = HttpApprovalRouter::new(harness.session_event_hub());
+  let state = ServerState::new(harness, build_config())
+    .with_approval_router(router.clone());
+  (state, router)
+}
+
+/// 注册一条挂起审批请求（后台发起，等待注册完成后返回句柄）。
+async fn spawn_pending_request(
+  router: &HttpApprovalRouter,
+  request_id: &str,
+  session_key: &str,
+) -> tokio::task::JoinHandle<Option<ra_tools::approval::ApprovalOutcome>> {
+  let channel: Arc<dyn ra_tools::approval::ApprovalChannel> =
+    Arc::new(router.clone());
+  let request = ApprovalRequest {
+    request_id: request_id.to_string(),
+    session_key: session_key.to_string(),
+    run_id: None,
+    tool: "fs.write".to_string(),
+    call_id: "c1".to_string(),
+    args_display: "{}".to_string(),
+    suggested_edit: None,
+    reason: String::new(),
+  };
+  let handle = tokio::spawn(async move { channel.request(request).await });
+  while !router.is_pending(request_id) {
+    tokio::task::yield_now().await;
+  }
+  handle
 }
 
 /// 启动服务并返回 base URL 与监听任务句柄。
@@ -385,5 +432,176 @@ async fn openapi_doc_and_reference_page_are_served() {
     .expect("content-type")
     .to_string();
   assert!(content_type.starts_with("text/html"));
+  handle.abort();
+}
+
+/// 场景：审批决策端点的多用户隔离与生命周期。
+///
+/// 预期：bob 决策 alice 的挂起请求 → 404 `validation.approval_not_found`
+/// 且条目保留；alice 决策 → 200；已消费的 request_id 再决策 → 404；
+/// 未知 request_id → 404（同一错误码，不泄露存在性）。
+#[tokio::test]
+async fn approval_decisions_are_namespaced() {
+  let (state, router) = build_approval_state("approval_ns");
+  let (base, handle) = start_server(state).await;
+  let client = reqwest::Client::new();
+  let url = |actor_token: &str, request_id: &str| {
+    (
+      format!("{base}/v1/sessions/work/approvals/{request_id}"),
+      format!("Bearer {actor_token}"),
+    )
+  };
+
+  let pending = spawn_pending_request(&router, "req-t1", "alice/work").await;
+
+  // 跨用户决策：bob 用同名逻辑键冒充 → 404，条目保留
+  let (bob_url, bob_auth) = url("token-b", "req-t1");
+  let bob_post = client
+    .post(&bob_url)
+    .header("Authorization", bob_auth)
+    .json(&serde_json::json!({ "action": "approve" }))
+    .send()
+    .await
+    .expect("bob 决策 POST 成功");
+  assert_eq!(bob_post.status(), reqwest::StatusCode::NOT_FOUND);
+  let body: serde_json::Value = bob_post.json().await.expect("错误 envelope");
+  assert_eq!(body["error"]["code"], "validation.approval_not_found");
+  assert!(router.is_pending("req-t1"), "跨用户决策不得消费未决条目");
+
+  // alice 正常决策 → 200
+  let (alice_url, alice_auth) = url("token-a", "req-t1");
+  let alice_post = client
+    .post(&alice_url)
+    .header("Authorization", alice_auth)
+    .json(&serde_json::json!({ "action": "deny", "note": "too risky" }))
+    .send()
+    .await
+    .expect("alice 决策 POST 成功");
+  assert_eq!(alice_post.status(), reqwest::StatusCode::OK);
+  assert_eq!(
+    alice_post
+      .json::<serde_json::Value>()
+      .await
+      .expect("决策 envelope")["decided"],
+    true
+  );
+  let outcome = pending.await.expect("no panic");
+  assert!(
+    matches!(
+      outcome,
+      Some(ra_tools::approval::ApprovalOutcome::Deny { note: Some(ref n) }) if n == "too risky"
+    ),
+    "决策应按备注送达: {outcome:?}"
+  );
+
+  // 已消费的 request_id 再决策 → 404
+  let (alice_url, alice_auth) = url("token-a", "req-t1");
+  let replay = client
+    .post(&alice_url)
+    .header("Authorization", alice_auth)
+    .json(&serde_json::json!({ "action": "approve" }))
+    .send()
+    .await
+    .expect("重放 POST 成功");
+  assert_eq!(replay.status(), reqwest::StatusCode::NOT_FOUND);
+
+  // 未知 request_id → 404（与已消费同一错误码，不泄露存在性）
+  let (alice_url, alice_auth) = url("token-a", "req-ghost");
+  let ghost = client
+    .post(&alice_url)
+    .header("Authorization", alice_auth)
+    .json(&serde_json::json!({ "action": "approve" }))
+    .send()
+    .await
+    .expect("未知 id POST 成功");
+  assert_eq!(ghost.status(), reqwest::StatusCode::NOT_FOUND);
+  let body: serde_json::Value = ghost.json().await.expect("错误 envelope");
+  assert_eq!(body["error"]["code"], "validation.approval_not_found");
+  handle.abort();
+}
+
+/// 场景：审批决策请求体校验。
+///
+/// 预期：非法 action 与 edit 缺 args → 400 `validation.invalid_request`；
+/// approve 携带即席授权指令时按授权种类送达（oneshot 缺省）。
+#[tokio::test]
+async fn approval_endpoint_validates_request_body() {
+  let (state, router) = build_approval_state("approval_body");
+  let (base, handle) = start_server(state).await;
+  let client = reqwest::Client::new();
+  let url = format!("{base}/v1/sessions/work/approvals/req-b1");
+
+  let pending = spawn_pending_request(&router, "req-b1", "alice/work").await;
+
+  let bad_action = client
+    .post(&url)
+    .header("Authorization", "Bearer token-a")
+    .json(&serde_json::json!({ "action": "sudo" }))
+    .send()
+    .await
+    .expect("非法 action POST 成功");
+  assert_eq!(bad_action.status(), reqwest::StatusCode::BAD_REQUEST);
+  assert_eq!(
+    bad_action
+      .json::<serde_json::Value>()
+      .await
+      .expect("错误 envelope")["error"]["code"],
+    "validation.invalid_request"
+  );
+
+  let edit_missing_args = client
+    .post(&url)
+    .header("Authorization", "Bearer token-a")
+    .json(&serde_json::json!({ "action": "edit" }))
+    .send()
+    .await
+    .expect("edit 缺 args POST 成功");
+  assert_eq!(edit_missing_args.status(), reqwest::StatusCode::BAD_REQUEST);
+
+  // 带即席授权的批准：TTL 种类随决策送达
+  let approve = client
+    .post(&url)
+    .header("Authorization", "Bearer token-a")
+    .json(&serde_json::json!({
+      "action": "approve",
+      "grant": { "kind": "ttl", "secs": 300, "tool": "fs.write", "note": "reviewed" }
+    }))
+    .send()
+    .await
+    .expect("approve POST 成功");
+  assert_eq!(approve.status(), reqwest::StatusCode::OK);
+  let outcome = pending.await.expect("no panic");
+  match outcome {
+    Some(ra_tools::approval::ApprovalOutcome::Approve {
+      grant: Some(spec),
+    }) => {
+      assert!(matches!(
+        spec.kind,
+        ra_tools::approval::GrantSpecKind::Ttl { secs: 300 }
+      ));
+      assert_eq!(spec.tool, "fs.write");
+    }
+    other => panic!("expected Approve with grant, got {other:?}"),
+  }
+  handle.abort();
+}
+
+/// 场景：审批通道未装配时端点的降级行为。
+///
+/// 预期：404 `approval.not_found`（通道故障语义，与 request_id 无关）。
+#[tokio::test]
+async fn approval_endpoint_degrades_without_router() {
+  let (base, handle) = start_server(build_state("approval_off")).await;
+  let client = reqwest::Client::new();
+  let response = client
+    .post(format!("{base}/v1/sessions/work/approvals/req-x"))
+    .header("Authorization", "Bearer token-a")
+    .json(&serde_json::json!({ "action": "approve" }))
+    .send()
+    .await
+    .expect("无路由 POST 成功");
+  assert_eq!(response.status(), reqwest::StatusCode::NOT_FOUND);
+  let body: serde_json::Value = response.json().await.expect("错误 envelope");
+  assert_eq!(body["error"]["code"], "approval.not_found");
   handle.abort();
 }

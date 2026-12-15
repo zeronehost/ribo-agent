@@ -67,6 +67,10 @@ pub struct ToolManagerConfig {
   /// 每钩子每相位的执行预算；超时按 fail-closed 收敛
   /// （before → Deny，after → Passthrough）。默认 5s。
   pub hook_timeout: Duration,
+  /// 审批等待超时（人工审批节奏，独立于钩子预算）。默认 120s。
+  pub approval_timeout: Duration,
+  /// 同一审批请求改参校验失败上限，超限 fail-closed 拒绝。默认 3。
+  pub max_edit_retries: usize,
 }
 
 impl Default for ToolManagerConfig {
@@ -86,6 +90,8 @@ impl Default for ToolManagerConfig {
       default_output_limit: ToolOutputLimit::default(),
       per_tool_limits: HashMap::new(),
       hook_timeout: crate::hook::DEFAULT_HOOK_TIMEOUT,
+      approval_timeout: crate::approval::DEFAULT_APPROVAL_TIMEOUT,
+      max_edit_retries: crate::approval::DEFAULT_MAX_EDIT_RETRIES,
     }
   }
 }
@@ -120,6 +126,14 @@ pub struct ToolManager {
   per_tool_limits: HashMap<String, ToolOutputLimit>,
   /// 决策钩子（按注册顺序执行；读多写少）。
   hooks: RwLock<Vec<Arc<dyn ToolHook>>>,
+  /// 链尾风险策略（不占 `register_hook` 槽位：注册钩子全部走完且
+  /// 无 `Deny` / `Ask` 后单独评估；装配层经 [`ToolManager::set_risk_policy`]
+  /// 注入，缺省无策略）。
+  risk_policy: RwLock<Option<Arc<dyn crate::approval::RiskPolicy>>>,
+  /// 审批等待超时。
+  approval_timeout: Duration,
+  /// 同一审批请求改参校验失败上限。
+  max_edit_retries: usize,
   /// 每钩子每相位执行预算。
   hook_timeout: Duration,
   /// 钩子审计事件通道（宿主经 [`ToolManager::take_audit_events`]
@@ -161,6 +175,9 @@ impl ToolManager {
       default_output_limit: config.default_output_limit,
       per_tool_limits: config.per_tool_limits,
       hooks: RwLock::new(Vec::new()),
+      risk_policy: RwLock::new(None),
+      approval_timeout: config.approval_timeout,
+      max_edit_retries: config.max_edit_retries,
       hook_timeout: config.hook_timeout,
       audit_tx,
       audit_rx: Mutex::new(Some(audit_rx)),
@@ -173,6 +190,17 @@ impl ToolManager {
   /// 会执行多次，不做去重。
   pub fn register_hook(&self, hook: Arc<dyn ToolHook>) {
     self.hooks.write().expect("hook lock poisoned").push(hook);
+  }
+
+  /// 注入链尾风险策略（装配期调用一次；再次调用覆盖）。
+  ///
+  /// 策略不占 [`ToolManager::register_hook`] 槽位——注册钩子全部
+  /// 走完且无 `Deny` / `Ask` 后单独评估，插件运行时动态注册不影响
+  /// 兜底位次。评估语义：命中即停、授权不豁免策略、用户钩子只能
+  /// 收紧不能放宽。
+  pub fn set_risk_policy(&self, policy: Arc<dyn crate::approval::RiskPolicy>) {
+    *self.risk_policy.write().expect("risk policy lock poisoned") =
+      Some(policy);
   }
 
   /// 取走钩子审计事件接收端（一次性；再次调用返回 `None`）。
@@ -505,17 +533,10 @@ impl ToolManager {
           return Err(denied(name, reason));
         }
         HookOutcome::Done(BeforeDecision::Ask) => {
-          // fail-closed：审批通道未接入，按拒绝处理
-          let reason = "approval requested (ask) but no interactive channel; denied (fail-closed)".to_string();
-          self.emit_audit(
-            call,
-            HookPhase::Before,
-            "ask",
-            Some(reason.clone()),
-            duration.as_millis(),
-            &working.arguments,
-          );
-          return Err(denied(name, reason));
+          // 转人工审批：通道未装配时维持 fail-closed 拒绝
+          return self
+            .resolve_ask(call, ctx, None, None, validator, working.arguments)
+            .await;
         }
         HookOutcome::TimedOut => {
           let reason =
@@ -544,7 +565,236 @@ impl ToolManager {
         }
       }
     }
+
+    // ===== 链尾风险策略评估（不占 register_hook 槽位） =====
+    // 注册钩子全部走完且无 Deny/Ask 才到达这里；语义：命中即停、
+    // 授权不豁免策略（GrantHook 的 Allow 不短路链）、用户钩子只能
+    // 收紧不能放宽。
+    let policy = self
+      .risk_policy
+      .read()
+      .expect("risk policy lock poisoned")
+      .clone();
+    if let Some(policy) = policy {
+      let started = Instant::now();
+      match policy.evaluate(name, &working.arguments) {
+        None | Some(crate::approval::RiskAction::Allow) => {}
+        Some(crate::approval::RiskAction::Deny { reason }) => {
+          self.emit_audit(
+            call,
+            HookPhase::Before,
+            "risk_policy_deny",
+            Some(reason.clone()),
+            started.elapsed().as_millis(),
+            &working.arguments,
+          );
+          return Err(denied(name, reason));
+        }
+        Some(crate::approval::RiskAction::Ask {
+          suggested_edit,
+          note: policy_note,
+        }) => {
+          return self
+            .resolve_ask(
+              call,
+              ctx,
+              suggested_edit,
+              policy_note,
+              validator,
+              working.arguments,
+            )
+            .await;
+        }
+      }
+    }
+
     Ok(working.arguments)
+  }
+
+  /// 处理一次「转人工审批」（before 钩子 `Ask` 或链尾策略 `Ask`）。
+  ///
+  /// 通道未装配（非交互模式）时维持 fail-closed 拒绝，行为与未接入
+  /// 审批的历史版本一致；已装配时挂起等待决策：
+  ///
+  /// - `Approve` → 放行（即席授权落盘由通道实现方完成）；
+  /// - `Deny` → 拒绝（人工备注并入理由回灌）；
+  /// - `Edit` → 新参数重过 schema 校验，失败保持挂起等待再次决策，
+  ///   累计失败达 [`ToolManagerConfig::max_edit_retries`] 后拒绝；
+  /// - 通道故障（`None` 回执）→ fail-closed 拒绝，不重试不放行；
+  /// - 等待超时 → fail-closed 拒绝（reason 标注超时）；
+  /// - 等待期间取消 → `tool.cancelled`（回合以取消语义收敛）。
+  async fn resolve_ask(
+    &self,
+    call: &ToolCall,
+    ctx: &ToolContext,
+    suggested_edit: Option<serde_json::Value>,
+    policy_note: Option<String>,
+    validator: Option<&CompiledValidator>,
+    args: serde_json::Value,
+  ) -> RiboResult<serde_json::Value> {
+    let name = call.name.as_str();
+    let Some(channel) = ctx.approval() else {
+      // 非交互模式：无审批通道，fail-closed 拒绝
+      let reason =
+        "approval requested (ask) but no interactive channel; denied (fail-closed)"
+          .to_string();
+      self.emit_audit(
+        call,
+        HookPhase::Before,
+        "approval_deny",
+        Some(reason.clone()),
+        0,
+        &args,
+      );
+      return Err(denied(name, reason));
+    };
+
+    // 请求标识一次生成、改参重试复用（审计靠 request_id 串联）
+    let request_id = crate::approval::next_request_id();
+    let mut current = args;
+    for attempt in 0..=self.max_edit_retries {
+      // ===== 发起审批并等待（挂起点） =====
+      let request = crate::approval::ApprovalRequest {
+        request_id: request_id.clone(),
+        session_key: ctx.session_key().unwrap_or_default().to_string(),
+        run_id: ctx.run_id().map(str::to_string),
+        tool: call.name.clone(),
+        call_id: call.id.clone(),
+        args_display: crate::approval::args_display(&current),
+        suggested_edit: suggested_edit.clone(),
+        reason: policy_note.clone().unwrap_or_default(),
+      };
+      self.emit_audit(
+        call,
+        HookPhase::Before,
+        "approval_request",
+        None,
+        0,
+        &current,
+      );
+
+      // 决策 / 超时 / 取消三路竞争：取消优先收敛，超时 fail-closed
+      let started = Instant::now();
+      let outcome = tokio::select! {
+        biased;
+        _ = ctx.signal().cancelled() => {
+          self.emit_audit(
+            call,
+            HookPhase::Before,
+            "approval_cancelled",
+            None,
+            started.elapsed().as_millis(),
+            &current,
+          );
+          return Err(cancelled(name));
+        }
+        _ = tokio::time::sleep(self.approval_timeout) => {
+          let reason = format!(
+            "approval timeout after {:?}; denied (fail-closed)",
+            self.approval_timeout
+          );
+          self.emit_audit(
+            call,
+            HookPhase::Before,
+            "approval_timeout",
+            Some(reason.clone()),
+            started.elapsed().as_millis(),
+            &current,
+          );
+          return Err(denied(name, reason));
+        }
+        outcome = channel.request(request) => outcome,
+      };
+
+      // ===== 决策分流 =====
+      match outcome {
+        Some(crate::approval::ApprovalOutcome::Approve { .. }) => {
+          self.emit_audit(
+            call,
+            HookPhase::Before,
+            "approval_approve",
+            None,
+            started.elapsed().as_millis(),
+            &current,
+          );
+          return Ok(current);
+        }
+        Some(crate::approval::ApprovalOutcome::Deny { note }) => {
+          let reason = match note {
+            Some(note) => format!("denied by operator: {note}"),
+            None => "denied by operator".to_string(),
+          };
+          self.emit_audit(
+            call,
+            HookPhase::Before,
+            "approval_deny",
+            Some(reason.clone()),
+            started.elapsed().as_millis(),
+            &current,
+          );
+          return Err(denied(name, reason));
+        }
+        Some(crate::approval::ApprovalOutcome::Edit { args, note }) => {
+          // 改参重过 schema 校验：失败保持挂起等待再次决策（不写审计）
+          if let Some(v) = validator
+            && let Err(e) = schema::validate_arguments(name, v, &args)
+          {
+            tracing::warn!(
+              tool = %name,
+              request_id = %request_id,
+              attempt = attempt,
+              error = %e.message(),
+              "approval edit failed schema validation");
+            continue;
+          }
+          tracing::info!(
+            tool = %name,
+            request_id = %request_id,
+            "tool call approved with edited arguments");
+          current = args;
+          self.emit_audit(
+            call,
+            HookPhase::Before,
+            "approval_edit",
+            note,
+            started.elapsed().as_millis(),
+            &current,
+          );
+          return Ok(current);
+        }
+        // 通道故障：fail-closed 拒绝，不重试不放行
+        None => {
+          let reason =
+            "approval channel unavailable; denied (fail-closed)".to_string();
+          self.emit_audit(
+            call,
+            HookPhase::Before,
+            "approval_deny",
+            Some(reason.clone()),
+            started.elapsed().as_millis(),
+            &current,
+          );
+          return Err(denied(name, reason));
+        }
+      }
+    }
+
+    // 改参失败超限：fail-closed 拒绝，防死循环
+    let reason = "too many invalid edits; denied (fail-closed)".to_string();
+    tracing::warn!(
+      tool = %name,
+      request_id = %request_id,
+      max_edit_retries = self.max_edit_retries,
+      "approval edit retries exhausted");
+    self.emit_audit(
+      call,
+      HookPhase::Before,
+      "approval_deny",
+      Some(reason.clone()),
+      0,
+      &current,
+    );
+    Err(denied(name, reason))
   }
 
   /// after 钩子链：按注册顺序执行，链上每个钩子看到最新结果
@@ -2067,9 +2317,15 @@ mod tests {
     assert!(executed.lock().expect("counter").is_empty());
 
     let event = audit.recv().await.expect("audit event");
-    assert_eq!(event.decision, "ask");
+    // 非交互模式：请求未发出，只留单条 approval_deny（fail-closed）
+    assert_eq!(event.decision, "approval_deny");
     assert_eq!(event.phase, crate::hook::HookPhase::Before);
-    assert!(event.reason.is_some());
+    assert!(
+      event
+        .reason
+        .unwrap_or_default()
+        .contains("no interactive channel")
+    );
   }
 
   // 场景：审计事件内容完整（工具名、call_id、参数键名摘要、耗时）。
@@ -2099,5 +2355,539 @@ mod tests {
       !format!("{event:?}").contains("hunter2"),
       "审计事件不得携带参数值"
     );
+  }
+
+  // ===== 审批通道（HITL）测试 =====
+
+  /// mock 通道的单步决策。
+  enum MockDecision {
+    /// 返回指定回执（`None` = 通道故障）。
+    Give(Option<crate::approval::ApprovalOutcome>),
+    /// 永久挂起（测审批超时路径）。
+    Hang,
+  }
+
+  /// 可编排决策序列的 mock 审批通道：按调用次序弹出决策；记录
+  /// 收到的请求供断言（request_id、展示视图、预填建议）。
+  struct MockChannel {
+    decisions: std::sync::Mutex<std::collections::VecDeque<MockDecision>>,
+    requests: std::sync::Mutex<Vec<crate::approval::ApprovalRequest>>,
+  }
+
+  impl MockChannel {
+    fn new(decisions: Vec<MockDecision>) -> Arc<Self> {
+      Arc::new(Self {
+        decisions: std::sync::Mutex::new(decisions.into()),
+        requests: std::sync::Mutex::new(Vec::new()),
+      })
+    }
+
+    fn taken_requests(&self) -> Vec<crate::approval::ApprovalRequest> {
+      self.requests.lock().expect("requests lock").clone()
+    }
+  }
+
+  #[async_trait::async_trait]
+  impl crate::approval::ApprovalChannel for MockChannel {
+    async fn request(
+      &self,
+      req: crate::approval::ApprovalRequest,
+    ) -> Option<crate::approval::ApprovalOutcome> {
+      self.requests.lock().expect("requests lock").push(req);
+      let decision = self.decisions.lock().expect("decisions lock").pop_front();
+      match decision {
+        Some(MockDecision::Give(outcome)) => outcome,
+        Some(MockDecision::Hang) => {
+          std::future::pending::<()>().await;
+          unreachable!("pending never resolves")
+        }
+        None => None,
+      }
+    }
+  }
+
+  /// before 阶段固定返回 `Ask` 的测试钩子。
+  struct AskHook;
+
+  #[async_trait::async_trait]
+  impl ToolHook for AskHook {
+    async fn before_tool_call(
+      &self,
+      _call: &ToolCall,
+      _ctx: &ToolContext,
+    ) -> BeforeDecision {
+      BeforeDecision::Ask
+    }
+
+    async fn after_tool_call(
+      &self,
+      _call: &ToolCall,
+      _result: &ToolExecutionResult,
+      _ctx: &ToolContext,
+    ) -> AfterDecision {
+      AfterDecision::Passthrough
+    }
+  }
+
+  /// before 阶段固定放行的测试钩子（模拟「授权放行不短路链」）。
+  struct AllowHook;
+
+  #[async_trait::async_trait]
+  impl ToolHook for AllowHook {
+    async fn before_tool_call(
+      &self,
+      _call: &ToolCall,
+      _ctx: &ToolContext,
+    ) -> BeforeDecision {
+      BeforeDecision::Allow { args: None }
+    }
+
+    async fn after_tool_call(
+      &self,
+      _call: &ToolCall,
+      _result: &ToolExecutionResult,
+      _ctx: &ToolContext,
+    ) -> AfterDecision {
+      AfterDecision::Passthrough
+    }
+  }
+
+  /// 闭包驱动的链尾风险策略 mock。
+  type ClosureFn = dyn Fn(&str, &serde_json::Value) -> Option<crate::approval::RiskAction>
+    + Send
+    + Sync;
+  struct ClosurePolicy(Box<ClosureFn>);
+
+  impl crate::approval::RiskPolicy for ClosurePolicy {
+    fn evaluate(
+      &self,
+      tool: &str,
+      args: &serde_json::Value,
+    ) -> Option<crate::approval::RiskAction> {
+      (self.0)(tool, args)
+    }
+  }
+
+  /// 构造审批测试用管理器：可调审批超时与改参上限。
+  fn approval_config(
+    approval_timeout: Duration,
+    max_edit_retries: usize,
+  ) -> ToolManagerConfig {
+    ToolManagerConfig {
+      approval_timeout,
+      max_edit_retries,
+      ..ToolManagerConfig::default()
+    }
+  }
+
+  // 场景：非交互模式（无审批通道）遇 Ask。
+  // 预期：fail-closed 拒绝（tool.denied），工具不执行，审计留痕
+  // approval_deny——与未接入审批的历史行为一致。
+  #[tokio::test]
+  async fn ask_without_channel_fails_closed() {
+    let manager = ToolManager::new();
+    manager
+      .register(TestTool::controlled("counting", Behavior::Succeed))
+      .expect("register");
+    manager.register_hook(Arc::new(AskHook));
+    let mut audit = take_audit(&manager);
+
+    let err = manager
+      .execute(
+        &call("counting", json!({ "x": "v" })),
+        &ToolContext::detached(),
+      )
+      .await
+      .expect_err("must be denied without channel");
+    assert_eq!(err.code(), DENIED);
+
+    // 审计留痕：非交互模式只发单条 approval_deny（无请求发出）
+    let only = audit.recv().await.expect("deny event");
+    assert_eq!(only.decision, "approval_deny");
+    assert!(
+      only
+        .reason
+        .unwrap_or_default()
+        .contains("no interactive channel")
+    );
+  }
+
+  // 场景：通道回执 Approve。
+  // 预期：工具照常执行并返回 "ok"；审计串为 request → approve。
+  #[tokio::test]
+  async fn approval_approve_allows_execution() {
+    let manager =
+      ToolManager::with_config(approval_config(Duration::from_secs(5), 3));
+    manager
+      .register(TestTool::controlled("counting", Behavior::Succeed))
+      .expect("register");
+    manager.register_hook(Arc::new(AskHook));
+    let mut audit = take_audit(&manager);
+    let channel = MockChannel::new(vec![MockDecision::Give(Some(
+      crate::approval::ApprovalOutcome::Approve { grant: None },
+    ))]);
+    let ctx = ToolContext::detached().with_approval(channel.clone());
+
+    let result = manager
+      .execute(&call("counting", json!({ "x": "v" })), &ctx)
+      .await
+      .expect("approved call must execute");
+    assert_eq!(first_text(&result), "ok");
+
+    let first = audit.recv().await.expect("request event");
+    assert_eq!(first.decision, "approval_request");
+    let second = audit.recv().await.expect("approve event");
+    assert_eq!(second.decision, "approval_approve");
+
+    // 请求携带会话标识与展示视图
+    let reqs = channel.taken_requests();
+    assert_eq!(reqs.len(), 1);
+    assert!(reqs[0].args_display.contains("v"));
+    assert!(reqs[0].request_id.starts_with("req-"));
+  }
+
+  // 场景：通道回执 Deny（带人工备注）。
+  // 预期：tool.denied 且理由并入备注；审计留痕 approval_deny。
+  #[tokio::test]
+  async fn approval_deny_returns_denied_with_note() {
+    let manager = ToolManager::new();
+    manager
+      .register(TestTool::controlled("counting", Behavior::Succeed))
+      .expect("register");
+    manager.register_hook(Arc::new(AskHook));
+    let _audit = take_audit(&manager);
+    let channel = MockChannel::new(vec![MockDecision::Give(Some(
+      crate::approval::ApprovalOutcome::Deny {
+        note: Some("太危险".to_string()),
+      },
+    ))]);
+    let ctx = ToolContext::detached().with_approval(channel);
+
+    let err = manager
+      .execute(&call("counting", json!({ "x": "v" })), &ctx)
+      .await
+      .expect_err("denied");
+    assert_eq!(err.code(), DENIED);
+    let reason = err.context().and_then(|c| c.get("reason"));
+    assert!(
+      reason.is_some_and(|v| v.contains("太危险")),
+      "拒绝理由应并入人工备注，实际 {reason:?}"
+    );
+  }
+
+  // 场景：通道故障（回执 None）。
+  // 预期：fail-closed 拒绝（approval unavailable），不重试不放行。
+  #[tokio::test]
+  async fn approval_channel_failure_fails_closed() {
+    let manager = ToolManager::new();
+    manager
+      .register(TestTool::controlled("counting", Behavior::Succeed))
+      .expect("register");
+    manager.register_hook(Arc::new(AskHook));
+    let _audit = take_audit(&manager);
+    // 决策序列为空 = 通道故障
+    let channel = MockChannel::new(vec![]);
+    let ctx = ToolContext::detached().with_approval(channel);
+
+    let err = manager
+      .execute(&call("counting", json!({ "x": "v" })), &ctx)
+      .await
+      .expect_err("channel failure must fail closed");
+    assert_eq!(err.code(), DENIED);
+  }
+
+  // 场景：审批等待超时（通道永久挂起）。
+  // 预期：fail-closed 拒绝且理由标注超时；审计留痕 approval_timeout。
+  #[tokio::test]
+  async fn approval_timeout_fails_closed() {
+    let manager =
+      ToolManager::with_config(approval_config(Duration::from_millis(30), 3));
+    manager
+      .register(TestTool::controlled("counting", Behavior::Succeed))
+      .expect("register");
+    manager.register_hook(Arc::new(AskHook));
+    let mut audit = take_audit(&manager);
+    let channel = MockChannel::new(vec![MockDecision::Hang]);
+    let ctx = ToolContext::detached().with_approval(channel);
+
+    let err = manager
+      .execute(&call("counting", json!({ "x": "v" })), &ctx)
+      .await
+      .expect_err("timeout must fail closed");
+    assert_eq!(err.code(), DENIED);
+
+    let first = audit.recv().await.expect("request event");
+    assert_eq!(first.decision, "approval_request");
+    let second = audit.recv().await.expect("timeout event");
+    assert_eq!(second.decision, "approval_timeout");
+    assert!(second.reason.unwrap_or_default().contains("timeout"));
+  }
+
+  // 场景：等待期间回合被取消。
+  // 预期：返回 tool.cancelled（取消语义优先于超时），审计留痕
+  // approval_cancelled。
+  #[tokio::test]
+  async fn approval_cancelled_returns_cancelled() {
+    let manager =
+      ToolManager::with_config(approval_config(Duration::from_secs(60), 3));
+    manager
+      .register(TestTool::controlled("counting", Behavior::Succeed))
+      .expect("register");
+    manager.register_hook(Arc::new(AskHook));
+    let mut audit = take_audit(&manager);
+
+    // 挂起后由独立任务取消：通道 Hang，取消令牌 10ms 后触发
+    let token = CancellationToken::new();
+    let cancel_task = {
+      let token = token.clone();
+      tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        token.cancel();
+      })
+    };
+    let channel = MockChannel::new(vec![MockDecision::Hang]);
+    let ctx = ToolContext::new(token, Arc::new(|_| {})).with_approval(channel);
+
+    let err = manager
+      .execute(&call("counting", json!({ "x": "v" })), &ctx)
+      .await
+      .expect_err("cancelled while pending");
+    assert_eq!(err.code(), CANCELLED);
+    cancel_task.await.expect("cancel task");
+
+    let first = audit.recv().await.expect("request event");
+    assert_eq!(first.decision, "approval_request");
+    let second = audit.recv().await.expect("cancelled event");
+    assert_eq!(second.decision, "approval_cancelled");
+  }
+
+  // 场景：Edit 改参通过 schema 校验。
+  // 预期：以改后参数执行成功；审计留痕 approval_edit。
+  #[tokio::test]
+  async fn approval_edit_applies_valid_arguments() {
+    let manager = ToolManager::new();
+    // 记录执行时收到的参数
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recorder = seen.clone();
+    struct RecorderTool(Arc<std::sync::Mutex<Vec<serde_json::Value>>>);
+    #[async_trait::async_trait]
+    impl AgentTool for RecorderTool {
+      fn schema(&self) -> &ToolSchema {
+        static SCHEMA: std::sync::OnceLock<ToolSchema> =
+          std::sync::OnceLock::new();
+        SCHEMA.get_or_init(|| ToolSchema {
+          name: "counting".to_string(),
+          description: "records arguments".to_string(),
+          input_schema: Schema(json!({
+            "type": "object",
+            "properties": { "x": { "type": "string" } },
+            "required": ["x"],
+            "additionalProperties": false
+          })),
+          constrained_sampling: None,
+        })
+      }
+      fn label(&self) -> &str {
+        "Recorder"
+      }
+      async fn execute(
+        &self,
+        _id: &str,
+        args: serde_json::Value,
+        _ctx: &ToolContext,
+      ) -> RiboResult<ToolExecutionResult> {
+        self.0.lock().expect("seen lock").push(args);
+        Ok(ToolExecutionResult {
+          content: vec![ToolOutput::Text(TextContent {
+            content: "ok".to_string(),
+            signature: None,
+          })],
+          ..Default::default()
+        })
+      }
+    }
+    manager
+      .register(Arc::new(RecorderTool(recorder)))
+      .expect("register");
+    manager.register_hook(Arc::new(AskHook));
+    let _audit = take_audit(&manager);
+    let channel = MockChannel::new(vec![MockDecision::Give(Some(
+      crate::approval::ApprovalOutcome::Edit {
+        args: json!({ "x": "edited" }),
+        note: Some("改到安全路径".to_string()),
+      },
+    ))]);
+    let ctx = ToolContext::detached().with_approval(channel);
+
+    manager
+      .execute(&call("counting", json!({ "x": "orig" })), &ctx)
+      .await
+      .expect("edited call must execute");
+
+    // 执行收到的是改后参数
+    let recorded = seen.lock().expect("seen lock").clone();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0]["x"], "edited");
+  }
+
+  // 场景：Edit 改参非法 → 保持挂起等待再次决策，随后改对 → 放行。
+  // 预期：两次决策，第一次非法不产生执行，第二次合法执行成功；
+  // request_id 跨重试复用（审计串联）。
+  #[tokio::test]
+  async fn approval_edit_invalid_keeps_pending_then_succeeds() {
+    let manager =
+      ToolManager::with_config(approval_config(Duration::from_secs(5), 3));
+    manager
+      .register(TestTool::controlled("counting", Behavior::Succeed))
+      .expect("register");
+    manager.register_hook(Arc::new(AskHook));
+    let _audit = take_audit(&manager);
+    let channel = MockChannel::new(vec![
+      // 第一次：非法参数（additionalProperties 禁止的额外键）
+      MockDecision::Give(Some(crate::approval::ApprovalOutcome::Edit {
+        args: json!({ "x": "v", "extra": 1 }),
+        note: None,
+      })),
+      // 第二次：合法改参
+      MockDecision::Give(Some(crate::approval::ApprovalOutcome::Edit {
+        args: json!({ "x": "fixed" }),
+        note: None,
+      })),
+    ]);
+    let ctx = ToolContext::detached().with_approval(channel.clone());
+
+    manager
+      .execute(&call("counting", json!({ "x": "v" })), &ctx)
+      .await
+      .expect("second edit must succeed");
+
+    // 两次请求共用同一 request_id；非法那次被拒后重新发起
+    let reqs = channel.taken_requests();
+    assert_eq!(reqs.len(), 2);
+    assert_eq!(reqs[0].request_id, reqs[1].request_id);
+  }
+
+  // 场景：Edit 连续非法达到上限。
+  // 预期：fail-closed 拒绝（too many invalid edits），不再挂起。
+  #[tokio::test]
+  async fn approval_edit_retries_exhausted_fails_closed() {
+    let manager =
+      ToolManager::with_config(approval_config(Duration::from_secs(5), 1));
+    manager
+      .register(TestTool::controlled("counting", Behavior::Succeed))
+      .expect("register");
+    manager.register_hook(Arc::new(AskHook));
+    let _audit = take_audit(&manager);
+    let invalid = || {
+      MockDecision::Give(Some(crate::approval::ApprovalOutcome::Edit {
+        args: json!({ "x": "v", "extra": 1 }),
+        note: None,
+      }))
+    };
+    let channel = MockChannel::new(vec![invalid(), invalid()]);
+    let ctx = ToolContext::detached().with_approval(channel);
+
+    let err = manager
+      .execute(&call("counting", json!({ "x": "v" })), &ctx)
+      .await
+      .expect_err("retries exhausted must fail closed");
+    assert_eq!(err.code(), DENIED);
+  }
+
+  // 场景：链尾策略 deny——授权放行（Allow 钩子模拟 GrantHook 不短路）
+  // 仍被策略拒绝。
+  // 预期：tool.denied，理由来自策略 note——授权不豁免策略。
+  #[tokio::test]
+  async fn granted_call_still_subject_to_risk_policy() {
+    let manager = ToolManager::new();
+    manager
+      .register(TestTool::controlled("counting", Behavior::Succeed))
+      .expect("register");
+    // 模拟 GrantHook：Allow 不短路链
+    manager.register_hook(Arc::new(AllowHook));
+    manager.set_risk_policy(Arc::new(ClosurePolicy(Box::new(
+      |tool, _args| {
+        (tool == "counting").then(|| crate::approval::RiskAction::Deny {
+          reason: "counting is dangerous".to_string(),
+        })
+      },
+    ))));
+    let _audit = take_audit(&manager);
+
+    let err = manager
+      .execute(
+        &call("counting", json!({ "x": "v" })),
+        &ToolContext::detached(),
+      )
+      .await
+      .expect_err("policy deny blocks granted call");
+    assert_eq!(err.code(), DENIED);
+    assert!(
+      format!("{err:?}").contains("counting is dangerous"),
+      "拒绝理由应来自策略"
+    );
+  }
+
+  // 场景：用户钩子放行（Allow）后链尾策略 Ask。
+  // 预期：用户钩子的 Allow 不阻止策略 Ask——用户钩子只能收紧不能
+  // 放宽；Ask 进入审批通道并携带策略预填建议。
+  #[tokio::test]
+  async fn user_hook_allow_cannot_relax_policy_ask() {
+    let manager = ToolManager::new();
+    manager
+      .register(TestTool::controlled("counting", Behavior::Succeed))
+      .expect("register");
+    manager.register_hook(Arc::new(AllowHook));
+    manager.set_risk_policy(Arc::new(ClosurePolicy(Box::new(
+      |tool, _args| {
+        (tool == "counting").then(|| crate::approval::RiskAction::Ask {
+          suggested_edit: Some(json!({ "x": "safer" })),
+          note: Some("建议改参".to_string()),
+        })
+      },
+    ))));
+    let _audit = take_audit(&manager);
+    let channel = MockChannel::new(vec![MockDecision::Give(Some(
+      crate::approval::ApprovalOutcome::Approve { grant: None },
+    ))]);
+    let ctx = ToolContext::detached().with_approval(channel.clone());
+
+    manager
+      .execute(&call("counting", json!({ "x": "v" })), &ctx)
+      .await
+      .expect("approved by channel");
+
+    // 请求携带策略说明与预填建议
+    let reqs = channel.taken_requests();
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(reqs[0].reason, "建议改参");
+    assert_eq!(
+      reqs[0].suggested_edit.as_ref().expect("suggestion")["x"],
+      "safer"
+    );
+  }
+
+  // 场景：无策略命中时行为不变。
+  // 预期：未注入策略的工具照常执行（链尾评估零干预）。
+  #[tokio::test]
+  async fn risk_policy_passthrough_keeps_execution() {
+    let manager = ToolManager::new();
+    manager
+      .register(TestTool::controlled("counting", Behavior::Succeed))
+      .expect("register");
+    manager.set_risk_policy(Arc::new(ClosurePolicy(Box::new(
+      |tool, _args| {
+        (tool == "other").then_some(crate::approval::RiskAction::Allow)
+      },
+    ))));
+
+    let result = manager
+      .execute(
+        &call("counting", json!({ "x": "v" })),
+        &ToolContext::detached(),
+      )
+      .await
+      .expect("unmatched policy keeps execution");
+    assert_eq!(first_text(&result), "ok");
   }
 }

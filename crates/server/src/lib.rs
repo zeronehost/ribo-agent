@@ -9,8 +9,9 @@
 //! - [`validation`]：会话键校验与 `{actor}/{key}` 命名空间
 //! - [`error`]：统一错误 envelope 与稳定错误码
 //! - [`payload`]：请求体 / 查询参数模型（OpenAPI schema 来源）
+//! - [`approval`]：HTTP 审批路由（通知经会话事件中心广播、决策经审批端点）
 //! - [`handlers`]：各路由 handler（含 utoipa 路径注解）
-//! - [`sse`]：broadcast 订阅 → SSE 帧桥接
+//! - [`sse`]：broadcast 订阅 → SSE 帧桥接（事件流内合并审批通知帧）
 //! - [`routes`]：路由表、服务运行态与启动入口
 //! - [`openapi`]：OpenAPI 规格汇总与 `/api-docs`、`/docs` 端点
 //!
@@ -21,6 +22,7 @@
 //! 的落盘键，一律 404，不泄露会话存在性。事件流走 Harness 的 per-session
 //! 订阅，订阅方拿到的只有本会话事件。
 
+pub mod approval;
 pub mod auth;
 pub mod config;
 pub mod error;
@@ -31,7 +33,8 @@ pub mod routes;
 pub mod sse;
 pub mod validation;
 
+pub use approval::HttpApprovalRouter;
 pub use config::ServerConfig;
 pub use openapi::ApiDoc;
-pub use routes::{ServerState, router, serve, server_state};
+pub use routes::{ServerState, router, serve, serve_state, server_state};
 pub use validation::MAX_KEY_LEN;

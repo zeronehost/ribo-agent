@@ -7,6 +7,7 @@ use std::sync::{
 
 use tokio_util::sync::CancellationToken;
 
+use crate::approval::ApprovalChannel;
 use crate::types::ToolOutput;
 
 /// 单次（或一轮）工具执行共享的上下文。
@@ -32,6 +33,8 @@ pub struct ToolContext {
   run_id: Option<String>,
   /// 外部请求标识（HTTP 请求 ID / RPC 命令 ID）。
   request_id: Option<String>,
+  /// 审批通道（`None` = 非交互模式：`Ask` 维持 fail-closed 拒绝）。
+  approval: Option<Arc<dyn ApprovalChannel>>,
   /// 批量终止标志（共享：同一工具批内的上下文持有同一实例）。
   halt_batch: Arc<AtomicBool>,
 }
@@ -54,6 +57,7 @@ impl ToolContext {
       actor: None,
       run_id: None,
       request_id: None,
+      approval: None,
       halt_batch: Arc::new(AtomicBool::new(false)),
     }
   }
@@ -98,6 +102,21 @@ impl ToolContext {
     self.run_id = run_id;
     self.request_id = request_id;
     self
+  }
+
+  /// 注入审批通道（builder 风格，返回自身）。
+  ///
+  /// 交互形态（REPL / TUI / RPC / HTTP）装配时调用；非交互模式
+  /// （print / json）不调用，before 钩子返回 `Ask` 时维持 fail-closed
+  /// 拒绝，行为与非交互历史版本一致。
+  pub fn with_approval(mut self, approval: Arc<dyn ApprovalChannel>) -> Self {
+    self.approval = Some(approval);
+    self
+  }
+
+  /// 审批通道（`None` = 非交互模式）。
+  pub fn approval(&self) -> Option<Arc<dyn ApprovalChannel>> {
+    self.approval.clone()
   }
 
   /// 共享批量终止标志（builder 风格，返回自身）。

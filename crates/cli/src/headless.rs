@@ -156,6 +156,16 @@ struct RpcRequest {
   parent_id: Option<String>,
   provider: Option<String>,
   model: Option<String>,
+  // approve 命令字段：`request_id` 关联挂起审批，
+  // `action` 取 approve / deny / edit；edit 时 `args` 为改后参数
+  #[serde(default)]
+  request_id: Option<String>,
+  #[serde(default)]
+  action: Option<String>,
+  #[serde(default)]
+  args: Option<Value>,
+  #[serde(default)]
+  note: Option<String>,
 }
 
 /// 解析一行请求；坏 JSON 或字段类型不符返回 `Err(rpc.bad_request)`。
@@ -268,15 +278,27 @@ fn spawn_supervisor(
 ///
 /// 运行期用 `select!` 同时监听 stdin 与 supervisor 完成信号，保证 abort
 /// 能被读到。EOF 时若仍有运行，等 supervisor 写完尾帧再优雅退出。
+///
+/// `approval` 为审批桥（装配层交互形态注入）：运行期审批请求作为独立
+/// NDJSON 行推送（`type=approval_request`，带关联 id 字段），决策经
+/// `{"type":"approve",...}` 命令回传；未装配时 approve 命令回
+/// `approval.not_found`，工具执行链遇 `Ask` 维持 fail-closed 拒绝。
 pub async fn run_rpc(
   session: &CliSession,
   default_key: &str,
+  approval: Option<(
+    crate::approval::ApprovalBridge,
+    tokio::sync::mpsc::UnboundedReceiver<ra_tools::approval::ApprovalRequest>,
+  )>,
 ) -> Result<(), RiboError> {
   let (out, writer) = spawn_writer();
   let harness = Arc::clone(&session.harness);
   let mut lines = BufReader::new(tokio::io::stdin()).lines();
   let (done_tx, mut done_rx) = mpsc::unbounded_channel::<()>();
   let mut active: Option<ActiveRun> = None;
+  // 审批流（None = 未装配，分支永不触发）
+  let bridge = approval.as_ref().map(|(bridge, _)| bridge.clone());
+  let mut approval_rx = approval.map(|(_, rx)| rx);
 
   loop {
     let line = if active.is_some() {
@@ -285,6 +307,22 @@ pub async fn run_rpc(
         // 完成信号到达：运行已收尾，回到空闲态。
         _ = done_rx.recv() => {
           active = None;
+          continue;
+        }
+        // 审批请求：独立 NDJSON 行推送（观察通知，决策走 approve 命令）
+        req = approval_request_rpc(approval_rx.as_mut()) => {
+          if let Some(req) = req {
+            out.line(json!({
+              "type": "approval_request",
+              "id": req.request_id,
+              "session": req.session_key,
+              "tool": req.tool,
+              "call_id": req.call_id,
+              "args_display": req.args_display,
+              "suggested_edit": req.suggested_edit,
+              "reason": req.reason,
+            }));
+          }
           continue;
         }
       }
@@ -303,6 +341,7 @@ pub async fn run_rpc(
           &session.provider_id,
           &session.model_name,
           &done_tx,
+          bridge.as_ref(),
         )
         .await;
         match next {
@@ -341,6 +380,20 @@ pub async fn run_rpc(
   Ok(())
 }
 
+/// RPC 审批请求流的 select 辅助：未装配（`None`）时永不触发。
+async fn approval_request_rpc(
+  rx: Option<
+    &mut tokio::sync::mpsc::UnboundedReceiver<
+      ra_tools::approval::ApprovalRequest,
+    >,
+  >,
+) -> Option<ra_tools::approval::ApprovalRequest> {
+  match rx {
+    Some(rx) => rx.recv().await,
+    None => std::future::pending().await,
+  }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_line(
   line: &str,
@@ -351,6 +404,7 @@ async fn handle_line(
   provider_id: &str,
   model_name: &str,
   _done_tx: &mpsc::UnboundedSender<()>,
+  bridge: Option<&crate::approval::ApprovalBridge>,
 ) -> LineOutcome {
   let request = match parse_request(line) {
     Ok(request) => request,
@@ -463,6 +517,54 @@ async fn handle_line(
           out.line(value);
         }
         Err(err) => result_line(out, &id, false, Some(err.code())),
+      }
+      LineOutcome::Continue
+    }
+    "approve" => {
+      // 审批决策：按 request_id 找到挂起的应答端发送。未装配桥或
+      // request_id 无匹配（已决策 / 已超时 / 不存在）统一回
+      // approval.not_found，不泄露通道内部状态。
+      let Some(request_id) = request
+        .request_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+      else {
+        result_line(out, &id, false, Some("rpc.bad_request"));
+        return LineOutcome::Continue;
+      };
+      let action = request.action.as_deref().unwrap_or("");
+      let note = request.note.clone();
+      // action → 决策：approve 一次通过不落盘 grant；edit 必须带改后参数。
+      let outcome = match action {
+        "approve" => {
+          Some(ra_tools::approval::ApprovalOutcome::Approve { grant: None })
+        }
+        "deny" => Some(ra_tools::approval::ApprovalOutcome::Deny { note }),
+        "edit" => request
+          .args
+          .clone()
+          .map(|args| ra_tools::approval::ApprovalOutcome::Edit { args, note }),
+        _ => None,
+      };
+      let Some(outcome) = outcome else {
+        result_line(out, &id, false, Some("rpc.bad_request"));
+        return LineOutcome::Continue;
+      };
+      let sender = bridge.and_then(|bridge| bridge.take(&request_id));
+      match sender {
+        Some(sender) => {
+          // 应答端若已关闭（运行取消 / 通道故障），决策无处可去，
+          // 同样按 not_found 处理——工具链此时已 fail-closed。
+          if sender.send(outcome).is_ok() {
+            result_line(out, &id, true, None);
+            tracing::info!(request_id = %request_id, action, "rpc approval decided");
+          } else {
+            result_line(out, &id, false, Some("approval.not_found"));
+          }
+        }
+        None => result_line(out, &id, false, Some("approval.not_found")),
       }
       LineOutcome::Continue
     }

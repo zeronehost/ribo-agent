@@ -22,7 +22,7 @@
 | kind | 来源 | subject | decision |
 |---|---|---|---|
 | `tool_call` | 观察事件（高危工具兜底） | 工具名 | `start` |
-| `hook_decision` | 钩子审计事件通道 | 工具名 | `allow` / `deny` / `ask` / `patch` / `early_stop` / `grant_allow` 等 |
+| `hook_decision` | 钩子审计事件通道 | 工具名 | `allow` / `deny` / `ask` / `patch` / `early_stop` / `grant_allow` / `risk_policy_deny` / `approval_*` 等 |
 | `trust_change` | `ribo trust add/remove` | 项目路径 | `add` / `revoke` |
 | `plugin_load` | 装配期插件注册 | 插件 id | `loaded` / `failed` |
 | `grant_change` | `ribo grants add/revoke` | 工具名 | `add` / `revoke` |
@@ -63,15 +63,16 @@ note = "approved by alice"
 |---|---|
 | `oneshot` | 命中一次即从记录中删除，第二次调用重新走审批 |
 | `ttl` | 每次评估比对当前时间与 `expires_at`，过期惰性失效（记录保留至 `grants list/revoke` 清理）；`session_key` 可选限定只在指定会话键生效 |
+| `session` | 随会话失效：`session_key` 必填且与调用会话键精确一致，无过期判定。进程启动时清理全部残留记录，会话关闭时按键清理——落盘可见于 `grants.toml`，但重启即失效 |
 
-`session` scope **当前未提供**，CLI 传入报错并提示可选值。原因：授权添加在独立 CLI 进程、目标进程没有进程内添加入口，session 记录会被启动清理删掉，真实使用路径不存在。
+审批批准携带的即席授权（REPL `/approve-session`、RPC / HTTP 审批的 `grant` 指令）由进程内写入，session scope 的键为 Harness 规范化键（HTTP 为 `{actor}/{key}`、CLI 单用户为裸 key）。
 
 ### 评估语义
 
 授权评估是钩子链的第一个内置钩子（`GrantHook`），装配层保证它注册在**链首**。顺序与语义契约：
 
 1. 命中（工具精确匹配 + 会话过滤 + 未过期）→ 消费（oneshot）→ 写 `grant_allow` 审计 → 改判 `Allow`；
-2. 改判后**按链继续传递，不短路后续 before 钩子**——用户钩子的显式 `Deny` / `Ask` 仍然优先（命中 grant 后用户钩子返回 Deny 则拒绝）；
+2. 改判后**按链继续传递，不短路后续 before 钩子**——用户钩子的显式 `Deny` / `Ask` 与风险策略仍然优先（命中 grant 后用户钩子返回 Deny 则拒绝，命中 grant 后仍会过风险策略）；
 3. 未命中则原链语义不变。
 
 `GrantHook` 每次评估重读 `grants.toml`：跨进程的添加与撤销即时可见。oneshot 的读-判-删在**进程内**互斥（并发同工具调用至多一个命中）；跨进程不做文件锁——REPL 与 server 并存时同一 oneshot grant 存在双命中窗口，P2 场景单进程为主，窗口接受。
@@ -79,13 +80,30 @@ note = "approved by alice"
 ## CLI 用法
 
 ```bash
-ribo grants add fs.write                          # oneshot（默认）
+ribo grants add fs.write                                  # oneshot（默认）
 ribo grants add fs.write --scope ttl --ttl-secs 3600 --session work --note "approved"
+ribo grants add fs.write --scope session --session work   # 会话级授权
 ribo grants list
 ribo grants revoke g-1797219133612513000
 ```
 
 `ribo grants add` / `revoke` 动作本身写 `grant_change` 审计；`ribo trust add` / `remove` 写 `trust_change` 审计。
+
+## 审批决策留痕
+
+人工审批的完整生命周期经钩子审计通道落 `hook_decision` 记录，一次挂起以同一 `request_id` 串联（`args_digest` 记录决策时的参数摘要）：
+
+| decision | 时机 |
+|---|---|
+| `approval_request` | 挂起请求发出（每次改参重试复用同一 `request_id`） |
+| `approval_approve` | 批准放行 |
+| `approval_edit` | 改参批准（改后参数重过 schema 校验通过；校验失败不写审计、保持挂起） |
+| `approval_deny` | 拒绝 / fail-closed 兜底（未装配通道、通道故障、超时、改参失败超限都归入此值，reason 区分具体原因） |
+| `approval_timeout` | 等待超时 fail-closed |
+| `approval_cancelled` | 等待期间回合被取消 |
+| `risk_policy_deny` | 风险策略规则直接拒绝（不经审批交互） |
+
+非交互形态（`print` / `json`）未装配审批通道，`ask` 只留单条 `approval_deny` 记录。
 
 ## 不做的事
 

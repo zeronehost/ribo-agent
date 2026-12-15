@@ -33,6 +33,8 @@ pub struct BaseAgent {
   checkpoint: Option<CheckpointSink>,
   /// 预算限额；由装配层从 `[budget]` 注入，默认不限额。
   budget: BudgetConfig,
+  /// 审批通道；由装配层按交互形态注入，`None` = 非交互（Ask fail-closed）。
+  approval: Option<Arc<dyn ra_tools::approval::ApprovalChannel>>,
 }
 
 impl BaseAgent {
@@ -47,6 +49,7 @@ impl BaseAgent {
       max_iterations: LoopConfig::DEFAULT_MAX_ITERATIONS,
       checkpoint: None,
       budget: BudgetConfig::default(),
+      approval: None,
     }
   }
 
@@ -75,6 +78,18 @@ impl BaseAgent {
     self
   }
 
+  /// 注入审批通道（builder 风格，消费并返回自身）。
+  ///
+  /// 由装配层按交互形态注入；未调用时 `None` = 非交互模式，工具执行
+  /// 链遇 `Ask` 维持 fail-closed 拒绝（历史行为）。
+  pub fn with_approval(
+    mut self,
+    approval: Arc<dyn ra_tools::approval::ApprovalChannel>,
+  ) -> Self {
+    self.approval = Some(approval);
+    self
+  }
+
   /// 订阅指定会话的事件流（broadcast 扇出，多订阅方各自持副本）。
   ///
   /// 与全局 [`subscribe`](Self::subscribe) 的区别：只投递该会话键的事件，
@@ -84,6 +99,22 @@ impl BaseAgent {
     session_key: &str,
   ) -> broadcast::Receiver<AgentEvent> {
     self.session_events.subscribe(session_key)
+  }
+
+  /// 取会话级事件中心的共享克隆（DashMap 经 `Arc` 共享）。
+  ///
+  /// 供宿主层构造审批通道等投影发射方：克隆体与本体的通知投递、
+  /// 订阅指向同一组会话通道。
+  pub fn session_event_hub(&self) -> SessionEventHub {
+    self.session_events.clone()
+  }
+
+  /// 订阅指定会话的宿主投影帧流（审批通知等；与事件流独立）。
+  pub fn subscribe_session_notifications(
+    &self,
+    session_key: &str,
+  ) -> broadcast::Receiver<serde_json::Value> {
+    self.session_events.subscribe_notifications(session_key)
   }
 
   /// 按会话模型 override 解析本回合生效的 [`LoopDeps`]。
@@ -148,6 +179,10 @@ impl BaseAgent {
       Some(sink) => config.with_checkpoint(sink),
       None => config,
     };
+    let config = match self.approval.clone() {
+      Some(channel) => config.with_approval(channel),
+      None => config,
+    };
 
     let emitter: Arc<dyn AgentEmitter> = Arc::new(DualEmitter::new(
       self.emitter.clone(),
@@ -192,6 +227,10 @@ impl BaseAgent {
       .with_budget(self.budget.clone());
     let config = match self.checkpoint.clone() {
       Some(sink) => config.with_checkpoint(sink),
+      None => config,
+    };
+    let config = match self.approval.clone() {
+      Some(channel) => config.with_approval(channel),
       None => config,
     };
     let emitter: Arc<dyn AgentEmitter> = Arc::new(DualEmitter::new(

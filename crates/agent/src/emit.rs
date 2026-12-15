@@ -19,6 +19,9 @@ use crate::{events::AgentEvent, traits::AgentEmitter};
 #[derive(Debug, Clone, Default)]
 pub struct SessionEventHub {
   channels: Arc<DashMap<String, broadcast::Sender<AgentEvent>>>,
+  /// 会话级宿主投影帧通道（如审批请求的 `approval_request` 帧）：
+  /// 载荷为已序列化的 JSON 帧，独立于 [`AgentEvent`] 12 变体。
+  notifications: Arc<DashMap<String, broadcast::Sender<serde_json::Value>>>,
   buffer: usize,
 }
 
@@ -27,6 +30,7 @@ impl SessionEventHub {
   pub fn new(buffer: usize) -> Self {
     Self {
       channels: Arc::new(DashMap::new()),
+      notifications: Arc::new(DashMap::new()),
       buffer,
     }
   }
@@ -56,6 +60,35 @@ impl SessionEventHub {
         session_key = %session_key,
         tag = err.0.type_tag(),
         "session event dropped: no subscribers"
+      );
+    }
+  }
+
+  /// 订阅指定会话的宿主投影帧流（首次订阅时建通道）。
+  ///
+  /// 与 [`Self::subscribe`] 的事件流相互独立：投影帧是宿主层（审批
+  /// 通知等）的观察副本，不进 `AgentEvent` 生命周期序。无晚订阅补发
+  /// ——订阅前发出的帧不重放。
+  pub fn subscribe_notifications(
+    &self,
+    session_key: &str,
+  ) -> broadcast::Receiver<serde_json::Value> {
+    let sender = self
+      .notifications
+      .entry(session_key.to_string())
+      .or_insert_with(|| broadcast::channel(self.buffer).0)
+      .clone();
+    sender.subscribe()
+  }
+
+  /// 向指定会话投递一条宿主投影帧；无订阅者时静默丢弃（记 debug）。
+  pub fn emit_notification(&self, session_key: &str, frame: serde_json::Value) {
+    if let Some(sender) = self.notifications.get(session_key)
+      && sender.send(frame).is_err()
+    {
+      tracing::debug!(
+        session_key = %session_key,
+        "session notification dropped: no subscribers"
       );
     }
   }
@@ -342,5 +375,55 @@ mod tests {
 
     assert!(matches!(global_rx.try_recv(), Ok(AgentEvent::TurnStart)));
     assert!(matches!(session_rx.try_recv(), Ok(AgentEvent::TurnStart)));
+  }
+
+  // 场景：投影帧按会话隔离投递，且与事件流互不干扰。
+  // 预期：alice 的投影帧只进 alice 的通知订阅端；事件订阅端不受影响。
+  #[test]
+  fn notifications_are_isolated_per_key() {
+    let hub = SessionEventHub::new(16);
+    let mut alice = hub.subscribe_notifications("alice/chat");
+    let mut bob = hub.subscribe_notifications("bob/chat");
+    let mut alice_events = hub.subscribe("alice/chat");
+
+    hub.emit_notification(
+      "alice/chat",
+      serde_json::json!({"type": "approval_request"}),
+    );
+
+    assert_eq!(
+      alice.try_recv().expect("alice 应收到投影帧")["type"],
+      "approval_request"
+    );
+    assert!(matches!(
+      bob.try_recv(),
+      Err(broadcast::error::TryRecvError::Empty)
+    ));
+    // 通知与事件互不串流：事件订阅端收不到投影帧
+    assert!(matches!(
+      alice_events.try_recv(),
+      Err(broadcast::error::TryRecvError::Empty)
+    ));
+  }
+
+  // 场景：无订阅者时投递投影帧。
+  // 预期：静默丢弃不 panic；重新订阅后可接收后续帧（无补发）。
+  #[test]
+  fn notifications_without_subscribers_do_not_panic() {
+    let hub = SessionEventHub::new(16);
+    hub.emit_notification(
+      "alice/chat",
+      serde_json::json!({"type": "approval_request"}),
+    );
+
+    let mut late = hub.subscribe_notifications("alice/chat");
+    hub.emit_notification(
+      "alice/chat",
+      serde_json::json!({"type": "approval_request"}),
+    );
+    assert_eq!(
+      late.try_recv().expect("订阅后应收到新帧")["type"],
+      "approval_request"
+    );
   }
 }

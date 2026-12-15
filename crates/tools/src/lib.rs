@@ -29,6 +29,7 @@
 //! # Ok::<(), ra_core::error::RiboError>(())
 //! ```
 
+pub mod approval;
 pub mod builtin;
 pub mod context;
 pub mod error;

@@ -143,9 +143,11 @@ async fn main() -> ExitCode {
     tracing::warn!(warning = %w, "config warning");
   }
 
-  // 装配
+  // 装配（REPL 交互形态：装配审批通道桥）
   let options = ra_cli::config::assemble::AssembleOptions {
     allow_duplicate_plugin_id: args.allow_duplicate_plugin_id,
+    interactive_approval: true,
+    http_approval: false,
   };
   let mut session = match ra_cli::config::assemble::assemble_with_options(
     &outcome,
@@ -229,6 +231,9 @@ async fn run_serve(args: &CliArgs, bind_override: Option<&str>) -> ExitCode {
 
   let options = ra_cli::config::assemble::AssembleOptions {
     allow_duplicate_plugin_id: args.allow_duplicate_plugin_id,
+    // 服务模式：审批决策经 HTTP 端点回传、通知经 SSE approval_request 帧
+    interactive_approval: false,
+    http_approval: true,
   };
   let session = match ra_cli::config::assemble::assemble_with_options(
     &outcome,
@@ -237,13 +242,28 @@ async fn run_serve(args: &CliArgs, bind_override: Option<&str>) -> ExitCode {
   ) {
     Ok(session) => session,
     Err(err) => {
+      tracing::error!(error = %for_error(&err), "serve harness assembly failed");
       eprintln!("装配失败：{}", for_error(&err));
       return ExitCode::FAILURE;
     }
   };
-  match ra_server::serve(session.harness, config).await {
+  tracing::info!(address = %bind, "serve harness assembled");
+  // 审批路由注入服务状态：通知经会话事件中心广播、决策经审批端点回传
+  let approval_enabled = session.http_approval.is_some();
+  let state = match session.http_approval.clone() {
+    Some(router) => ra_server::server_state(session.harness.clone(), config)
+      .with_approval_router(router),
+    None => ra_server::server_state(session.harness.clone(), config),
+  };
+  tracing::info!(
+    address = %bind,
+    approval_enabled,
+    "http approval channel wired into server state"
+  );
+  match ra_server::serve_state(state).await {
     Ok(()) => ExitCode::SUCCESS,
     Err(err) => {
+      tracing::error!(error = %for_error(&err), "http server stopped with error");
       eprintln!("服务错误：{}", for_error(&err));
       ExitCode::FAILURE
     }
@@ -290,6 +310,10 @@ async fn run_headless(args: &CliArgs, mode: HeadlessMode) -> ExitCode {
 
   let options = ra_cli::config::assemble::AssembleOptions {
     allow_duplicate_plugin_id: args.allow_duplicate_plugin_id,
+    // rpc 模式经 NDJSON 协议回传审批决策，装配审批桥；print / json
+    // 无人工通道，Ask 维持 fail-closed 拒绝
+    interactive_approval: matches!(mode, HeadlessMode::Rpc { .. }),
+    http_approval: false,
   };
   let mut session = match ra_cli::config::assemble::assemble_with_options(
     &outcome,
@@ -329,7 +353,12 @@ async fn run_headless(args: &CliArgs, mode: HeadlessMode) -> ExitCode {
       }
     },
     HeadlessMode::Rpc { session: key } => {
-      match headless::run_rpc(&session, &key).await {
+      // rpc 装配形态下审批流必然存在；take 后交给 run_rpc 主循环分发
+      let approval = match session.approval_rx.take() {
+        Some(rx) => Some((session.approval_bridge.clone(), rx)),
+        None => None,
+      };
+      match headless::run_rpc(&session, &key, approval).await {
         Ok(()) => Ok(true),
         Err(err) => {
           eprintln!("{}: {}", err.code(), err.message());

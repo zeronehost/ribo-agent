@@ -82,6 +82,17 @@ pub struct CliSession {
   pub events: tokio::sync::broadcast::Receiver<ra_agent::events::AgentEvent>,
   pub mode: ConfigMode,
   pub warnings: Vec<String>,
+  /// 审批桥（REPL / TUI 交互形态装配；print / json 为默认值——通道
+  /// 未注入，`Ask` 维持 fail-closed 拒绝）。
+  pub approval_bridge: crate::approval::ApprovalBridge,
+  /// 审批请求流（REPL 主循环消费；未装配时为 `None`）。
+  pub approval_rx: Option<
+    tokio::sync::mpsc::UnboundedReceiver<ra_tools::approval::ApprovalRequest>,
+  >,
+  /// HTTP 审批路由（serve 模式装配；通知经会话事件中心广播、决策经
+  /// 审批端点回传。入口把它注入 `ServerState`；未装配时为 `None`，
+  /// `Ask` 维持 fail-closed 拒绝）。
+  pub http_approval: Option<ra_server::approval::HttpApprovalRouter>,
   /// 状态行数据：当前主模型归属的 provider（装配期取自 `[routing].default`）。
   pub provider_id: String,
   /// 状态行数据：当前主模型名。
@@ -1348,6 +1359,14 @@ pub fn assemble(outcome: &LoadOutcome) -> RiboResult<CliSession> {
 pub struct AssembleOptions {
   /// 允许跨源重复 plugin_id（首声明胜出，降级 Warning）。
   pub allow_duplicate_plugin_id: bool,
+  /// 装配审批通道桥并注入 agent（REPL / TUI 交互形态传 true）；
+  /// print / json 等非交互形态保持 false——`Ask` 维持 fail-closed
+  /// 拒绝。
+  pub interactive_approval: bool,
+  /// 装配 HTTP 审批路由并注入 agent（serve 模式传 true）：通知经
+  /// 会话事件中心广播为 SSE `approval_request` 帧，决策经
+  /// `POST /v1/sessions/{key}/approvals/{request_id}` 回传。
+  pub http_approval: bool,
 }
 
 /// 带选项的装配入口：CLI/TUI 传入 `--allow-duplicate-plugin-id` 等开关。
@@ -1605,6 +1624,10 @@ fn assemble_impl(
         },
       ))
     });
+  // 进程内授权句柄：Global 域启用时有值（启动清理 + 即席授权落盘 +
+  // 会话关闭清理共用）
+  let mut grants_handle: Option<Arc<crate::config::grants::GrantsHandle>> =
+    None;
   if let Some(logger) = audit_logger.as_ref() {
     let global_root = outcome
       .code_trust
@@ -1613,8 +1636,22 @@ fn assemble_impl(
       .expect("global root exists when audit enabled");
     // GrantHook 注册在钩子链最前：命中改判 Allow
     // 不短路链，用户钩子的显式 Deny / Ask 仍然优先。
+    let grants_path = global_root.join(GRANTS_FILE_NAME);
+    // 启动清理：session scope 授权是进程内存态的落盘投影，重启无意义。
+    let handle = Arc::new(crate::config::grants::GrantsHandle::new(
+      grants_path.clone(),
+      Some(Arc::clone(logger)),
+    ));
+    let cleaned = handle.cleanup_startup_session_grants();
+    if cleaned > 0 {
+      tracing::info!(
+        removed = cleaned,
+        "stale session grants cleaned during assemble"
+      );
+    }
+    grants_handle = Some(handle);
     manager.register_hook(Arc::new(GrantHook::new(
-      global_root.join(GRANTS_FILE_NAME),
+      grants_path,
       Some(Arc::clone(logger)),
     )));
     // 钩子审计事件 → 审计文件（hook_decision 记录）。
@@ -1740,9 +1777,59 @@ fn assemble_impl(
     model_max_tokens = budget.model_max_tokens,
     "budget limits configured"
   );
-  let agent = BaseAgent::new(deps, provider.clone())
+  let mut agent = BaseAgent::new(deps, provider.clone())
     .with_max_iterations(outcome.session.max_iterations)
     .with_budget(budget);
+  // 审批通道：交互形态（REPL / TUI）装配桥、serve 模式装配 HTTP 路由，
+  // 两者互斥；其余非交互形态不注入——Ask 维持 fail-closed 拒绝。
+  let (approval_bridge, approval_rx) = if options.interactive_approval {
+    let (bridge, rx) = crate::approval::ApprovalBridge::new();
+    (bridge, Some(rx))
+  } else {
+    (crate::approval::ApprovalBridge::default(), None)
+  };
+  // HTTP 审批路由：取事件中心共享克隆作通知出口（与 Harness 的 SSE
+  // 订阅共用同一组会话通道）；Global 域启用时接线即席授权落盘。
+  let http_approval = if options.http_approval {
+    let router =
+      ra_server::approval::HttpApprovalRouter::new(agent.session_event_hub());
+    let router = match grants_handle.as_ref() {
+      Some(handle) => {
+        let handle = Arc::clone(handle);
+        router.with_grant_hook(Arc::new(move |spec, session_key| {
+          if let Err(err) = handle.add_grant_inprocess(spec, session_key) {
+            tracing::warn!(
+              tool = %spec.tool,
+              session_key = %session_key,
+              error = %err.message(),
+              "in-process grant persist failed; approval still honored"
+            );
+          }
+        }))
+      }
+      None => router,
+    };
+    agent = agent
+      .with_approval(Arc::new(router.clone())
+        as Arc<dyn ra_tools::approval::ApprovalChannel>);
+    Some(router)
+  } else {
+    None
+  };
+  let agent = if options.interactive_approval {
+    // Global 域启用时接线即席授权落盘（批准 /approve-session 生效）
+    let bridge = match grants_handle.as_ref() {
+      Some(handle) => approval_bridge
+        .clone()
+        .with_grant_writer(Arc::clone(handle)),
+      None => approval_bridge.clone(),
+    };
+    agent.with_approval(
+      Arc::new(bridge) as Arc<dyn ra_tools::approval::ApprovalChannel>
+    )
+  } else {
+    agent
+  };
   // checkpoint 软阈值：0 表示该维度禁用（映射 usize::MAX），其余原样注入。
   let checkpoint_policy = checkpoint_policy_from(&outcome.session);
   tracing::info!(
@@ -1756,6 +1843,14 @@ fn assemble_impl(
     store,
     checkpoint_policy,
   );
+  // 会话关闭清理：session scope 授权随会话移除失效（裸键精确匹配；
+  // HTTP 规范化键的残留为死记录——评估永不命中，启动清理兜底）
+  if let Some(handle) = &grants_handle {
+    let handle = Arc::clone(handle);
+    harness = harness.with_on_session_removed(Arc::new(move |key: &str| {
+      handle.remove_session_grants(key);
+    }));
+  }
   // 写后投影与注入共享同一 Store；extractor 当前固定规则版。
   if let Some(memory) = &memory_store {
     harness = harness.with_memory_projection(
@@ -1849,6 +1944,9 @@ fn assemble_impl(
     events,
     mode: outcome.mode,
     warnings,
+    approval_bridge,
+    approval_rx,
+    http_approval,
     context_window,
     provider_id,
     model_name,

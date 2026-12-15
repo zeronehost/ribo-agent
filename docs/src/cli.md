@@ -42,6 +42,8 @@ ribo json "<prompt>" [--session KEY]    # stdout 输出 NDJSON 事件流
 
 `ok` 为 false 时 `code` 是错误码；消费方只依赖 `type` / `ok` / `session` / `code` 四个字段，后续追加字段不破坏兼容。
 
+两种模式都不装配交互审批通道：风险策略命中 `ask` 时按 fail-closed 拒绝（`tool.denied`），不留挂起窗口。需要人工审批的场景请用 REPL、TUI、`rpc` 或 `serve`。
+
 ### RPC 循环 `rpc`
 
 ```bash
@@ -52,14 +54,28 @@ stdin 逐行读 NDJSON 命令，stdout 逐行回 NDJSON 响应与事件。stdin 
 
 | 字段 | 类型 | 说明 |
 | :--- | :--- | :--- |
-| `type` | string | `prompt` / `abort` / `list_sessions` / `status` / `set_model` |
+| `type` | string | `prompt` / `abort` / `list_sessions` / `status` / `set_model` / `approve` |
 | `id` | string | 客户端生成的关联 ID，所有响应与事件回带 |
 | `session` | string | 会话键，缺省用 `--session` |
 | `text` | string | `prompt` 的用户文本，不可为空 |
 | `parent_id` | string? | `prompt` 的分支父节点 ID |
-| `provider` / `model` | string | `set_model` 参数（当前版本未实现，回 `rpc.unsupported`） |
+| `provider` / `model` | string | `set_model` 参数：目标模型二元组，`provider` 省略时沿用装配默认 provider；未知模型回 `agent.model_not_found`，运行中回 `agent.session_busy` |
+| `request_id` | string | `approve` 的目标请求 ID（来自 `approval_request` 帧），缺失或空白回 `rpc.bad_request` |
+| `action` | string | `approve` 的决策：`approve` / `deny` / `edit` |
+| `args` | object | `action=edit` 时的改后完整参数；缺失回 `rpc.bad_request` |
+| `note` | string? | `deny` / `edit` 的人工备注 |
 
 响应对象：`{"type":"result","id":...,"ok":...,"code":...}`（`ok=true` 时省略 `code`）；`list_sessions` 额外带 `sessions` 数组，`status` 带 `provider` / `model` / `session`。运行期事件先原样流出（附加同一 `id`），再写最终 result。协议错误是 `{"type":"error","code":"rpc.unknown_command"|"rpc.bad_request","id":...}`。
+
+### RPC 审批
+
+风险策略命中 `ask` 时，审批请求作为独立 NDJSON 行推送（不与运行事件混流，不带关联 `id`）：
+
+```json
+{"type":"approval_request","id":"req-1799999999999-1","session":"work","tool":"fs.write","call_id":"call_1","args_display":"{\"path\": \"/etc/hosts\"}","suggested_edit":null,"reason":"系统目录写入需人工确认"}
+```
+
+客户端以 `{"type":"approve","id":"<关联ID>","request_id":"...","action":"approve|deny|edit"}` 回传决策，回合在工具链内挂起等待；`request_id` 不存在 / 已决策 / 已超时统一回 `{"ok":false,"code":"approval.not_found"}`，不泄露通道内部状态。等待超时（`[approval].timeout_secs`，默认 120s）fail-closed 拒绝，等待期间 `abort` 以 `provider.cancelled` 收敛。
 
 同一时刻至多一个 prompt 在跑；运行期收到新 prompt 回 `rpc.busy`，不排队。`abort` 调用会话取消，运行中的 prompt 以 `{"ok":false,"code":"provider.cancelled"}` 收尾，进程继续接受下一命令。当前版本不复用 REPL 的 TUI 渲染，也不做多路复用并发 prompt。
 
@@ -99,13 +115,13 @@ ribo trust list                        # 列出全部信任记录
 ### 工具授权 `grants`
 
 ```bash
-ribo grants add <tool> [--scope oneshot|ttl] [--ttl-secs SECS]
+ribo grants add <tool> [--scope oneshot|ttl|session] [--ttl-secs SECS]
                 [--session KEY] [--note NOTE]     # 添加授权
 ribo grants list                                  # 列出全部授权
 ribo grants revoke <id>                           # 撤销指定 id
 ```
 
-临时 / 限时工具授权（默认 oneshot，命中一次即失效）。scope 与评估语义详见[审计与授权](./audit-grants.md)；`--scope session` 推迟到 HITL 闭环交付，传入报错。授权动作本身写 `grant_change` 审计。
+工具授权（默认 oneshot，命中一次即失效）。scope 与评估语义详见[审计与授权](./audit-grants.md)；`--scope session` 需要 `--session <key>`（会话键必填），会话关闭或进程重启即失效；`--session` 仅在 `--scope ttl` 下作为会话限定维度（oneshot 传入报错）。授权动作本身写 `grant_change` 审计。
 
 ### 配置诊断 `config`
 

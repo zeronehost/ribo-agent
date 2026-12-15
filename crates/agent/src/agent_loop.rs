@@ -957,7 +957,9 @@ async fn execute_tool_batch(
   // 下一调用前检查；并行批全量已发射，标志无后续调度可停（与
   // 「已发射的照常完成」一致）。
   let halt_batch = Arc::new(std::sync::atomic::AtomicBool::new(false));
-  let identity = CtxIdentity::from_attribution(&config.attribution);
+  let mut identity = CtxIdentity::from_attribution(&config.attribution);
+  // 审批通道从回合配置贯通到工具执行上下文（交互形态装配注入）
+  identity.approval = config.approval.clone();
 
   let mut finalized: Vec<FinalizedToolCall> = Vec::with_capacity(calls.len());
   if sequential {
@@ -1128,6 +1130,8 @@ struct CtxIdentity {
   actor: Option<String>,
   run_id: Option<String>,
   request_id: Option<String>,
+  /// 审批通道（交互形态装配时注入；`None` = 非交互 fail-closed）。
+  approval: Option<Arc<dyn ra_tools::approval::ApprovalChannel>>,
 }
 
 impl CtxIdentity {
@@ -1137,6 +1141,7 @@ impl CtxIdentity {
       actor: attribution.actor.clone(),
       run_id: Some(attribution.run_id.clone()),
       request_id: attribution.request_id.clone(),
+      approval: None,
     }
   }
 }
@@ -1154,7 +1159,7 @@ async fn execute_one_tool_inner(
   halt_batch: Arc<std::sync::atomic::AtomicBool>,
 ) -> FinalizedToolCall {
   let child = signal.child_token();
-  let ctx = ToolContext::new(child, Arc::new(|_| {}))
+  let mut ctx = ToolContext::new(child, Arc::new(|_| {}))
     .with_identity_parts(
       identity.session_key,
       identity.actor,
@@ -1162,6 +1167,9 @@ async fn execute_one_tool_inner(
       identity.request_id,
     )
     .with_halt_batch(halt_batch);
+  if let Some(approval) = identity.approval {
+    ctx = ctx.with_approval(approval);
+  }
   let result = tools.execute(call.clone(), ctx).await;
   FinalizedToolCall {
     index,

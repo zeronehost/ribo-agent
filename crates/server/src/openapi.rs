@@ -26,10 +26,13 @@ use utoipa::OpenApi;
     crate::handlers::get_events,
     crate::handlers::stop_session,
     crate::handlers::set_session_model,
+    crate::handlers::post_approval,
   ),
   components(schemas(
     crate::payload::MessageBody,
     crate::payload::ModelBody,
+    crate::payload::ApprovalBody,
+    crate::payload::ApprovalGrantBody,
     crate::error::ErrorEnvelope,
     crate::error::ErrorBody,
   ))
@@ -65,10 +68,11 @@ const DOCS_HTML: &str = r#"<!doctype html>
     <meta name="viewport" content="width=device-width, initial-scale=1" />
   </head>
   <body>
-    <div id="api-reference"></div>
-    <script>
-      window.API_REFERENCE = { spec: '/api-docs/openapi.json' };
-    </script>
+    <script
+      id="api-reference"
+      data-url="/api-docs/openapi.json"
+      data-configuration='{"showDeveloperTools":"never"}'
+    ></script>
     <script src="https://cdn.jsdelivr.net/npm/@scalar/api-reference"></script>
   </body>
 </html>"#;

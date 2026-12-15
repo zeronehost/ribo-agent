@@ -150,7 +150,15 @@ pub struct Harness {
   /// 空集 = 未配置（跳过快照校验，模型是否真实可用在请求期仍由
   /// Gateway 目录兜底返回 `provider.model_not_found`）。
   reachable_models: HashSet<ModelRef>,
+  /// 会话移除回调（装配层接线；`None` = 无清理动作）。传参为被移除
+  /// 的裸 key——HTTP 多用户的规范化键（`{actor}/{key}`）由回调实现方
+  /// 自行决定匹配策略；不匹配的残留记录不会被评估命中（死记录），
+  /// 由启动清理兜底。
+  on_session_removed: Option<SessionRemovedCallback>,
 }
+
+/// 会话移除回调类型：入参为被移除的裸会话键。
+type SessionRemovedCallback = Arc<dyn Fn(&str) + Send + Sync>;
 
 impl Harness {
   /// 组装门面。
@@ -199,7 +207,17 @@ impl Harness {
       compactor: None,
       branch_summary_model: None,
       reachable_models: HashSet::new(),
+      on_session_removed: None,
     }
+  }
+
+  /// 装配会话移除回调（session scope 授权的会话关闭清理入口）。
+  pub fn with_on_session_removed(
+    mut self,
+    hook: Arc<dyn Fn(&str) + Send + Sync>,
+  ) -> Self {
+    self.on_session_removed = Some(hook);
+    self
   }
 
   /// 装配写后长期记忆投影。
@@ -371,6 +389,22 @@ impl Harness {
     session_key: &str,
   ) -> tokio::sync::broadcast::Receiver<ra_agent::events::AgentEvent> {
     self.agent.subscribe_session(session_key)
+  }
+
+  /// 订阅指定会话的宿主投影帧流（审批通知等；与事件流独立）。
+  ///
+  /// 服务模式 SSE 据此把 `approval_request` 帧合并进事件流；投影帧
+  /// 不进 `AgentEvent` 生命周期序，无晚订阅补发。
+  pub fn subscribe_session_notifications(
+    &self,
+    session_key: &str,
+  ) -> tokio::sync::broadcast::Receiver<serde_json::Value> {
+    self.agent.subscribe_session_notifications(session_key)
+  }
+
+  /// 取会话级事件中心的共享克隆（审批通道等投影发射方的构造入口）。
+  pub fn session_event_hub(&self) -> ra_agent::emit::SessionEventHub {
+    self.agent.session_event_hub()
   }
 
   /// 发送一条用户文本并驱动完整回合。
@@ -900,12 +934,29 @@ impl Harness {
   }
 
   /// 删除会话（内存 + 磁盘 + 回放锁）。
+  ///
+  /// 删除成功后触发会话移除回调（装配层接线：session scope 授权的
+  /// 会话关闭清理）；回调失败不影响删除结果。
   pub async fn remove_session(&self, key: &str) -> bool {
-    self.provider.remove(key).await
+    let removed = self.provider.remove(key).await;
+    if removed && let Some(hook) = &self.on_session_removed {
+      hook(key);
+    }
+    removed
   }
 
   /// 请求取消某会话的当前运行。
   pub async fn stop(&self, key: &str) -> bool {
     self.agent.stop(key).await
+  }
+
+  /// 向运行中会话插队一条 steering 消息（人工干预入口）。
+  ///
+  /// 挂起审批期间 REPL / TUI 把普通 prompt 经此注入：审批决策返回后
+  /// 回合继续，消息在下一次模型调用前生效。会话不存在或无活动运行
+  /// 返回 `false`（不排队）。
+  pub async fn steer(&self, key: &str, text: &str) -> bool {
+    let message = ra_agent::traits::user_text_message(text);
+    self.agent.steer(key, message).await
   }
 }

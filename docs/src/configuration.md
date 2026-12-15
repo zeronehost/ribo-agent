@@ -12,6 +12,7 @@
 - **compression 层**：上下文压缩
 - **session 层**：REPL 会话状态
 - **tools 层**：内置工具开关
+- **approval 层**：人工审批（HITL）风险策略
 - **harness 层**：运行环境（工作空间根）
 - **global 层**：全局域（跨项目目录）
 
@@ -344,6 +345,58 @@ checkpoint 兜底写盘的轮次阈值，按本回合自上次快照以来经过
 单个模型维度的累计 token 上限。只检查本轮请求实际使用的模型（路由 fallback 后按实际执行模型归因），切到另一个模型后不受前者累计影响。未命中任何模型维度时限额不生效。
 
 > 与 compat 开关的衔接：若 provider 配了 `supports_usage_in_streaming = false`，其用量上报为 0，账本如实累计为 0，不会误判为超限，也不会推断补值——此时预算额度实际不起作用，需要换用上报 usage 的通道。
+
+## approval 层
+
+人工审批（HITL）风险策略：按规则把工具调用改判为放行 / 拒绝 / 人工确认，审批交互形态见[工具钩子](./hooks.md#人工审批)。整段缺省时无规则、不干预（未装配风险策略，工具调用维持既有钩子语义），旧配置零行为变化。
+
+### approval.timeout_secs
+
+- 类型：`u64`
+- 默认值：`120`
+
+审批等待超时秒数，到期 fail-closed 拒绝（`tool.denied`，理由标注超时）。
+
+### approval.max_edit_retries
+
+- 类型：`usize`
+- 默认值：`3`
+
+同一请求改参校验失败上限：`edit` 决策的新参数重过 schema 校验，失败保持挂起等待再次决策，累计失败达上限后拒绝（防死循环）。
+
+### approval.rules
+
+- 类型：`[[approval.rules]]` 数组
+- 默认值：空
+
+风险策略规则，按声明顺序求值、首条命中生效。装配层据此注入钩子链尾策略（在授权钩子与用户钩子之后评估）：命中 `allow` 直接放行、`deny` 拒绝执行、`ask` 转人工审批、`ask_with_edit` 转审批并附改参建议。授权（grants）命中后仍会过本策略——授权只降默认审批要求，不越过显式规则。
+
+单条规则字段：
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `tool` | string | 必填，工具名精确匹配 |
+| `params` | map<string, string> | 参数谓词：顶层键 → 值模式，`*` 全段 / `前缀*` 前缀 / 精确；缺省不比对参数 |
+| `action` | string | 必填：`allow` / `deny` / `ask` / `ask_with_edit` |
+| `edit_suggestion` | map<string, string>? | 改参预填建议（仅 `ask_with_edit` 有意义；缺省时该动作退化为 `ask`，装配层输出警告） |
+| `note` | string? | 策略说明（deny 理由与审批卡片展示） |
+
+```toml
+[approval]
+timeout_secs = 60
+
+[[approval.rules]]
+tool = "fs.write"
+params = { path = "/etc/*" }
+action = "ask_with_edit"
+edit_suggestion = { path = "/tmp/out" }
+note = "系统目录写入需人工确认"
+
+[[approval.rules]]
+tool = "fs.rm"
+action = "deny"
+note = "删除操作一律拒绝"
+```
 
 ## server 层
 

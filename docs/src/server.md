@@ -32,6 +32,7 @@ ribo serve --bind 127.0.0.1:9000    # 命令行覆盖
 | `GET /v1/sessions` | 当前 token 可见的逻辑会话键列表 |
 | `POST /v1/sessions/{key}/stop` | 请求取消该会话的当前运行，返回 `{ "stopped": bool }` |
 | `POST /v1/sessions/{key}/model` | 会话内运行时切模型，body `{ "provider": "...", "model": "..." }`，返回 `{ "model": "provider/model", "temporary": true }`；不可达模型 400 `validation.model_not_found`，运行中 409 |
+| `POST /v1/sessions/{key}/approvals/{request_id}` | 回传审批决策，body `{ "action": "approve" \| "deny" \| "edit", "note": "...", "args": {...}, "grant": {...} }`（见[人工审批](#人工审批)） |
 
 请求里的 `{key}` 是用户命名空间内的逻辑键，必须非空、不含 `/`、`..` 或反斜杠、长度不超过 128。非法键返回 400。
 
@@ -51,6 +52,8 @@ ribo serve --bind 127.0.0.1:9000    # 命令行覆盖
 | `validation.invalid_key` | 400 | 会话键非法 |
 | `validation.invalid_request` | 400 | 请求体不合法（如空文本） |
 | `session.not_found` | 404 | 会话不存在（含跨用户探测） |
+| `validation.approval_not_found` | 404 | 审批请求不存在 / 已决策 / 已超时 / 跨用户（统一 404，不泄露存在性） |
+| `approval.not_found` | 404 | 宿主未装配审批通道（`ribo serve` 默认装配） |
 | `session.busy` | 409 | 同会话有运行中的请求 |
 | `server.internal` | 500 | 服务内部错误 |
 
@@ -59,6 +62,27 @@ ribo serve --bind 127.0.0.1:9000    # 命令行覆盖
 事件帧的 `event` 字段是事件类型（如 `agent_start` / `tool_execution_end` / `agent_end`），`data` 是对应的 JSON 对象。慢消费者落后时收到 `event: miss` 帧（data 为丢失条数）；连续落后超过 10 次断开连接。
 
 单次运行流（`?stream=1`）在 `agent_end` 后关闭。会话级订阅持续保持，靠 keep-alive 帧维持连接。
+
+## 人工审批
+
+`ribo serve` 装配 HTTP 审批通道：风险策略命中 `ask` 时，工具调用挂起等待人工决策，`approval_request` 投影帧经该会话的 SSE 流广播（`event` 与 `data.type` 均为 `approval_request`）：
+
+```json
+{"type":"approval_request","request_id":"req-1799999999999-1","tool":"fs.write","call_id":"call_1","args_display":"{\"path\": \"/etc/hosts\"}","suggested_edit":null,"reason":"系统目录写入需人工确认"}
+```
+
+挂起期回合继续等待：SSE 断连不取消审批（重连后可重新订阅，但已广播的帧不会重放）；等待超时（`[approval].timeout_secs`，默认 120s）fail-closed 拒绝；挂起期间 `POST /stop` 以取消语义收敛。
+
+决策走 `POST /v1/sessions/{key}/approvals/{request_id}`，body 字段：
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `action` | string | 必填：`approve` / `deny` / `edit` |
+| `note` | string? | 人工备注（deny 的拒绝理由 / edit 的说明） |
+| `args` | object? | `action=edit` 时的改后完整参数，缺失 400 |
+| `grant` | object? | 批准时附即席授权：`{ "kind": "oneshot" \| "session" \| "ttl", "tool": "...", "note": "...", "secs": 3600 }`（`secs` 仅 ttl，`tool` 缺省用被审批的工具名） |
+
+`request_id` 按 `{用户}/{key}` 命名空间校验归属：跨用户或未知 `request_id` 统一 404 `validation.approval_not_found`。`ribo serve` 之外内嵌 ra-server 的宿主可用 `ServerState::with_approval_router` 装配审批通道，未装配时该端点 404 `approval.not_found`。
 
 ## OpenAPI 规格
 

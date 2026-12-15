@@ -13,7 +13,7 @@ use axum::{
 use crate::{
   auth::authenticate,
   error::{ApiError, codes, error_response},
-  payload::{MessageBody, MessageQuery, ModelBody},
+  payload::{ApprovalBody, MessageBody, MessageQuery, ModelBody},
   routes::ServerState,
   sse::{event_stream, sse_response},
   validation::{namespaced, validate_key},
@@ -79,7 +79,56 @@ pub(crate) async fn post_message(
     .await
   {
     Ok(messages) => Json(messages).into_response(),
-    Err(err) => ApiError::from_agent_error(&err, &key).into_response(),
+    Err(err) => {
+      tracing::warn!(
+        actor = %actor,
+        session_key = %key,
+        error = %err.code(),
+        "http prompt failed"
+      );
+      ApiError::from_agent_error(&err, &key).into_response()
+    }
+  }
+}
+
+/// 构造审批决策回执（通道实现方落盘即席授权；此处只转换请求体）。
+fn approval_outcome(
+  body: ApprovalBody,
+) -> Result<ra_tools::approval::ApprovalOutcome, &'static str> {
+  use ra_tools::approval::{ApprovalOutcome, GrantSpec, GrantSpecKind};
+  let action = body.action.as_deref().unwrap_or("");
+  match action {
+    "approve" => {
+      // 即席授权指令：工具名缺省视为无效授权，不落盘（仅本次批准）
+      let grant = body.grant.and_then(|grant| {
+        let tool = grant.tool?.trim().to_string();
+        if tool.is_empty() {
+          return None;
+        }
+        let kind = match grant.kind.as_deref().unwrap_or("oneshot") {
+          "session" => GrantSpecKind::Session,
+          "ttl" => GrantSpecKind::Ttl {
+            secs: grant.secs.unwrap_or(0),
+          },
+          _ => GrantSpecKind::Oneshot,
+        };
+        Some(GrantSpec {
+          kind,
+          tool,
+          note: grant.note,
+        })
+      });
+      Ok(ApprovalOutcome::Approve { grant })
+    }
+    "deny" => Ok(ApprovalOutcome::Deny { note: body.note }),
+    "edit" => match body.args {
+      Some(args) => Ok(ApprovalOutcome::Edit {
+        args,
+        note: body.note,
+      }),
+      None => Err("edit decision requires args"),
+    },
+    _ => Err("action must be approve, deny or edit"),
   }
 }
 
@@ -104,6 +153,9 @@ fn new_request_id() -> String {
 }
 
 /// 单次运行的 SSE 流：先订阅再发起 prompt，避免漏事件。
+///
+/// 审批通知订阅与事件订阅同期建立：运行期间发起的审批请求以
+/// `approval_request` 帧插入事件流，回合在决策到达前保持挂起。
 pub(crate) async fn stream_run(
   state: ServerState,
   full_key: String,
@@ -111,20 +163,33 @@ pub(crate) async fn stream_run(
   actor: String,
 ) -> Response {
   let rx = state.harness.subscribe_session(&full_key);
+  let notes = state.harness.subscribe_session_notifications(&full_key);
   tracing::info!(actor = %actor, session_key = %full_key, "streaming prompt started");
   let run = tokio::spawn(async move {
     let parent = body.parent_id.as_deref();
-    state
+    let result = state
       .harness
       .prompt_messages_from(&full_key, parent, vec![user_text(&body.text)])
-      .await
+      .await;
+    if let Err(err) = &result {
+      tracing::warn!(
+        actor = %actor,
+        session_key = %full_key,
+        error = %err.code(),
+        "streaming prompt failed"
+      );
+    }
+    result
   });
 
-  let stream = event_stream(rx, Some(run));
+  let stream = event_stream(rx, Some(notes), Some(run));
   sse_response(stream)
 }
 
 /// GET /v1/sessions/{key}/events：会话级持续订阅。
+///
+/// 事件流内合并审批通知：审批请求以 `approval_request` 帧推送
+///（观察副本，决策走审批端点），跨用户的会话键不可见。
 #[utoipa::path(
   get,
   path = "/v1/sessions/{key}/events",
@@ -133,7 +198,7 @@ pub(crate) async fn stream_run(
     ("key" = String, Path, description = "命名空间内的逻辑会话键"),
   ),
   responses(
-    (status = 200, description = "会话级 SSE 事件流（持续订阅）"),
+    (status = 200, description = "会话级 SSE 事件流（持续订阅；含 approval_request 审批通知帧）"),
     (status = 400, description = "会话键非法", body = crate::error::ErrorEnvelope),
     (status = 401, description = "缺少或无效 Bearer token", body = crate::error::ErrorEnvelope),
     (status = 404, description = "会话不存在", body = crate::error::ErrorEnvelope),
@@ -157,8 +222,10 @@ pub(crate) async fn get_events(
   if !state.harness.session_exists(&full_key).await {
     return ApiError::not_found(&key).into_response();
   }
+  tracing::info!(actor = %actor, session_key = %key, "http event stream subscribed");
   let rx = state.harness.subscribe_session(&full_key);
-  sse_response(event_stream(rx, None))
+  let notes = state.harness.subscribe_session_notifications(&full_key);
+  sse_response(event_stream(rx, Some(notes), None))
 }
 
 /// GET /v1/sessions/{key}/messages：读取会话历史。
@@ -197,7 +264,15 @@ pub(crate) async fn get_messages(
   }
   match state.harness.session_messages(&full_key).await {
     Ok(messages) => Json(messages).into_response(),
-    Err(err) => ApiError::from_agent_error(&err, &key).into_response(),
+    Err(err) => {
+      tracing::warn!(
+        actor = %actor,
+        session_key = %key,
+        error = %err.code(),
+        "http history read failed"
+      );
+      ApiError::from_agent_error(&err, &key).into_response()
+    }
   }
 }
 
@@ -262,6 +337,12 @@ pub(crate) async fn stop_session(
   }
   let full_key = namespaced(&actor, &key);
   let stopped = state.harness.stop(&full_key).await;
+  tracing::info!(
+    actor = %actor,
+    session_key = %key,
+    stopped,
+    "http stop requested"
+  );
   Json(serde_json::json!({ "stopped": stopped })).into_response()
 }
 
@@ -315,11 +396,97 @@ pub(crate) async fn set_session_model(
     .set_session_model(&full_key, provider, model)
     .await
   {
-    Ok(display) => Json(serde_json::json!({
-      "model": display,
-      "temporary": true,
-    }))
-    .into_response(),
-    Err(err) => ApiError::from_agent_error(&err, &key).into_response(),
+    Ok(display) => {
+      let model = &display;
+      tracing::info!(
+        actor = %actor,
+        session_key = %key,
+        model = %model,
+        "http session model switched"
+      );
+      Json(serde_json::json!({
+        "model": display,
+        "temporary": true,
+      }))
+      .into_response()
+    }
+    Err(err) => {
+      tracing::warn!(
+        actor = %actor,
+        session_key = %key,
+        error = %err.code(),
+        "http session model switch failed"
+      );
+      ApiError::from_agent_error(&err, &key).into_response()
+    }
+  }
+}
+
+/// POST /v1/sessions/{key}/approvals/{request_id}：回传一次审批决策。
+///
+/// 隔离模型：会话键先过 `{actor}/{key}` 命名空间拼接（跨用户的逻辑键
+/// 映射不到对方的挂起请求），`request_id` 归属校验由路由器的会话键
+/// 比对兜底——不存在 / 已消费 / 已超时 / 跨用户的 `request_id` 统一
+/// 404 + `validation.approval_not_found`，不泄露存在性。审批通道未
+/// 装配时统一 404 + `approval.not_found`（通道故障语义）。
+#[utoipa::path(
+  post,
+  path = "/v1/sessions/{key}/approvals/{request_id}",
+  tag = "sessions",
+  params(
+    ("key" = String, Path, description = "命名空间内的逻辑会话键"),
+    ("request_id" = String, Path, description = "审批请求标识（approval_request 帧的 request_id 字段）"),
+  ),
+  request_body = ApprovalBody,
+  responses(
+    (status = 200, description = "决策已送达挂起的审批请求（decided=true）"),
+    (status = 400, description = "会话键非法或 action/args 缺失", body = crate::error::ErrorEnvelope),
+    (status = 401, description = "缺少或无效 Bearer token", body = crate::error::ErrorEnvelope),
+    (status = 404, description = "request_id 不存在、已超时或跨用户（同一错误码，不泄露存在性）", body = crate::error::ErrorEnvelope),
+  )
+)]
+pub(crate) async fn post_approval(
+  State(state): State<ServerState>,
+  headers: HeaderMap,
+  Path((key, request_id)): Path<(String, String)>,
+  Json(body): Json<ApprovalBody>,
+) -> Response {
+  let actor = match authenticate(&headers, &state.config) {
+    Ok(actor) => actor,
+    Err((status, code)) => {
+      return error_response(status, code, "missing or invalid bearer token");
+    }
+  };
+  if let Err((status, code)) = validate_key(&key) {
+    return error_response(status, code, "invalid session key");
+  }
+  let request_id = request_id.trim().to_string();
+  let outcome = match approval_outcome(body) {
+    Ok(outcome) => outcome,
+    Err(reason) => {
+      return error_response(
+        StatusCode::BAD_REQUEST,
+        codes::INVALID_REQUEST,
+        reason,
+      );
+    }
+  };
+  let Some(approval) = state.approval.as_ref() else {
+    tracing::warn!(actor = %actor, session_key = %key, "http approval channel unavailable");
+    return error_response(
+      StatusCode::NOT_FOUND,
+      codes::APPROVAL_UNAVAILABLE,
+      "approval channel not assembled",
+    );
+  };
+  let full_key = namespaced(&actor, &key);
+  if approval.decide(&full_key, &request_id, outcome) {
+    Json(serde_json::json!({ "decided": true })).into_response()
+  } else {
+    error_response(
+      StatusCode::NOT_FOUND,
+      codes::APPROVAL_NOT_FOUND,
+      "approval request not found for this session",
+    )
   }
 }
