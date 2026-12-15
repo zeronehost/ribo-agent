@@ -76,10 +76,12 @@ mod tests {
   fn drain_all_takes_everything_in_order() {
     let mut queue = PendingMessageQueue::new(QueueMode::All);
     queue.enqueue(Message::from(ra_core::message::UserMessage {
+      visibility: None,
       content: ra_core::message::UserContent::Text("a".to_string()),
       timestamp: 0,
     }));
     queue.enqueue(Message::from(ra_core::message::UserMessage {
+      visibility: None,
       content: ra_core::message::UserContent::Text("b".to_string()),
       timestamp: 0,
     }));
@@ -96,10 +98,12 @@ mod tests {
   fn drain_one_at_a_time_pops_oldest_first() {
     let mut queue = PendingMessageQueue::new(QueueMode::OneAtATime);
     queue.enqueue(Message::from(ra_core::message::UserMessage {
+      visibility: None,
       content: ra_core::message::UserContent::Text("a".to_string()),
       timestamp: 0,
     }));
     queue.enqueue(Message::from(ra_core::message::UserMessage {
+      visibility: None,
       content: ra_core::message::UserContent::Text("b".to_string()),
       timestamp: 0,
     }));

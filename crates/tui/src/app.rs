@@ -1012,6 +1012,7 @@ mod tests {
   /// 用户消息。
   fn user_msg(text: &str) -> Message {
     Message::User(UserMessage {
+      visibility: None,
       content: UserContent::Text(text.to_string()),
       timestamp: 0,
     })
@@ -1046,6 +1047,7 @@ mod tests {
 
   fn tool_result_msg(name: &str, is_error: bool) -> Message {
     Message::ToolResult(ToolResultMessage {
+      visibility: None,
       tool_call_id: "c1".to_string(),
       tool_name: name.to_string(),
       is_error,

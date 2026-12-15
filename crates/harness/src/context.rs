@@ -174,6 +174,18 @@ impl ContextProvider for HarnessContext {
     let mut messages = session.snapshot();
     messages.extend(input);
 
+    // 过滤仅 UI 可见的消息：必须在压缩、记忆检索与 token 统计之前，
+    // 使其既不进入模型请求，也不占用预算、不参与摘要。
+    let before = messages.len();
+    messages.retain(|message| message.visible_to_model());
+    if before != messages.len() {
+      tracing::debug!(
+        session_key = %session.key,
+        hidden = before - messages.len(),
+        "ui-only messages filtered from model context"
+      );
+    }
+
     // 压缩（注入会话子取消令牌，联动 stop）
     let outcome = match &self.compactor {
       Some(compactor) => {
@@ -287,8 +299,14 @@ impl crate::session_provider::SessionStatsEstimator for HarnessContext {
     &self,
     messages: &[Message],
   ) -> ra_agent::session::CompactionStats {
+    // 与 build 同口径：仅 UI 可见的消息不计入上下文预算。
+    let visible: Vec<Message> = messages
+      .iter()
+      .filter(|message| message.visible_to_model())
+      .cloned()
+      .collect();
     ra_agent::session::CompactionStats {
-      total_tokens: ra_core::message::estimate_context_tokens(messages),
+      total_tokens: ra_core::message::estimate_context_tokens(&visible),
       compressed_tokens: 0,
       current_tokens: 0,
     }
@@ -305,7 +323,10 @@ mod tests {
   };
   use ra_core::{
     error::RiboError,
-    message::{AssistantMessage, Content, TextContent},
+    message::{
+      AssistantMessage, Content, MessageVisibility, TextContent, UserContent,
+      UserMessage,
+    },
   };
   use ra_provider::{
     adapters::mock::{MockProvider, MockStep},
@@ -811,6 +832,58 @@ mod tests {
       }
       _ => panic!("expected Text content"),
     }
+  }
+
+  /// 构造一条仅 UI 可见的用户消息（不进入模型上下文）。
+  fn ui_only_message(text: &str) -> Message {
+    Message::User(UserMessage {
+      content: UserContent::Text(text.to_string()),
+      timestamp: 0,
+      visibility: Some(MessageVisibility::UiOnly),
+    })
+  }
+
+  /// UI-only 消息在 build 时被过滤：既不进 ctx.messages，也不触发记忆检索。
+  #[tokio::test]
+  async fn ui_only_messages_filtered_from_model_context() {
+    let session = Session::new("s1");
+    session.append_messages(&[
+      user_text_message("visible history"),
+      ui_only_message("ui hint"),
+    ]);
+
+    let provider = HarnessContext::passthrough("system");
+    let ctx = provider
+      .build(&session, vec![ui_only_message("ui input")])
+      .await
+      .unwrap();
+
+    assert_eq!(ctx.messages.len(), 1, "仅普通历史应进入上下文");
+    match &ctx.messages[0] {
+      Message::User(user) => {
+        assert_eq!(user.content, UserContent::Text("visible history".into()));
+      }
+      _ => panic!("expected visible user message"),
+    }
+  }
+
+  /// 冷启动统计排除 UI-only 消息：总量只算对模型可见的部分。
+  #[test]
+  fn cold_start_stats_exclude_ui_only_messages() {
+    use crate::session_provider::SessionStatsEstimator;
+
+    let provider = HarnessContext::passthrough("system prompt text");
+    let messages = vec![
+      user_text_message("hello"),
+      ui_only_message("ui only, long long long text"),
+    ];
+    let stats = provider.estimate_stats(&messages);
+
+    assert_eq!(
+      stats.total_tokens,
+      ra_core::message::estimate_context_tokens(&messages[..1]),
+      "UI-only 消息不应计入总量"
+    );
   }
 
   /// 纯空白 query（截断后为空）→ 短路，不注入。

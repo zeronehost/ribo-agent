@@ -228,6 +228,7 @@ mod tests {
   /// 构造一条用户文本消息（固定时间戳便于整体相等断言）。
   fn user_msg(text: &str) -> Message {
     Message::User(ra_core::message::UserMessage {
+      visibility: None,
       content: UserContent::Text(text.to_string()),
       timestamp: 1_000,
     })

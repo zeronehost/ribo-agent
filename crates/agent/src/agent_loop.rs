@@ -1204,6 +1204,7 @@ async fn fail_tool_calls_from_truncation(
       })
       .await;
     messages.push(ToolResultMessage {
+      visibility: None,
       tool_call_id: call.id.clone(),
       tool_name: call.name.clone(),
       is_error: true,
@@ -1224,6 +1225,7 @@ async fn fail_tool_calls_from_truncation(
 fn fold_tool_result(item: &FinalizedToolCall) -> ToolResultMessage {
   match &item.result {
     Ok(result) => ToolResultMessage {
+      visibility: None,
       tool_call_id: item.tool_call_id.clone(),
       tool_name: item.tool_name.clone(),
       is_error: false,
@@ -1252,6 +1254,7 @@ fn fold_tool_error(
   err: &RiboError,
 ) -> ToolResultMessage {
   ToolResultMessage {
+    visibility: None,
     tool_call_id: tool_call_id.to_string(),
     tool_name: tool_name.to_string(),
     is_error: true,

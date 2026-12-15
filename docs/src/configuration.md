@@ -422,6 +422,13 @@ HTTP 服务模式的绑定地址与 token 映射。只在 `ribo serve` 下生效
 
 每个 token 映射一个用户标识。请求必须在 `Authorization: Bearer <token>` 里带一个完全匹配的 token；token 为空表时服务拒绝启动。token 映射决定会话命名空间：`{用户}/{请求键}`，不同用户的同名键互不可见。详见[HTTP 服务模式](./server.md)。
 
+### server.cancel_on_disconnect
+
+- 类型：`bool`
+- 默认值：`true`
+
+SSE 客户端断开时是否取消进行中的回合（仅 `?stream=1` 的单次运行）。默认断开即取消，已产出消息照常落盘；置 `false` 后回合跑完为止，适合「发起后关连接、稍后读历史」的用法。语义细节见[HTTP 服务模式](./server.md)的「断开语义」。
+
 ## tools 层
 
 ### tools.builtin_enabled

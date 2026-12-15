@@ -115,7 +115,7 @@ fn build_config() -> ServerConfig {
     ("token-a".to_string(), "alice".to_string()),
     ("token-b".to_string(), "bob".to_string()),
   ]);
-  ServerConfig::new("127.0.0.1:0".parse().unwrap(), tokens)
+  ServerConfig::new("127.0.0.1:0".parse().unwrap(), tokens, true)
     .expect("服务配置构造成功")
 }
 

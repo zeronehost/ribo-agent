@@ -192,6 +192,7 @@ mod tests {
   /// 构造一条带「敏感」标记文本的用户消息（脱敏断言样本）。
   fn sample_user_message() -> Message {
     Message::from(UserMessage {
+      visibility: None,
       content: UserContent::Text("secret-user-payload".to_string()),
       timestamp: 42,
     })
@@ -214,6 +215,7 @@ mod tests {
   /// 构造一条带「敏感」标记结果的工具结果消息样本。
   fn sample_tool_result() -> ToolResultMessage {
     ToolResultMessage {
+      visibility: None,
       tool_call_id: "c1".to_string(),
       tool_name: "echo".to_string(),
       is_error: false,

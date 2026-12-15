@@ -1,0 +1,4 @@
+# 仓库行尾统一为 LF（与 rustfmt.toml 的 newline_style = "Unix" 一致）。
+# git 以 LF 存储（core.autocrlf=input），检出时也保持 LF，
+# 避免 cargo fmt 重写行尾造成大面积伪改动。
+*.rs text eol=lf

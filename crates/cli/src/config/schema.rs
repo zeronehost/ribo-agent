@@ -38,6 +38,9 @@ pub struct ServerSchema {
   pub bind: String,
   /// token → 用户标识；空表时 `serve` 拒绝启动。
   pub tokens: HashMap<String, String>,
+  /// SSE 客户端断开时是否取消进行中的回合（默认 `true`）。
+  /// 置 `false` 后回合跑完为止，适合「发起后关连接、稍后读历史」。
+  pub cancel_on_disconnect: bool,
 }
 
 impl Default for ServerSchema {
@@ -45,6 +48,7 @@ impl Default for ServerSchema {
     Self {
       bind: "127.0.0.1:8080".to_string(),
       tokens: HashMap::new(),
+      cancel_on_disconnect: true,
     }
   }
 }

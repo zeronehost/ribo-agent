@@ -237,6 +237,7 @@ pub(crate) async fn probe_default_model(
   let context = Context {
     system_prompt: Vec::new(),
     message: vec![Message::User(UserMessage {
+      visibility: None,
       content: UserContent::Text("ping".to_string()),
       timestamp: ra_core::utils::time::now_ms(),
     })],

@@ -14,12 +14,14 @@ Ribo Agent 以 `ribo` / `ribo-tui` 两个二进制提供命令行与全屏终端
 ## 特性
 
 - **双交互界面**：`ribo` 是流式渲染的 REPL 命令行，`ribo-tui` 是全屏 TUI（左侧状态侧栏 + 右侧对话 / 加载 / 输入三区 + 帮助浮层）；工具调用内联在对话流，终端宽度 < 60 时隐藏侧栏。
-- **多模型与多提供方**：内置 `openai-chat`、`openai-responses`、`anthropic` 三种适配器与 `mock` 模拟器，支持跨提供方降级链。
-- **工具调用**：内置 9 个工具（echo、计算器、当前时间、文件系统六件套），文件系统工具带沙箱根限制。
+- **多模型与多提供方**：内置 `openai-chat`、`openai-responses`、`anthropic` 三种适配器与 `mock` 模拟器，支持跨提供方降级链；可在会话内临时切换模型（重启回落默认），并注册自定义 API provider。
+- **工具调用**：内置 9 个工具（echo、计算器、当前时间、文件系统六件套），文件系统工具带沙箱根限制；配置技能索引时附加 `skill_read`。工具执行前后可挂决策钩子，支持高危操作的人工审批（批准 / 拒绝 / 改参放行）。
 - **网关韧性**：请求重试（指数退避 + 抖动）、首 token 超时、跨提供方降级、熔断与准入控制。
-- **会话与上下文**：会话持久化、可配置的上下文压缩（摘要 / 滑窗）、系统提示与环境注入。
-- **技能系统**：从扫描根加载 `SKILL.md` 技能，加载诊断不致命。
-- **分层配置**：provider（通道 + 多模型）/ routing（默认二元组 + 降级规则）/ retry / compression / session / tools / harness / global 等层相互独立，未配置时按层降级或回退 Mock；另有 Project / Global 两级信任域与两档信任（文档默认信任、代码须显式授权），项目外数据经全局 `[fs.mounts]` 只读挂载。
+- **会话与上下文**：会话持久化、可配置的上下文压缩（摘要 / 滑窗）、系统提示与环境注入；支持命名快照、回滚到历史节点并保留旧分支，以及按会话 / 模型 / 工具聚合用量与预算熔断。
+- **技能系统**：从扫描根加载 `SKILL.md` 技能，技能清单进系统提示、正文按需读取，加载诊断不致命。
+- **分层配置**：provider（通道 + 多模型）/ routing（默认二元组 + 降级规则）/ retry / compression / session / tools / harness / global / budget / approval / server 等层相互独立，未配置时按层降级或回退 Mock；另有 Project / Global 两级信任域与两档信任（文档默认信任、代码须显式授权），项目外数据经全局 `[fs.mounts]` 只读挂载。
+- **程序化接入**：`ribo serve` 把会话暴露为 HTTP 服务（Bearer 鉴权、多用户隔离、SSE 事件流、OpenAPI 文档）；另有 `print` / `json` / `rpc` 三种无头模式，供外部程序通过 stdout / stdin 驱动。
+- **安全与留痕**：独立的 append-only 审计日志（不受日志配置关闭），一次性 / 限时 / 会话级工具授权，以及插件 WASM 沙箱与 Ed25519 签名校验。
 
 ---
 
@@ -32,10 +34,13 @@ Ribo Agent 以 `ribo` / `ribo-tui` 两个二进制提供命令行与全屏终端
 | `ra-tools` | `AgentTool` 声明、注册表、Schema 校验、熔断编排与内置工具。 |
 | `ra-agent` | 事件驱动的 agent loop、会话、abort / queue。 |
 | `ra-harness` | 会话容器：持久化、上下文压缩、系统提示与技能加载。 |
-| `ra-cli` | 命令行交互层：REPL、流式渲染与分层配置（二进制 `ribo`）。 |
+| `ra-plugins` | WASM 插件宿主与组件运行时（ACL 沙箱、签名校验、事件门禁）。 |
+| `ra-plug-pdk` / `ra-plug-pdk-macro` | 插件作者用的组件 PDK 与过程宏。 |
+| `ra-cli` | 命令行交互层：REPL、一次性子命令与分层配置（二进制 `ribo`）。 |
 | `ra-tui` | 终端 TUI：五区全屏交互（二进制 `ribo-tui`）。 |
+| `ra-server` | HTTP 服务层：会话维护端点、SSE 事件流、审批路由与 OpenAPI 规格。 |
 
-工作空间在 `Cargo.toml` 以 `resolver = "3"` 组织，`crates/*` 与 `internals/git-hook` 为成员。
+工作空间在 `Cargo.toml` 以 `resolver = "3"` 组织，`crates/*`、`examples/*` 与 `internals/git-hook` 为成员。
 
 ---
 
@@ -82,7 +87,7 @@ cargo run -p ra-tui        # 全屏终端 TUI
 | `--global-dir <PATH>` | 覆盖全局域目录（默认平台配置目录 + `/ribo`）。 |
 | `--allow-duplicate-plugin-id` | 允许跨源重复的 plugin_id（首声明胜出）；默认拒绝并启动致命。 |
 
-一次性子命令（`auth` / `trust` / `config` / `plugins list`）见下方「一次性子命令」小节。
+`ribo` 另有服务模式（`serve`）、无头模式（`print` / `json` / `rpc`）与多条一次性子命令，见下方「服务与无头模式」及「一次性子命令」小节。
 
 ---
 
@@ -98,6 +103,15 @@ cargo run -p ra-tui        # 全屏终端 TUI
 | `/sessions [name]` | — | CLI + TUI | 无参列出会话键（→ 标记当前）；带参切换或新建会话。 |
 | `/status` | — | 仅 CLI | 状态摘要（会话 / 模式 / 在途 / token / 上下文三态 / 告警数）；TUI 侧栏常驻。 |
 | `/history [n]` | — | 仅 CLI | 显示最近 `n` 条历史记录，默认固定 10；TUI 对话区即完整历史。 |
+| `/snapshot <name>` | — | 仅 CLI | 给当前会话末尾打命名快照。 |
+| `/snapshots` | — | 仅 CLI | 列出命名快照。 |
+| `/rollback <name\|node-id>` | — | 仅 CLI | 回滚到快照或节点，旧分支保留。 |
+| `/model [provider/]model` | — | 仅 CLI | 无参查看当前生效模型；带参临时切换，重启回落默认。 |
+| `/usage` | — | 仅 CLI | 会话用量聚合（总量 / 模型 / 工具）。 |
+| `/approve [note]` | — | CLI + TUI | 批准待审批请求。 |
+| `/deny [note]` | — | CLI + TUI | 拒绝待审批请求。 |
+| `/approve-edit <json>` | — | CLI + TUI | 以改后参数批准（完整参数 JSON）。 |
+| `/approve-session [note]` | — | CLI + TUI | 批准并生成本会话范围内的授权。 |
 | `/exit` | `/quit` | CLI + TUI | 退出。 |
 
 ---
@@ -195,12 +209,36 @@ ribo auth logout <provider>                  # 删除凭证
 ribo trust add <path> [--note NOTE]          # 授予项目代码信任
 ribo trust remove <path>                     # 撤销代码信任
 ribo trust list                              # 列出信任记录
+ribo grants add <tool> [--scope oneshot|ttl] [--ttl-secs N] [--session KEY] [--note NOTE]
+                                             # 添加工具授权（默认 oneshot，命中一次失效）
+ribo grants list                             # 列出授权
+ribo grants revoke <id>                      # 撤销授权
 ribo config --show-origin                    # 显示每个配置字段的来源域
 ribo config --explain                        # 同上（含冲突解释）
 ribo plugins list                            # 列出插件条目（含只读挂载点）
+ribo doctor [--live]                         # 健康自检；--live 加一次真实连通探测
+ribo replay --session <KEY> [--run RUN_ID] [--leaf NODE_ID] [--json] [--show-compaction] [--no-pause]
+                                             # 只读回放历史 run，不写盘、不调用模型
 ```
 
-凭证与信任文件在首次使用时自动创建，无需手动迁移。
+凭证与信任文件在首次使用时自动创建，无需手动迁移。审计记录写在全局域 `audit/audit-YYYYMMDD.jsonl`，不受日志配置影响；授权记录写在独立的 `grants.toml`。
+
+---
+
+## 服务与无头模式
+
+除 REPL / TUI 外，`ribo` 可作为长驻服务或被外部程序按进程调用：
+
+```bash
+ribo serve [--bind ADDR]                     # HTTP 服务，地址默认取 [server].bind
+ribo print "<prompt>" [--session KEY]        # 单次运行，stdout 只输出最终助手文本
+ribo json "<prompt>" [--session KEY]         # 单次运行，stdout 输出 NDJSON 事件流
+ribo rpc [--session KEY]                     # 从 stdin 逐行读 NDJSON 命令，逐行回响应与事件
+```
+
+`serve` 用 `Authorization: Bearer <token>` 鉴权（token 在 `[server].tokens` 映射到用户标识，未配置则拒绝启动），每个用户按 `{用户}/{key}` 隔离会话，跨用户访问返回 404。端点覆盖会话列表、消息收发与转录、事件订阅（SSE）、停止、切模型、快照 / 回滚、用量、steer 与审批决策；`GET /api-docs/openapi.json` 给出 OpenAPI 3.1 规格，`GET /docs` 是 API 参考页。详见[HTTP 服务模式](docs/src/server.md)。
+
+无头模式的 stdout 是程序可消费的协议通道，日志只写文件。`rpc` 支持 `prompt` / `abort` / `list_sessions` / `status` / `set_model` 与审批决策命令，请求与响应靠客户端 `id` 配对。审批在 `print` / `json` 下按 fail-closed 处理（无人工通道即拒绝）。详见[命令行参数与子命令](docs/src/cli.md)。
 
 ---
 

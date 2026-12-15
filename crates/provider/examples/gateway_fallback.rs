@@ -179,6 +179,7 @@ async fn consume(mut stream: ObservedStream, tag: &str) {
 fn query_context() -> Context {
   Context {
     message: vec![Message::User(UserMessage {
+      visibility: None,
       content: UserContent::Text(
         "用一句话介绍 Rust 的所有权机制。".to_string(),
       ),
@@ -506,6 +507,7 @@ async fn run_real(cfg: RealConfig) {
   // 构造上下文并发起请求
   let ctx = Context {
     message: vec![Message::User(UserMessage {
+      visibility: None,
       content: UserContent::Text(
         "用一句话介绍 Rust 的所有权机制。".to_string(),
       ),

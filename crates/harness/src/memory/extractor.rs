@@ -178,6 +178,7 @@ mod tests {
   #[test]
   fn blocks_content_is_joined() {
     let message = Message::User(UserMessage {
+      visibility: None,
       content: UserContent::Blocks(vec![Content::Text(
         ra_core::message::TextContent {
           content: "记住带伞".to_string(),

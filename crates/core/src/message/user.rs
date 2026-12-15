@@ -1,6 +1,6 @@
 //! 用户侧消息模型。
 
-use super::content::Content;
+use super::{content::Content, visibility::MessageVisibility};
 
 /// 用户（或本地调用方）发出的消息。
 ///
@@ -16,13 +16,15 @@ use super::content::Content;
 /// let msg = UserMessage {
 ///   content: UserContent::Text("hello".to_string()),
 ///   timestamp: 0,
+///   visibility: None,
 /// };
 ///
 /// // 从提供方/存储层的 JSON 中反序列化，结果与直接构造一致
 /// let restored: UserMessage =
 ///   serde_json::from_value(serde_json::json!({
 ///     "content": "hello",
-///     "timestamp": 0
+///     "timestamp": 0,
+///     "visibility": null
 ///   }))
 ///   .unwrap();
 /// assert_eq!(restored, msg);
@@ -34,6 +36,9 @@ pub struct UserMessage {
   pub content: UserContent,
   /// 消息产生时间，Unix 毫秒时间戳。
   pub timestamp: i64,
+  /// 上下文可见性；缺省对模型可见，为 `None` 时不参与序列化。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub visibility: Option<MessageVisibility>,
 }
 
 /// 用户消息的两种内容形态。

@@ -50,6 +50,7 @@ fn real_model(provider: &str, id: &str, base_url: String) -> Model {
 /// 构造最小用户消息。
 fn user_prompt(text: &str) -> Message {
   Message::User(UserMessage {
+    visibility: None,
     content: UserContent::Text(text.to_string()),
     timestamp: 0,
   })

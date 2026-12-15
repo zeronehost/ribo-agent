@@ -1,6 +1,6 @@
 //! 模型（助手）侧的消息与停止原因模型。
 
-use super::{content::Content, usage::Usage};
+use super::{content::Content, usage::Usage, visibility::MessageVisibility};
 
 /// 模型返回的一条助手消息。
 ///
@@ -51,6 +51,9 @@ pub struct AssistantMessage {
   /// [`stop_reason`](Self::stop_reason) 为准。
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub end_turn: Option<bool>,
+  /// 上下文可见性；缺省对模型可见，为 `None` 时不参与序列化。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub visibility: Option<MessageVisibility>,
 }
 
 impl AssistantMessage {
@@ -92,6 +95,7 @@ impl AssistantMessage {
       error_message: None,
       raw_stop_reason: None,
       end_turn: None,
+      visibility: None,
     }
   }
 
@@ -143,6 +147,7 @@ impl AssistantMessage {
       error_message: Some(error_message.into()),
       raw_stop_reason: None,
       end_turn: None,
+      visibility: None,
     }
   }
 }

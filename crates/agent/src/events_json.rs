@@ -107,6 +107,7 @@ mod tests {
 
   fn user_message() -> Message {
     Message::from(UserMessage {
+      visibility: None,
       content: UserContent::Text("hi".to_string()),
       timestamp: 42,
     })

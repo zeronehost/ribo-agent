@@ -196,6 +196,7 @@ impl ContextProvider for PassthroughContextProvider {
 /// ```
 pub fn user_text_message(text: impl Into<String>) -> Message {
   Message::from(UserMessage {
+    visibility: None,
     content: UserContent::Text(text.into()),
     timestamp: now_ms(),
   })

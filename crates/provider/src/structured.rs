@@ -78,6 +78,7 @@ pub struct StructuredOutput {
 /// };
 /// let context = Context {
 ///   message: vec![Message::User(UserMessage {
+///     visibility: None,
 ///     content: UserContent::Text("给我一个执行计划".to_string()),
 ///     timestamp: 0,
 ///   })],
@@ -166,6 +167,7 @@ pub async fn structured_call(
         // 修复提示只含失败点描述，不含模型原文；追加到本次请求的
         // 临时上下文，不改动调用方的会话历史。
         ctx.message.push(Message::User(UserMessage {
+          visibility: None,
           content: UserContent::Text(repair_prompt(&summary)),
           timestamp: now_ms(),
         }));
@@ -355,6 +357,7 @@ mod tests {
   ) -> MockStep {
     MockStep::Complete(Arc::new(move |ctx: &Context| {
       let msg = AssistantMessage {
+        visibility: None,
         content: vec![Content::Text(TextContent {
           content: text(ctx),
           signature: None,

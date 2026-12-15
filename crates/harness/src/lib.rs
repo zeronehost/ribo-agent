@@ -332,6 +332,7 @@ impl Harness {
        </model-switched>"
     );
     let label = Message::User(UserMessage {
+      visibility: None,
       content: UserContent::Text(body),
       timestamp: now_ms(),
     });
@@ -854,6 +855,7 @@ impl Harness {
        </branch-summary>"
     );
     let summary_message = Message::User(UserMessage {
+      visibility: None,
       content: UserContent::Text(body),
       timestamp: now_ms(),
     });

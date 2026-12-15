@@ -77,6 +77,21 @@ ribo serve --bind 127.0.0.1:9000    # 命令行覆盖
 
 单次运行流（`?stream=1`）在 `agent_end` 后关闭。会话级订阅持续保持，靠 keep-alive 帧维持连接。
 
+单次运行以错误收敛时（未见终态事件回合即失败，或运行任务自身崩溃），流关闭前补发一条 `run_error` 帧，失败路径不会静默关流：
+
+```json
+{"type":"run_error","code":"agent.max_iterations","message":"iteration limit exceeded: 150 > 150"}
+```
+
+## 断开语义
+
+`[server] cancel_on_disconnect`（默认 `true`）控制客户端断开后进行中回合的去留：
+
+- `true`：断开即取消。服务端在感知连接中断后调用与会话内 `/stop` 相同的取消路径，回合以 `Aborted` 收敛、已产出消息照常落盘，无人观看时不再消耗 token。适合交互式客户端——关页面即停。
+- `false`：回合跑完为止，结果在会话历史里，稍后可读。适合「发起后关连接、稍后取结果」的用法。
+
+断开检测依赖服务端向已断开的连接写帧失败（真实 LLM 的增量流几乎每帧都写，检测是即时的）；连续静默的回合最迟在 keep-alive 帧（15s）时感知。取消语义与显式 `POST /stop` 一致；断开取消不影响审批挂起（见「人工审批」）。
+
 ## 人工审批
 
 `ribo serve` 装配 HTTP 审批通道：风险策略命中 `ask` 时，工具调用挂起等待人工决策，`approval_request` 投影帧经该会话的 SSE 流广播（`event` 与 `data.type` 均为 `approval_request`）：
@@ -85,7 +100,7 @@ ribo serve --bind 127.0.0.1:9000    # 命令行覆盖
 {"type":"approval_request","request_id":"req-1799999999999-1","tool":"fs.write","call_id":"call_1","args_display":"{\"path\": \"/etc/hosts\"}","suggested_edit":null,"reason":"系统目录写入需人工确认"}
 ```
 
-挂起期回合继续等待：SSE 断连不取消审批（重连后可重新订阅，但已广播的帧不会重放）；等待超时（`[approval].timeout_secs`，默认 120s）fail-closed 拒绝；挂起期间 `POST /stop` 以取消语义收敛。
+挂起期回合继续等待：等待超时（`[approval].timeout_secs`，默认 120s）fail-closed 拒绝；挂起期间 `POST /stop` 以取消语义收敛。断连行为随 `[server] cancel_on_disconnect`：默认断开即取消回合，挂起中的审批请求随之终结（重连后可重新订阅，但已广播的帧不会重放）；置 `false` 时断连不取消回合，审批继续等待决策。
 
 决策走 `POST /v1/sessions/{key}/approvals/{request_id}`，body 字段：
 
