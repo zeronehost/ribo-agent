@@ -378,7 +378,7 @@ checkpoint 兜底写盘的轮次阈值，按本回合自上次快照以来经过
 - 类型：`[[approval.rules]]` 数组
 - 默认值：空
 
-风险策略规则，按声明顺序求值、首条命中生效。装配层据此注入钩子链尾策略（在授权钩子与用户钩子之后评估）：命中 `allow` 直接放行、`deny` 拒绝执行、`ask` 转人工审批、`ask_with_edit` 转审批并附改参建议。授权（grants）命中后仍会过本策略——授权只降默认审批要求，不越过显式规则。
+风险策略规则，按声明顺序求值、首条命中生效。装配期编译为钩子链尾策略注入 manager（在授权钩子与用户钩子之后评估）：命中 `allow` 直接放行、`deny` 拒绝执行、`ask` 转人工审批、`ask_with_edit` 转审批并附改参建议。授权（grants）命中后仍会过本策略——授权只降默认审批要求，不越过显式规则。`action` 值不在四类之内时启动报错 `config.approval_invalid`。
 
 单条规则字段：
 
@@ -387,7 +387,7 @@ checkpoint 兜底写盘的轮次阈值，按本回合自上次快照以来经过
 | `tool` | string | 必填，工具名精确匹配 |
 | `params` | map<string, string> | 参数谓词：顶层键 → 值模式，`*` 全段 / `前缀*` 前缀 / 精确；缺省不比对参数 |
 | `action` | string | 必填：`allow` / `deny` / `ask` / `ask_with_edit` |
-| `edit_suggestion` | map<string, string>? | 改参预填建议（仅 `ask_with_edit` 有意义；缺省时该动作退化为 `ask`，装配层输出警告） |
+| `edit_suggestion` | map<string, string>? | 改参预填建议（仅 `ask` 系动作有意义；缺省时无建议，审批卡片不预填） |
 | `note` | string? | 策略说明（deny 理由与审批卡片展示） |
 
 ```toml
@@ -395,17 +395,19 @@ checkpoint 兜底写盘的轮次阈值，按本回合自上次快照以来经过
 timeout_secs = 60
 
 [[approval.rules]]
-tool = "fs.write"
+tool = "write"
 params = { path = "/etc/*" }
 action = "ask_with_edit"
 edit_suggestion = { path = "/tmp/out" }
 note = "系统目录写入需人工确认"
 
 [[approval.rules]]
-tool = "fs.rm"
+tool = "edit"
 action = "deny"
-note = "删除操作一律拒绝"
+note = "编辑操作一律拒绝"
 ```
+
+> `tool` 为工具注册名的精确匹配。内置工具注册为裸名（`write` / `edit` / `ls` / `glob` / `grep` / `read` / `echo` / `calculator` / `current_time` / `skill_read`），没有 `fs.` 前缀；`tool` 写成不存在的名字不会报错，规则只是永不命中（调用静默放行）。内置工具中会修改文件系统的只有 `write`（新建/覆盖写入）与 `edit`（编辑）。
 
 ## server 层
 

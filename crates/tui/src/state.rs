@@ -26,6 +26,9 @@ pub struct AppState {
   pub help_open: bool,
   /// 通用浮层正文（`/skills` `/sessions` `/history` `/status` 输出）。
   pub overlay_text: Option<String>,
+  /// 通用浮层（含审批卡片）的垂直滚动偏移（视觉行数）；
+  /// 新浮层 / 新审批请求到达时归零，渲染时按实际折行行数 clamp。
+  pub overlay_scroll: u16,
   /// 当前展示的待审批请求（`None` = 无挂起；非空时审批浮层接管按键）。
   pub pending_approval: Option<Box<ra_tools::approval::ApprovalRequest>>,
   /// 审批改参编辑态：浮层收起、编辑器可输入 `/approve-edit <json>`；
@@ -77,6 +80,7 @@ impl AppState {
       editor: RefCell::new(TextArea::new(vec![String::new()])),
       help_open: false,
       overlay_text: None,
+      overlay_scroll: 0,
       pending_approval: None,
       approval_editing: false,
       turn: TurnState::Idle,

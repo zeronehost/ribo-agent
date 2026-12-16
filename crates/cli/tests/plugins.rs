@@ -29,6 +29,7 @@ fn outcome_with(root: &Path, plugins: PluginsSchema) -> LoadOutcome {
       ..Default::default()
     },
     memory: Default::default(),
+    approval: Default::default(),
     server: Default::default(),
     mode: ConfigMode::Mock,
     warnings: Vec::new(),

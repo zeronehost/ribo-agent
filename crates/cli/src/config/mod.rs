@@ -19,10 +19,11 @@ use self::code_trust::CodeTrustContext;
 pub use origin::{ConfigOrigin, ConfigOrigins};
 use schema::ProviderWithOrigin;
 pub use schema::{
-  BudgetSchema, CompressionSchema, FsMountsSchema, GlobalSchema,
-  HarnessLayerSchema, MemorySchema, PluginAclSchema, PluginEntrySchema,
-  PluginVerifySchema, PluginsSchema, ProviderEntry, ProviderSchema,
-  RetrySchema, RoutingSchema, ServerSchema, SessionSchema, ToolsSchema,
+  ApprovalSchema, BudgetSchema, CompressionSchema, FsMountsSchema,
+  GlobalSchema, HarnessLayerSchema, MemorySchema, PluginAclSchema,
+  PluginEntrySchema, PluginVerifySchema, PluginsSchema, ProviderEntry,
+  ProviderSchema, RetrySchema, RoutingSchema, ServerSchema, SessionSchema,
+  ToolsSchema,
 };
 
 use self::credentials::AuthConfig;
@@ -154,6 +155,8 @@ pub struct LoadOutcome {
   pub harness: HarnessLayerSchema,
   /// memory 层：长期记忆（默认关闭）。
   pub memory: MemorySchema,
+  /// approval 层：人工审批（HITL）风险策略规则（缺省无规则 = 不干预）。
+  pub approval: ApprovalSchema,
   /// server 层：HTTP 服务模式的绑定地址与 token 映射。
   pub server: ServerSchema,
   /// 运行模式。
@@ -686,6 +689,8 @@ impl LoadOutcome {
       load_layer(table.as_ref(), "harness", &mut warnings);
     let memory: MemorySchema =
       load_layer(table.as_ref(), "memory", &mut warnings);
+    let approval: ApprovalSchema =
+      load_layer(table.as_ref(), "approval", &mut warnings);
     let server: ServerSchema =
       load_layer(table.as_ref(), "server", &mut warnings);
     if let Some(dir) = cli_root {
@@ -715,6 +720,7 @@ impl LoadOutcome {
       plugins,
       harness,
       memory,
+      approval,
       server,
       mode: ConfigMode::Real,
       warnings,

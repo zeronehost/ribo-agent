@@ -286,9 +286,10 @@ async fn assemble_full_agent_loop_invokes_plugin_tool() {
     },
     harness: HarnessLayerSchema {
       root: root.clone(),
-      ..HarnessLayerSchema::default()
+      ..Default::default()
     },
     memory: Default::default(),
+    approval: Default::default(),
     server: Default::default(),
     mode: ConfigMode::Mock,
     warnings: Vec::new(),
