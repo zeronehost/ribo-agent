@@ -17,7 +17,8 @@ use crate::{
 /// echo 工具：把输入文本原样回显。
 ///
 /// 主要用于端到端联调时验证工具调用链路（注册 → 校验 → 执行 → 回灌）
-/// 是否通畅。
+/// 是否通畅。**仅限开发环境**：注册入口带 `#[cfg(debug_assertions)]`，
+/// 只在 debug 构建可用，release 构建中不存在该工具。
 pub struct EchoTool {
   /// 构造期固化的工具声明。
   schema: ToolSchema,

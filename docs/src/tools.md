@@ -2,12 +2,12 @@
 
 ## 内置工具
 
-`[tools] builtin_enabled = true`（默认）时注册以下 9 个工具：
+`[tools] builtin_enabled = true`（默认）时注册以下 13 个工具。其中 `echo` 仅在开发环境（`#[cfg(debug_assertions)]`，即 debug 构建）注册，用于工具调用链路自检；发布构建（release）中不存在该工具，模型无法调用。
 
 | 工具 | 用途 |
 | :--- | :--- |
 | `calculator` | 表达式计算 |
-| `echo` | 回显输入（调试用） |
+| `echo` | 回显输入；**仅限开发环境**（debug 构建），发布构建不注册 |
 | `current_time` | 获取当前时间 |
 | `read` | 按行窗口读取 UTF-8 文本文件（支持 offset / limit 分页） |
 | `write` | 写入文件（覆盖语义，`create_dirs` 控制是否创建父目录） |
@@ -15,7 +15,31 @@
 | `ls` | 列出目录 |
 | `glob` | 模式匹配文件 |
 | `grep` | 内容搜索 |
+| `mkdir` | 创建目录（含缺失父目录，幂等） |
+| `rm` | 删除文件 / 目录（目录须显式 `recursive=true`） |
+| `move` | 移动 / 重命名（同沙箱内，目标存在须 `overwrite=true`） |
+| `copy` | 复制文件 / 目录树（同沙箱内，不跟随符号链接） |
 | `skill_read` | 按名读取技能正文（技能描述懒加载） |
+
+### 文件生命周期工具（mkdir / rm / move / copy）
+
+四个新工具补齐 fs 工具族的生命周期管理缺口（此前只能写 / 改，不能建目录 / 删除 / 移动 / 复制）。共同约束：
+
+- **同沙箱域**：源与目标都走 `resolve_for_write`——只读挂载域一律拒绝，路径越界与 `.ribo` 内部子树照旧拦截；跨域移动 / 复制不支持。
+- **根保护**：工作区根与具名挂载根不可作为操作目标（`rm "."`、`move "x" "."` 等一律拒绝），防止一次调用抹掉整个沙箱。
+- **自嵌套保护**：`move` / `copy` 的目标不得是源本身或其子目录（`path.invalid`），杜绝目录无限递归。
+- **显式确认**：`rm` 删目录必须 `recursive=true`；`move` / `copy` 目标已存在须 `overwrite=true`（且不允许用文件覆盖目录）。
+- **符号链接**：`copy` 递归不跟随符号链接（遇链接报错）；`rm` / `move` 用 `symlink_metadata` 按链接自身操作，不跟随。
+- **上限**：`copy` 递归深度 ≤ 10、单次条目 ≤ 500，超限报 `tool.exec_failed`（防超大目录拖垮回合）。
+
+参数速查：
+
+| 工具 | 必填字段 | 可选字段 |
+| :--- | :--- | :--- |
+| `mkdir` | `path` | — |
+| `rm` | `path` | `recursive`（默认 false） |
+| `move` | `source` / `destination` | `overwrite`（默认 false） |
+| `copy` | `source` / `destination` | `overwrite`（默认 false，仅文件源） |
 
 ### skill_read
 
@@ -42,7 +66,7 @@
 
 ## 文件系统沙箱
 
-fs 六件套（read / write / edit / ls / glob / grep）共用一个沙箱根：
+fs 工具族（read / write / edit / ls / glob / grep / mkdir / rm / move / copy）共用一个沙箱根：
 
 - 主沙箱根 = `harness.root` 本身（v3 起 `tools.fs_root` 配置已移除，无独立子目录设置）；
 - 项目外数据通过全局 `settings.toml` 的 `[fs.mounts]` 只读挂载点暴露（见下文），项目配置无权声明挂载。

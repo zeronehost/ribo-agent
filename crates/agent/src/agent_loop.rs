@@ -191,7 +191,7 @@ pub async fn run_agent_loop(
     msgs.push(message.clone());
   }
 
-  // 规划阶段（第 27 项）：开关开启时在进入工具循环前先产出结构化计划。
+  // 规划阶段：开关开启时在进入工具循环前先产出结构化计划。
   // 计划与普通助手消息走同一 MessageStart / MessageEnd 事件对，UI 无需
   // 新增处理；追加进 msgs（收尾统一写回转录）与 context.messages（下一
   // 轮 LLM 请求自然包含）。取消经 Err 透传：与循环内取消同一出口，终止
@@ -3333,7 +3333,7 @@ mod tests {
     assert_eq!(report.outcome, LoopOutcome::Completed);
   }
 
-  // ===== 规划层集成测试（第 27 项，设计文档 58 号） =====
+  // ===== 规划层集成测试 =====
 
   /// 合法计划 JSON 文本（mock 文本步骤返回体）。
   const PLAN_JSON: &str =

@@ -212,7 +212,7 @@ pub struct LoopConfig {
   /// 拒绝；交互形态（REPL / TUI / RPC / HTTP）装配时注入，使工具执行
   /// 链能挂起等待人工决策。
   pub approval: Option<Arc<dyn ra_tools::approval::ApprovalChannel>>,
-  /// 回合前的显式规划开关（第 27 项）。默认关闭；开启后每个回合先
+  /// 回合前的显式规划开关。默认关闭；开启后每个回合先
   /// 按 schema 产出结构化计划再进工具循环，失败或超预算自动降级。
   pub planning: bool,
 }

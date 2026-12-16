@@ -407,7 +407,7 @@ action = "deny"
 note = "编辑操作一律拒绝"
 ```
 
-> `tool` 为工具注册名的精确匹配。内置工具注册为裸名（`write` / `edit` / `ls` / `glob` / `grep` / `read` / `echo` / `calculator` / `current_time` / `skill_read`），没有 `fs.` 前缀；`tool` 写成不存在的名字不会报错，规则只是永不命中（调用静默放行）。内置工具中会修改文件系统的只有 `write`（新建/覆盖写入）与 `edit`（编辑）。
+> `tool` 为工具注册名的精确匹配。内置工具注册为裸名（`write` / `edit` / `mkdir` / `rm` / `move` / `copy` / `ls` / `glob` / `grep` / `read` / `echo` / `calculator` / `current_time` / `skill_read`；其中 `echo` 仅在开发构建注册，发布构建没有该工具，对其配规则不会命中），没有 `fs.` 前缀；`tool` 写成不存在的名字不会报错，规则只是永不命中（调用静默放行）。内置工具中会修改文件系统的是 `write`（新建/覆盖写入）、`edit`（编辑）、`mkdir`（建目录）、`rm`（删除）、`move`（移动/重命名）与 `copy`（复制）——若要对全部文件修改强制人工确认，这六个名字都要配规则。
 
 ## server 层
 
@@ -461,7 +461,7 @@ SSE 客户端断开时是否取消进行中的回合（仅 `?stream=1` 的单次
 - 类型：`bool`
 - 默认值：`true`
 
-是否注册内置工具（fs / calculator / echo / current_time 等），见[内置工具与文件系统沙箱](./tools.md)。
+是否注册内置工具（fs / calculator / current_time 等；`echo` 仅开发构建注册），见[内置工具与文件系统沙箱](./tools.md)。
 
 ### tools.output.max_lines
 

@@ -1,14 +1,18 @@
-//! 文件系统工具族（read/write/edit/ls/glob/grep）的共享设施。
+//! 文件系统工具族（read/write/edit/ls/glob/grep + mkdir/rm/move/copy）的共享设施。
 //!
 //! [`FsRoot`] 提供以工作区根为基准的路径解析与越界防护；其余为
 //! 图片魔数探测与取消检查的公共辅助函数。
 
 mod constants;
+mod copy;
 mod edit;
 mod glob;
 mod grep;
 mod ls;
+mod mkdir;
+mod move_;
 mod read;
+mod rm;
 mod write;
 
 use std::{
@@ -28,8 +32,10 @@ use crate::{
 };
 
 pub use self::{
-  edit::create_edit_tool, glob::create_glob_tool, grep::create_grep_tool,
-  ls::create_ls_tool, read::create_read_tool, write::create_write_tool,
+  copy::create_copy_tool, edit::create_edit_tool, glob::create_glob_tool,
+  grep::create_grep_tool, ls::create_ls_tool, mkdir::create_mkdir_tool,
+  move_::create_move_tool, read::create_read_tool, rm::create_rm_tool,
+  write::create_write_tool,
 };
 
 /// 文件系统沙箱根：fs 工具族共用的路径解析基准。
@@ -120,6 +126,20 @@ impl FsRoot {
   pub fn is_read_only(&self) -> bool {
     self.read_only
   }
+
+  /// 判断解析后的路径是否为「根目标」：工作区根或任一具名挂载根。
+  ///
+  /// 破坏性工具（rm / move / copy）用它拒绝以根为目标——否则一次
+  /// `rm "."` 或 `move "sub" "."` 就能抹掉整个工作区。具名根同样
+  /// 禁止（即使其可写，删根会让挂载点失效）。
+  pub fn is_root_target(&self, path: &Path) -> bool {
+    path == self.root
+      || self
+        .named_roots
+        .values()
+        .any(|domain| path == domain.root.as_path())
+  }
+
   /// 解析用户路径：相对路径拼接到根目录下，绝对路径按原样保留；
   /// 随后逐段消除 `.` / `..`（`..` 弹空即越界），最终结果必须仍在
   /// 根目录内，杜绝符号路径逃逸。

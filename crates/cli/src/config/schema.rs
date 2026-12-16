@@ -353,7 +353,7 @@ pub struct SessionSchema {
   /// checkpoint 兜底写盘的轮次阈值；0 表示禁用该维度。
   /// 默认与 `CheckpointPolicy::DEFAULT_MAX_TURNS` 对齐。
   pub checkpoint_max_turns: usize,
-  /// 回合前的显式规划开关（第 27 项）；默认 `false`。
+  /// 回合前的显式规划开关；默认 `false`。
   /// 开启后每个回合先按固定 schema 产出结构化计划再进工具循环，
   /// 规划失败或预算剩余不足时自动降级为直接循环，会话不中断。
   /// 注意：开启后每个回合多一次 LLM 调用，适合多步骤长任务。
