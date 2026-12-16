@@ -9,14 +9,20 @@
 //! 三类消息统一收敛在 [`Message`] 枚举下，按 `role` 字段做内部标签序列化，
 //! 可在同一个 JSON 数组中混合传输与持久化。子模块中的类型通过 `pub use ...::*`
 //! 在本模块扁平再导出，使用方直接 `use ra_core::message::Message` 即可。
+//!
+//! 每条消息可携带可选的 [`MessageVisibility`]，标记仅 UI 可见、不进入模型
+//! 上下文。缺省为对模型可见，旧记录无该字段时行为不变。
 
 mod assistant;
 mod content;
 mod tool;
 mod usage;
 mod user;
+mod visibility;
 
-pub use self::{assistant::*, content::*, tool::*, usage::*, user::*};
+pub use self::{
+  assistant::*, content::*, tool::*, usage::*, user::*, visibility::*,
+};
 
 /// 对话中的一条消息，按发言角色区分具体类型。
 ///
@@ -86,6 +92,28 @@ impl From<AssistantMessage> for Message {
 impl From<ToolResultMessage> for Message {
   fn from(value: ToolResultMessage) -> Self {
     Message::ToolResult(value)
+  }
+}
+
+impl Message {
+  /// 返回本条的上下文可见性；`None` 表示缺省的「对模型可见」。
+  ///
+  /// 三类消息的可见性字段位置不同，本方法统一取值，供上下文装配层
+  /// 在不匹配具体变体的情况下过滤。
+  pub fn visibility(&self) -> Option<MessageVisibility> {
+    match self {
+      Message::User(user) => user.visibility,
+      Message::Assistant(assistant) => assistant.visibility,
+      Message::ToolResult(result) => result.visibility,
+    }
+  }
+
+  /// 本条是否应在构建模型请求时进入上下文。
+  ///
+  /// 仅标记为 [`MessageVisibility::UiOnly`] 的消息返回 `false`；缺省
+  ///（含旧会话记录反序列化出的 `None`）返回 `true`，保持既有行为。
+  pub fn visible_to_model(&self) -> bool {
+    self.visibility() != Some(MessageVisibility::UiOnly)
   }
 }
 
@@ -207,6 +235,7 @@ mod tests {
     let message = serde_json::from_value::<Message>(json)
       .expect("toolResult message should deserialize");
     let expected = Message::ToolResult(ToolResultMessage {
+      visibility: None,
       tool_call_id: "call_1".to_string(),
       tool_name: "search".to_string(),
       is_error: false,
@@ -224,6 +253,7 @@ mod tests {
   #[test]
   fn tool_result_empty_content_roundtrip_test() {
     let original = Message::ToolResult(ToolResultMessage {
+      visibility: None,
       tool_call_id: "call_1".to_string(),
       tool_name: "search".to_string(),
       is_error: false,
@@ -271,6 +301,7 @@ mod tests {
   #[test]
   fn user_role_roundtrip_test() {
     let original = Message::User(UserMessage {
+      visibility: None,
       content: UserContent::Text("hello".to_string()),
       timestamp: 1700000000000,
     });
@@ -308,6 +339,7 @@ mod tests {
   #[test]
   fn from_impls_map_to_expected_variants_test() {
     let user = UserMessage {
+      visibility: None,
       content: UserContent::Text("hi".to_string()),
       timestamp: 0,
     };
@@ -320,6 +352,7 @@ mod tests {
     );
 
     let tool = ToolResultMessage {
+      visibility: None,
       tool_call_id: "call_1".to_string(),
       tool_name: "search".to_string(),
       is_error: false,
@@ -330,6 +363,69 @@ mod tests {
       added_tool_names: Vec::new(),
     };
     assert_eq!(Message::from(tool.clone()), Message::ToolResult(tool));
+  }
+
+  // 场景：三类消息缺省 visibility=None，对模型可见。
+  // 预期：visible_to_model 全为 true，序列化不出现 visibility 字段（旧 wire 不变）。
+  #[test]
+  fn visibility_defaults_to_model_visible_and_omitted() {
+    let messages = vec![
+      Message::User(UserMessage {
+        content: UserContent::Text("hi".to_string()),
+        timestamp: 0,
+        visibility: None,
+      }),
+      Message::Assistant(AssistantMessage::empty("p", "m", 0)),
+      Message::ToolResult(ToolResultMessage {
+        tool_call_id: "c".to_string(),
+        tool_name: "t".to_string(),
+        is_error: false,
+        timestamp: 0,
+        content: Vec::new(),
+        details: None,
+        usage: None,
+        added_tool_names: Vec::new(),
+        visibility: None,
+      }),
+    ];
+    assert!(messages.iter().all(|m| m.visible_to_model()));
+    for message in &messages {
+      let json = serde_json::to_value(message).expect("should serialize");
+      assert!(json.get("visibility").is_none());
+    }
+  }
+
+  // 场景：标记 UiOnly 的消息对模型不可见，往返序列化保留标记。
+  // 预期：visible_to_model 为 false，JSON 中为 camelCase 的 "uiOnly"。
+  #[test]
+  fn visibility_ui_only_roundtrip_hides_from_model() {
+    let original = Message::User(UserMessage {
+      content: UserContent::Text("ui only".to_string()),
+      timestamp: 0,
+      visibility: Some(MessageVisibility::UiOnly),
+    });
+    assert!(!original.visible_to_model());
+
+    let json = serde_json::to_value(&original).expect("should serialize");
+    assert_eq!(json["visibility"], "uiOnly");
+    let restored =
+      serde_json::from_value::<Message>(json).expect("should deserialize");
+    assert_eq!(restored, original);
+  }
+
+  // 场景：旧会话记录（无 visibility 字段）反序列化。
+  // 预期：visibility 为 None，对模型可见，行为与加字段前一致。
+  #[test]
+  fn visibility_missing_field_deserializes_as_visible() {
+    let json = serde_json::json!({
+      "role": "user",
+      "content": "legacy",
+      "timestamp": 0
+    });
+    let message =
+      serde_json::from_value::<Message>(json).expect("legacy should parse");
+    assert_eq!(message.visibility(), None);
+    assert!(message.visible_to_model());
   }
 
   // 场景：加权口径——ASCII 0.25 / CJK 1.0 / 其他 0.5（定点 ×4 累加后整除）。
@@ -350,6 +446,7 @@ mod tests {
   #[test]
   fn estimate_context_tokens_ascii_matches_legacy_and_adds_overhead() {
     let messages = vec![Message::User(UserMessage {
+      visibility: None,
       content: UserContent::Text("abcdefgh".to_string()),
       timestamp: 0,
     })];
@@ -362,6 +459,7 @@ mod tests {
   fn estimate_context_tokens_cjk_not_underestimated() {
     let text = "中".repeat(100);
     let messages = vec![Message::User(UserMessage {
+      visibility: None,
       content: UserContent::Text(text),
       timestamp: 0,
     })];

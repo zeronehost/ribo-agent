@@ -1,6 +1,6 @@
 # 项目开发指南
 
-本篇面向开发者，介绍如何从源码构建、运行本项目，以及提交前的质量门禁。插件开发请见[插件开发入门](./plugin-dev.md)。
+本篇面向开发者，介绍如何从源码构建、运行本项目，以及提交前的质量门禁。插件开发请见[插件开发入门](./plugin-dev.md)，基于 `ra-core` 做宿主侧二次开发时的消息扩展见下方「消息可见性」。
 
 ## 构建与运行
 
@@ -61,3 +61,21 @@ export NO_PROXY=127.0.0.1,localhost
 ```
 
 否则 transport 错误分类用例会被代理返回的 502 干扰而失败。
+
+## 消息可见性（宿主二次开发）
+
+`ra-core` 的 `UserMessage` / `AssistantMessage` / `ToolResultMessage` 各有一个可选的 `visibility: Option<MessageVisibility>` 字段。标记为 `MessageVisibility::UiOnly` 的消息仍写入会话转录、可在历史与回放里查看，但 `ra-harness` 构建模型请求时会将其过滤：不进入发给模型的上下文，也不占用 token 预算、不参与压缩摘要。
+
+```rust
+use ra_core::message::{Message, MessageVisibility, UserContent, UserMessage};
+
+// UI 提示：留在转录里给界面显示，但不发给模型
+let hint = Message::User(UserMessage {
+  content: UserContent::Text("正在重新连接…".into()),
+  timestamp: 0,
+  visibility: Some(MessageVisibility::UiOnly),
+});
+assert!(!hint.visible_to_model());
+```
+
+缺省 `visibility: None` 表示对模型可见，序列化时省略该字段，旧会话记录无需迁移。`Message::visible_to_model()` 是统一判定入口，宿主代码不必匹配具体消息变体。该字段不影响消息的持久化与 UI 呈现，只控制是否进入模型上下文。

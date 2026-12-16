@@ -71,6 +71,7 @@ mod tests {
       parent_id: parent.map(str::to_string),
       line: 0,
       message: Message::User(UserMessage {
+        visibility: None,
         content: UserContent::Text(id.to_string()),
         timestamp: 0,
       }),

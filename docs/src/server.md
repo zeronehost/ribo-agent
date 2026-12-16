@@ -69,6 +69,8 @@ ribo serve --bind 127.0.0.1:9000    # 命令行覆盖
 | `validation.approval_not_found` | 404 | 审批请求不存在 / 已决策 / 已超时 / 跨用户（统一 404，不泄露存在性） |
 | `approval.not_found` | 404 | 宿主未装配审批通道（`ribo serve` 默认装配） |
 | `session.busy` | 409 | 同会话有运行中的请求 |
+| `server.rate_limited` | 429 | 触发全局请求速率限制（带 `Retry-After` 头） |
+| `server.sse_limit` | 429 | 并发 SSE 连接数已达上限 |
 | `server.internal` | 500 | 服务内部错误 |
 
 ## SSE 事件
@@ -76,6 +78,30 @@ ribo serve --bind 127.0.0.1:9000    # 命令行覆盖
 事件帧的 `event` 字段是事件类型（如 `agent_start` / `tool_execution_end` / `agent_end`），`data` 是对应的 JSON 对象。慢消费者落后时收到 `event: miss` 帧（data 为丢失条数）；连续落后超过 10 次断开连接。
 
 单次运行流（`?stream=1`）在 `agent_end` 后关闭。会话级订阅持续保持，靠 keep-alive 帧维持连接。
+
+单次运行以错误收敛时（未见终态事件回合即失败，或运行任务自身崩溃），流关闭前补发一条 `run_error` 帧，失败路径不会静默关流：
+
+```json
+{"type":"run_error","code":"agent.max_iterations","message":"iteration limit exceeded: 150 > 150"}
+```
+
+## 断开语义
+
+`[server] cancel_on_disconnect`（默认 `true`）控制客户端断开后进行中回合的去留：
+
+- `true`：断开即取消。服务端在感知连接中断后调用与会话内 `/stop` 相同的取消路径，回合以 `Aborted` 收敛、已产出消息照常落盘，无人观看时不再消耗 token。适合交互式客户端——关页面即停。
+- `false`：回合跑完为止，结果在会话历史里，稍后可读。适合「发起后关连接、稍后取结果」的用法。
+
+断开检测依赖服务端向已断开的连接写帧失败（真实 LLM 的增量流几乎每帧都写，检测是即时的）；连续静默的回合最迟在 keep-alive 帧（15s）时感知。取消语义与显式 `POST /stop` 一致；断开取消不影响审批挂起（见「人工审批」）。
+
+## 公网部署防护
+
+默认配置面向本地单机（绑定 `127.0.0.1`、无速率限制、无连接上限）。要绑定 `0.0.0.0` 或公网地址前，建议配置 `[server]` 的两个防护项：
+
+- `rate_limit_per_minute`：全局每分钟最大请求数。计数为固定窗口，覆盖全部路由（含鉴权失败的请求与文档路由）——计数先于鉴权，无效 token 无法绕过配额。超限返回 429 与 `server.rate_limited`，带 `Retry-After` 头（窗口重置剩余秒数）。
+- `max_sse_connections`：并发 SSE 连接上限，覆盖单次运行流（`?stream=1`）与会话级订阅（`/events`）。占满后新连接返回 429 与 `server.sse_limit`；已有连接结束或断开后名额即时归还。
+
+两项均不配置时行为同旧版（不限）。公网部署还应注意：token 用高熵随机值（鉴权为 SHA-256 摘要查表，执行路径与输入长度、token 表规模无关）；TLS 终止建议交给前置反向代理处理，本服务只做应用层鉴权与隔离。
 
 ## 人工审批
 
@@ -85,7 +111,7 @@ ribo serve --bind 127.0.0.1:9000    # 命令行覆盖
 {"type":"approval_request","request_id":"req-1799999999999-1","tool":"fs.write","call_id":"call_1","args_display":"{\"path\": \"/etc/hosts\"}","suggested_edit":null,"reason":"系统目录写入需人工确认"}
 ```
 
-挂起期回合继续等待：SSE 断连不取消审批（重连后可重新订阅，但已广播的帧不会重放）；等待超时（`[approval].timeout_secs`，默认 120s）fail-closed 拒绝；挂起期间 `POST /stop` 以取消语义收敛。
+挂起期回合继续等待：等待超时（`[approval].timeout_secs`，默认 120s）fail-closed 拒绝；挂起期间 `POST /stop` 以取消语义收敛。断连行为随 `[server] cancel_on_disconnect`：默认断开即取消回合，挂起中的审批请求随之终结（重连后可重新订阅，但已广播的帧不会重放）；置 `false` 时断连不取消回合，审批继续等待决策。
 
 决策走 `POST /v1/sessions/{key}/approvals/{request_id}`，body 字段：
 

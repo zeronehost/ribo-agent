@@ -2,9 +2,10 @@
 
 use std::sync::Arc;
 
-use axum::{Router, routing::get, routing::post};
+use axum::{Router, middleware, routing::get, routing::post};
 use ra_core::error::RiboError;
 use ra_harness::Harness;
+use tokio::sync::Semaphore;
 
 use crate::{
   approval::HttpApprovalRouter,
@@ -16,13 +17,18 @@ use crate::{
     post_steer, set_session_model, stop_session,
   },
   openapi::{docs_page, openapi_json},
+  rate_limit::{RateLimiter, rate_limit_middleware},
 };
 
-/// 服务运行态：Harness 句柄 + 配置 + 审批路由（可选）。
+/// 服务运行态：Harness 句柄 + 配置 + 防护上限 + 审批路由（可选）。
 #[derive(Clone)]
 pub struct ServerState {
   pub(crate) harness: Arc<Harness>,
   pub(crate) config: Arc<ServerConfig>,
+  /// 全局限流器（`None` = 未配置速率限制，直通）。
+  pub(crate) rate_limiter: Option<Arc<RateLimiter>>,
+  /// 并发 SSE 连接信号量（`None` = 未配置上限）。
+  pub(crate) sse_permits: Option<Arc<Semaphore>>,
   /// HTTP 审批路由（装配层在服务模式启用审批时注入；`None` = 审批
   /// 通道未装配，审批端点统一回 `approval.not_found`）。
   pub(crate) approval: Option<HttpApprovalRouter>,
@@ -31,9 +37,19 @@ pub struct ServerState {
 impl ServerState {
   /// 构造服务状态（供入口装配与集成测试共用）。
   pub fn new(harness: Arc<Harness>, config: ServerConfig) -> Self {
+    let rate_limiter = config
+      .limits
+      .rate_limit_per_minute
+      .map(|limit| Arc::new(RateLimiter::per_minute(limit)));
+    let sse_permits = config
+      .limits
+      .max_sse_connections
+      .map(|max| Arc::new(Semaphore::new(max)));
     Self {
       harness,
       config: Arc::new(config),
+      rate_limiter,
+      sse_permits,
       approval: None,
     }
   }
@@ -54,6 +70,9 @@ pub fn server_state(
 }
 
 /// 构造路由表（供集成测试直接注入 State）。
+///
+/// 限流中间件挂在最外层覆盖全部路由（含鉴权失败与文档路由）：
+/// 计数先于鉴权，无效 token 无法绕过配额；未配置速率限制时直通。
 pub fn router(state: ServerState) -> Router {
   Router::new()
     .route("/v1/sessions", get(list_sessions))
@@ -79,6 +98,10 @@ pub fn router(state: ServerState) -> Router {
     // OpenAPI：规格 JSON 与 API 参考页。不含用户数据，公开路由。
     .route("/api-docs/openapi.json", get(openapi_json))
     .route("/docs", get(docs_page))
+    .layer(middleware::from_fn_with_state(
+      state.clone(),
+      rate_limit_middleware,
+    ))
     .with_state(state)
 }
 

@@ -319,6 +319,15 @@ checkpoint 兜底写盘的字节阈值，按本回合**累计未落盘的消息�
 
 checkpoint 兜底写盘的轮次阈值，按本回合自上次快照以来经过的轮数计。与 ``checkpoint_max_bytes` 任一命中即触发部分快照；`0` 的含义同上（禁用该维度）。
 
+### session.planning
+
+- 类型：`bool`
+- 默认值：`false`
+
+回合前的显式规划开关。开启后每个回合先让模型按固定 schema（`goal` + `steps`）输出一份结构化计划，计划作为普通助手消息进入转录，后续轮次自动看到并遵循；规划失败或预算剩余不足时自动降级为直接工具循环，会话不中断。
+
+开启后**每个回合都会多一次 LLM 调用**——适合多步骤长任务；简单问答场景不建议开启。规划消耗计入 `[budget]` 预算：预算任一 token 维度剩余低于预留阈值（1000 token）时跳过规划，规划把预算烧穿时循环会在轮首立即熔断（计划消息保留在转录），这是预算语义的直接结果。
+
 ## budget 层
 
 按会话累计用量设置限额，触限即在下一轮开始前熔断，避免长跑任务无限消耗。账本是内存态：同一会话跨回合累计，进程重启后清零；不做账单级持久化。
@@ -369,7 +378,7 @@ checkpoint 兜底写盘的轮次阈值，按本回合自上次快照以来经过
 - 类型：`[[approval.rules]]` 数组
 - 默认值：空
 
-风险策略规则，按声明顺序求值、首条命中生效。装配层据此注入钩子链尾策略（在授权钩子与用户钩子之后评估）：命中 `allow` 直接放行、`deny` 拒绝执行、`ask` 转人工审批、`ask_with_edit` 转审批并附改参建议。授权（grants）命中后仍会过本策略——授权只降默认审批要求，不越过显式规则。
+风险策略规则，按声明顺序求值、首条命中生效。装配期编译为钩子链尾策略注入 manager（在授权钩子与用户钩子之后评估）：命中 `allow` 直接放行、`deny` 拒绝执行、`ask` 转人工审批、`ask_with_edit` 转审批并附改参建议。授权（grants）命中后仍会过本策略——授权只降默认审批要求，不越过显式规则。`action` 值不在四类之内时启动报错 `config.approval_invalid`。
 
 单条规则字段：
 
@@ -378,7 +387,7 @@ checkpoint 兜底写盘的轮次阈值，按本回合自上次快照以来经过
 | `tool` | string | 必填，工具名精确匹配 |
 | `params` | map<string, string> | 参数谓词：顶层键 → 值模式，`*` 全段 / `前缀*` 前缀 / 精确；缺省不比对参数 |
 | `action` | string | 必填：`allow` / `deny` / `ask` / `ask_with_edit` |
-| `edit_suggestion` | map<string, string>? | 改参预填建议（仅 `ask_with_edit` 有意义；缺省时该动作退化为 `ask`，装配层输出警告） |
+| `edit_suggestion` | map<string, string>? | 改参预填建议（仅 `ask` 系动作有意义；缺省时无建议，审批卡片不预填） |
 | `note` | string? | 策略说明（deny 理由与审批卡片展示） |
 
 ```toml
@@ -386,17 +395,19 @@ checkpoint 兜底写盘的轮次阈值，按本回合自上次快照以来经过
 timeout_secs = 60
 
 [[approval.rules]]
-tool = "fs.write"
+tool = "write"
 params = { path = "/etc/*" }
 action = "ask_with_edit"
 edit_suggestion = { path = "/tmp/out" }
 note = "系统目录写入需人工确认"
 
 [[approval.rules]]
-tool = "fs.rm"
+tool = "edit"
 action = "deny"
-note = "删除操作一律拒绝"
+note = "编辑操作一律拒绝"
 ```
+
+> `tool` 为工具注册名的精确匹配。内置工具注册为裸名（`write` / `edit` / `mkdir` / `rm` / `move` / `copy` / `ls` / `glob` / `grep` / `read` / `echo` / `calculator` / `current_time` / `skill_read`；其中 `echo` 仅在开发构建注册，发布构建没有该工具，对其配规则不会命中），没有 `fs.` 前缀；`tool` 写成不存在的名字不会报错，规则只是永不命中（调用静默放行）。内置工具中会修改文件系统的是 `write`（新建/覆盖写入）、`edit`（编辑）、`mkdir`（建目录）、`rm`（删除）、`move`（移动/重命名）与 `copy`（复制）——若要对全部文件修改强制人工确认，这六个名字都要配规则。
 
 ## server 层
 
@@ -422,6 +433,27 @@ HTTP 服务模式的绑定地址与 token 映射。只在 `ribo serve` 下生效
 
 每个 token 映射一个用户标识。请求必须在 `Authorization: Bearer <token>` 里带一个完全匹配的 token；token 为空表时服务拒绝启动。token 映射决定会话命名空间：`{用户}/{请求键}`，不同用户的同名键互不可见。详见[HTTP 服务模式](./server.md)。
 
+### server.cancel_on_disconnect
+
+- 类型：`bool`
+- 默认值：`true`
+
+SSE 客户端断开时是否取消进行中的回合（仅 `?stream=1` 的单次运行）。默认断开即取消，已产出消息照常落盘；置 `false` 后回合跑完为止，适合「发起后关连接、稍后读历史」的用法。语义细节见[HTTP 服务模式](./server.md)的「断开语义」。
+
+### server.rate_limit_per_minute
+
+- 类型：`u32`（可选；不配置 = 不限）
+- 默认值：不限
+
+全局每分钟最大请求数（固定窗口，覆盖全部路由，含鉴权失败的请求）。超限返回 429 与 `server.rate_limited`，带 `Retry-After` 头。公网部署建议设置；本地单机可保持默认。见[HTTP 服务模式](./server.md)的「公网部署防护」。
+
+### server.max_sse_connections
+
+- 类型：`usize`（可选；不配置 = 不限）
+- 默认值：不限
+
+并发 SSE 连接上限（覆盖 `?stream=1` 单次运行流与 `/events` 会话级订阅）。占满后新连接返回 429 与 `server.sse_limit`；连接结束或断开后名额即时归还。公网部署建议设置。见[HTTP 服务模式](./server.md)的「公网部署防护」。
+
 ## tools 层
 
 ### tools.builtin_enabled
@@ -429,7 +461,7 @@ HTTP 服务模式的绑定地址与 token 映射。只在 `ribo serve` 下生效
 - 类型：`bool`
 - 默认值：`true`
 
-是否注册内置工具（fs / calculator / echo / current_time 等），见[内置工具与文件系统沙箱](./tools.md)。
+是否注册内置工具（fs / calculator / current_time 等；`echo` 仅开发构建注册），见[内置工具与文件系统沙箱](./tools.md)。
 
 ### tools.output.max_lines
 

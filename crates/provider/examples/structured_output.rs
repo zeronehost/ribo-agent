@@ -62,6 +62,7 @@ async fn main() -> ra_core::error::RiboResult<()> {
   let context = Context {
     message: vec![ra_core::message::Message::User(
       ra_core::message::UserMessage {
+        visibility: None,
         content: ra_core::message::UserContent::Text("How many?".to_string()),
         timestamp: 0,
       },
@@ -111,6 +112,7 @@ fn bad_step(text: &'static str, label: &'static str) -> MockStep {
       );
     }
     let msg = AssistantMessage {
+      visibility: None,
       content: vec![Content::Text(TextContent {
         content: text.to_string(),
         signature: None,

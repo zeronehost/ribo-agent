@@ -118,13 +118,19 @@ impl RootLayout {
       self.help.render(frame, area, state);
     }
     if let Some(text) = &state.overlay_text {
-      render_text_overlay(frame, area, "提示", text);
+      render_text_overlay(frame, area, "提示", text, state.overlay_scroll);
     }
     // 审批浮层最顶层（模态）：挂起未决策且非改参编辑态时显示
     if let Some(req) = &state.pending_approval
       && !state.approval_editing
     {
-      render_text_overlay(frame, area, "待审批", &approval_card(req));
+      render_text_overlay(
+        frame,
+        area,
+        "待审批",
+        &approval_card(req),
+        state.overlay_scroll,
+      );
     }
   }
 }
@@ -141,7 +147,7 @@ fn approval_card(req: &ra_tools::approval::ApprovalRequest) -> String {
     text.push_str(&format!("改参建议：{suggestion}\n"));
   }
   text.push_str(
-    "\n[y] 批准  [n] 拒绝  [s] 批准并生成本会话授权  [e] 改参批准\n（挂起期间回合等待；/stop 取消回合，超时 fail-closed）",
+    "\n[y] 批准  [n] 拒绝  [s] 批准并生成本会话授权  [e] 改参批准\n（↑↓ / PgUp / PgDn 滚动；挂起期间回合等待；/stop 取消回合，超时 fail-closed）",
   );
   text
 }
@@ -152,34 +158,49 @@ impl Default for RootLayout {
   }
 }
 
-/// 通用浮层渲染：`Clear` 清底 + 边框块展示文本行（`/sessions` 等）。
+/// 通用浮层渲染：`Clear` 清底 + 边框块展示文本行（`/sessions` / 审批卡片）。
+///
+/// 文本先按浮层内宽**预折行**（与高度估算共用 `wrapped_text_rows`），
+/// 再按 `scroll` 偏移取可视窗口——不再启用 Paragraph 的 `Wrap`：
+/// 长内容（如参数 JSON 或改参建议）超出终端高度时可上下滚动查看，
+/// 行数与偏移口径严格一致，不会裁掉尾部。
 pub fn render_text_overlay(
   frame: &mut Frame,
   area: Rect,
   title: &str,
   text: &str,
+  scroll: u16,
 ) {
-  use ratatui::widgets::{Clear, Paragraph, Wrap};
+  use ratatui::widgets::{Clear, Paragraph};
   let block = ratatui::widgets::Block::bordered().title(title);
-  let inner_width = area.width.saturating_sub(2).max(1);
-  // 按内宽预折行给出高度（clamp 到区域高度）
-  let lines = crate::render_helpers::wrapped_text_lines(text, inner_width);
-  let height = (lines as u16 + 2).min(area.height);
+  let popup_width = area.width.min(72);
+  let inner_width = usize::from(popup_width.saturating_sub(2).max(1));
+  let rows = crate::render_helpers::wrapped_text_rows(text, inner_width);
+  // 高度 = 内容行数 + 上下边框，封顶到终端高度
+  let max_inner = usize::from(area.height.saturating_sub(2));
+  let height = (rows.len().min(max_inner) + 2).min(usize::from(area.height));
+  let inner_height = height.saturating_sub(2);
+  let max_scroll = rows.len().saturating_sub(inner_height);
+  let offset = usize::from(scroll).min(max_scroll);
+  let visible: Vec<String> = rows
+    .iter()
+    .skip(offset)
+    .take(inner_height)
+    .cloned()
+    .collect();
   let popup = ratatui::layout::Layout::vertical([
     Constraint::Fill(1),
-    Constraint::Length(height),
+    Constraint::Length(height as u16),
     Constraint::Fill(1),
   ])
   .split(area);
   let popup_area = ratatui::layout::Layout::horizontal([
     Constraint::Fill(1),
-    Constraint::Length(area.width.min(72)),
+    Constraint::Length(popup_width),
     Constraint::Fill(1),
   ])
   .split(popup[1])[1];
   frame.render_widget(Clear, popup_area);
-  frame.render_widget(
-    Paragraph::new(text).block(block).wrap(Wrap { trim: false }),
-    popup_area,
-  );
+  frame
+    .render_widget(Paragraph::new(visible.join("\n")).block(block), popup_area);
 }

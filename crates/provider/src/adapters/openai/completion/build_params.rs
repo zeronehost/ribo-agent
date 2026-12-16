@@ -267,6 +267,7 @@ mod tests {
       }),
     ];
     let tool_result = ToolResultMessage {
+      visibility: None,
       tool_call_id: "call_1".to_string(),
       tool_name: "lookup".to_string(),
       is_error: false,
@@ -288,6 +289,7 @@ mod tests {
       ],
       message: vec![
         Message::User(UserMessage {
+          visibility: None,
           content: UserContent::Text("hi".to_string()),
           timestamp: 0,
         }),
@@ -394,6 +396,7 @@ mod tests {
       })],
       message: vec![
         Message::User(UserMessage {
+          visibility: None,
           content: UserContent::Blocks(vec![text("a"), text("b")]),
           timestamp: 0,
         }),

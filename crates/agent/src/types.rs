@@ -212,6 +212,9 @@ pub struct LoopConfig {
   /// 拒绝；交互形态（REPL / TUI / RPC / HTTP）装配时注入，使工具执行
   /// 链能挂起等待人工决策。
   pub approval: Option<Arc<dyn ra_tools::approval::ApprovalChannel>>,
+  /// 回合前的显式规划开关。默认关闭；开启后每个回合先
+  /// 按 schema 产出结构化计划再进工具循环，失败或超预算自动降级。
+  pub planning: bool,
 }
 
 impl LoopConfig {
@@ -237,6 +240,8 @@ impl LoopConfig {
       usage: session.usage().clone(),
       // 审批通道由宿主装配层按交互形态注入；缺省无通道
       approval: None,
+      // 规划层默认关闭：装配层按 `[session] planning` 注入
+      planning: false,
     }
   }
 
@@ -269,6 +274,15 @@ impl LoopConfig {
   /// 由装配层从 `[budget]` 段构造；未注入时全 0 = 不限额，保持旧行为。
   pub fn with_budget(mut self, budget: BudgetConfig) -> Self {
     self.budget = budget;
+    self
+  }
+
+  /// 开启回合前显式规划（builder 风格，消费并返回自身）。
+  ///
+  /// 由装配层按 `[session] planning` 注入；默认关闭，关闭时规划阶段
+  /// 整体短路，行为与未引入本字段前完全一致。
+  pub fn with_planning(mut self, planning: bool) -> Self {
+    self.planning = planning;
     self
   }
 

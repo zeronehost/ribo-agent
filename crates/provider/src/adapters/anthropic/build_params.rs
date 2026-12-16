@@ -287,6 +287,7 @@ mod tests {
 
   fn user_text(text: &str) -> UserMessage {
     UserMessage {
+      visibility: None,
       content: UserContent::Text(text.to_string()),
       timestamp: 0,
     }

@@ -944,6 +944,7 @@ impl Compactor {
             .filter(|s| !s.is_empty());
           if let Some(block) = previous_block {
             incremental.push(Message::User(UserMessage {
+              visibility: None,
               content: UserContent::Text(format!(
                 "<{PREVIOUS_SUMMARY_TAG}>\n{block}\n</{PREVIOUS_SUMMARY_TAG}>"
               )),
@@ -1266,6 +1267,7 @@ mod tests {
   /// 构造固定时间戳的 user 消息。
   fn user(text: &str) -> Message {
     Message::User(UserMessage {
+      visibility: None,
       content: UserContent::Text(text.to_string()),
       timestamp: 0,
     })
@@ -1345,6 +1347,7 @@ mod tests {
   /// 构造工具结果消息（与调用按 `tool_call_id` 配对）。
   fn tool_result_msg(id: &str, tool: &str, is_error: bool) -> Message {
     Message::ToolResult(ra_core::message::ToolResultMessage {
+      visibility: None,
       tool_call_id: id.to_string(),
       tool_name: tool.to_string(),
       is_error,
@@ -1460,6 +1463,7 @@ mod tests {
       user("hello world"),
       assistant("hi there"),
       Message::ToolResult(ra_core::message::ToolResultMessage {
+        visibility: None,
         tool_call_id: "c1".to_string(),
         tool_name: "echo".to_string(),
         content: vec![Content::Text(TextContent {

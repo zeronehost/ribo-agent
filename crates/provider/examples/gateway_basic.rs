@@ -61,6 +61,7 @@ fn model(provider_raw: &str, id: &str) -> Model {
 /// 构造携带单段文本的半成品快照（模拟模型已输出 `text`）。
 fn text_partial(text: &str) -> Arc<AssistantMessage> {
   Arc::new(AssistantMessage {
+    visibility: None,
     content: vec![Content::Text(TextContent {
       content: text.to_string(),
       signature: None,

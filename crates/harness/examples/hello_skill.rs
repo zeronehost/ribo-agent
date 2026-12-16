@@ -96,6 +96,7 @@ async fn main() -> ra_core::error::RiboResult<()> {
                file — that is how I know to greet you like this.";
   let steps = vec![MockStep::Complete(Arc::new(move |_ctx: &Context| {
     let msg = AssistantMessage {
+      visibility: None,
       content: vec![Content::Text(TextContent {
         content: reply.to_string(),
         signature: None,

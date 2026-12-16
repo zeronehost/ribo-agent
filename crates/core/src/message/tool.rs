@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use super::{content::Content, usage::Usage};
+use super::{content::Content, usage::Usage, visibility::MessageVisibility};
 
 /// 模型发起的一次工具调用请求。
 ///
@@ -57,6 +57,9 @@ pub struct ToolResultMessage {
   /// 为空时不参与序列化。
   #[serde(default, skip_serializing_if = "Vec::is_empty")]
   pub added_tool_names: Vec<String>,
+  /// 上下文可见性；缺省对模型可见，为 `None` 时不参与序列化。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub visibility: Option<MessageVisibility>,
 }
 
 /// 向模型声明的一个可调用工具的描述（schema）。

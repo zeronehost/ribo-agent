@@ -5,7 +5,7 @@
 #   与密钥，或用 --config 指定任意路径；密钥一律走 "$ENV_NAME" 占位，
 #   不落盘。
 #
-# 配置文件选择（D2 四档优先级）：
+# 配置文件选择：
 #   显式 --config 指向不存在的文件 → 启动报错 config.config_file_missing；
 #   未指定 --config → 向上探测 ribo.toml（至 .git 边界），找到即加载；
 #   否则走全默认（ribo 与 ribo-tui 同规则）。
@@ -85,11 +85,43 @@ incremental_rebuild_every = 8  # 默认 8，每 N 次增量强制全量重建（
 [session]
 default_key = "default"        # 默认 "default"，REPL 启动会话键（/sessions <名称> 切换）
 history_lines = 10             # 默认 10；/history 缺省条数当前固定为 10，不读取此配置（字段保留备用，TUI 无 /history 命令）
+max_iterations = 150           # 默认 150，单回合最大迭代轮数（一轮 = 一次助手响应
+                               # + 其工具批）；超限返回 agent.max_iterations，
+                               # 已产出消息保留在转录可直接续跑
+checkpoint_max_bytes = 10485760  # 默认 10 MB，checkpoint 兜底写盘的字节阈值
+                               # （按本回合累计未落盘字节计）；0 = 禁用该维度
+checkpoint_max_turns = 50      # 默认 50，checkpoint 兜底写盘的轮次阈值
+                               # （按本回合自上次快照以来的轮数计）；0 = 禁用该维度
+planning = false               # 默认 false，回合前的显式规划开关：开启后每回合先按
+                               # 固定 schema（goal + steps）产出结构化计划再进工具
+                               # 循环，失败或预算剩余不足自动降级；注意每回合多一次
+                               # LLM 调用，适合多步骤长任务，简单问答不建议开启
+
+# ── budget 层（按会话累计用量限额，触限下一轮开始前熔断）──────
+# 账本为内存态：同一会话跨回合累计，进程重启后清零。
+# [budget]
+# session_max_tokens = 0       # 默认 0 = 不限额；会话累计 token 上限，
+#                              # 达到上限返回 agent.budget_exceeded
+# session_max_cost = 0.0       # 默认 0.0 = 不限额；会话累计费用上限（美元）
+# model_max_tokens = 0         # 默认 0 = 不限额；单模型累计 token 上限
+#                              # （只检查本轮实际执行模型，fallback 后按实际归因）
 
 # ── tools 层（ToolManager 注册）─────────────────────────────
 # fs 沙箱 = harness.root（v3：无独立 fs_root 配置；项目外数据走挂载点）。
 [tools]
 builtin_enabled = true         # 默认 true，注册全部内置工具
+
+# ── approval 层（人工审批风险策略，整段缺省 = 不干预）─────────
+# [approval]
+# timeout_secs = 120            # 默认 120，审批等待超时秒数，到期 fail-closed 拒绝
+# max_edit_retries = 3          # 默认 3，同一请求改参校验失败上限，超限拒绝
+#
+# [[approval.rules]]            # 规则按声明顺序求值、首条命中生效；
+# tool = "fs.write"             # 必填，工具名精确匹配
+# params = { path = "/etc/*" }  # 可选参数谓词：`*` 全段 / `前缀*` / 精确
+# action = "ask_with_edit"      # allow / deny / ask / ask_with_edit（四类之外启动报错）
+# edit_suggestion = { path = "/tmp/out" }  # 改参预填建议（仅 ask 系动作有意义）
+# note = "系统目录写入需人工确认"           # 策略说明（deny 理由与审批卡片展示）
 
 # ── harness 层（会话存储与技能）─────────────────────────────
 [harness]
@@ -144,3 +176,18 @@ include_environment = true     # 默认 true，系统提示注入 <environment> 
 # datasets = "/mnt/company-data"   # 绝对路径、必须存在、不能在工作目录内
 # read("datasets://a/b.jpg") 只读访问；write 返回 plugin.plugin_forbidden
 # 保留字：ribo / resources / fs / http / https 不可用作挂载名
+
+# ── server 层（HTTP 服务模式，仅 ribo serve 生效）─────────────
+# [server]
+# bind = "127.0.0.1:8080"        # 默认 127.0.0.1:8080；--bind 命令行参数优先
+# tokens = { "my-secret-token" = "alice" }  # token → 用户映射；空表时 serve 拒绝启动；
+#                                # 请求须带 Authorization: Bearer <token>，
+#                                # token 决定会话命名空间 {用户}/{请求键}
+# cancel_on_disconnect = true    # 默认 true，SSE 客户端断开即取消进行中的回合；
+#                                # false = 回合跑完为止（发起后关连接、稍后读历史）
+# rate_limit_per_minute = 120    # 可选不配置 = 不限；全局每分钟最大请求数（固定窗口，
+#                                # 含鉴权失败请求），超限 429 + server.rate_limited
+#                                # + Retry-After；公网部署建议设置
+# max_sse_connections = 32       # 可选不配置 = 不限；并发 SSE 连接上限，占满后新连接
+#                                # 429 + server.sse_limit，连接结束名额即时归还；
+#                                # 公网部署建议设置

@@ -38,15 +38,24 @@ pub fn hard_wrap(text: &str, width: usize) -> Vec<String> {
   rows
 }
 
-/// 逐逻辑行（`\n` 切分）折行后的总视觉行数；空文本占 1 行。
-fn logical_wrapped_rows(text: &str, width: usize) -> usize {
+/// 整段文本（`\n` 逐行）按显示宽度折行后的视觉行列表；空文本占 1 行。
+///
+/// 浮层滚动渲染与此前的高度估算共用本函数——行数、裁切、偏移全部
+/// 基于同一份折行结果，杜绝「估算是一套折行、渲染是另一套」导致
+/// 尾部内容被裁掉的问题（对话区 `hard_wrap` 同款口径）。
+pub fn wrapped_text_rows(text: &str, width: usize) -> Vec<String> {
   if text.is_empty() {
-    return 1;
+    return vec![String::new()];
   }
   text
     .split('\n')
-    .map(|line| hard_wrap(line, width).len())
-    .sum()
+    .flat_map(|line| hard_wrap(line, width))
+    .collect()
+}
+
+/// 逐逻辑行（`\n` 切分）折行后的总视觉行数；空文本占 1 行。
+fn logical_wrapped_rows(text: &str, width: usize) -> usize {
+  wrapped_text_rows(text, width).len()
 }
 
 /// Assistant 正文段折行后的视觉行数（Markdown 栅栏拆分口径，与
@@ -133,19 +142,6 @@ pub fn bubble_line_count(bubble: &ChatBubble, width: u16) -> usize {
   }
   // DialogView::render 每气泡后追加一个空行分隔
   count + 1
-}
-
-/// 单段文本按显示宽度折行后的行数（`\n` 逐逻辑行，字符级硬折）。
-///
-/// 供浮层高度估算使用；对话区行数请用 [`bubble_line_count`]（含栅栏
-/// 口径），两者共用 [`hard_wrap`]。
-fn wrapped_lines(text: &str, width: usize) -> usize {
-  logical_wrapped_rows(text, width)
-}
-
-/// 公开包装：文本在给定显示宽度下的折行行数（浮层高度估算用）。
-pub fn wrapped_text_lines(text: &str, width: u16) -> usize {
-  wrapped_lines(text, usize::from(width.max(1)))
 }
 
 /// token 数量的紧凑显示（K / M）。

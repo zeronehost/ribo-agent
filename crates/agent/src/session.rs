@@ -409,6 +409,7 @@ mod tests {
   /// 构造固定时间戳的用户消息（转录整体相等断言用）。
   fn fixed_user_message(text: &str) -> Message {
     Message::from(ra_core::message::UserMessage {
+      visibility: None,
       content: ra_core::message::UserContent::Text(text.to_string()),
       timestamp: 42,
     })

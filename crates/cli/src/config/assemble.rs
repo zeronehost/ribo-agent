@@ -163,7 +163,8 @@ fn output_limit_from(
   }
 }
 
-/// 装配工具管理器配置：插件白名单基础上注入输出截断配置。
+/// 装配工具管理器配置：插件白名单基础上注入输出截断配置；
+/// 审批等待超时与改参重试上限取自 `[approval]` 层。
 fn tool_manager_config_from(
   outcome: &LoadOutcome,
 ) -> ra_tools::manager::ToolManagerConfig {
@@ -179,7 +180,81 @@ fn tool_manager_config_from(
     .iter()
     .map(|(name, raw)| (name.clone(), output_limit_from(raw)))
     .collect();
+  // [approval] 层：审批等待超时（fail-closed 兜底）与改参重试上限
+  config.approval_timeout = Duration::from_secs(outcome.approval.timeout_secs);
+  config.max_edit_retries = outcome.approval.max_edit_retries;
   config
+}
+
+/// 配置规则编译出的链尾风险策略：纯判定，`evaluate_rules` 直通。
+struct ConfigRiskPolicy {
+  /// 已编译规则（声明顺序保持，命中即停）。
+  rules: Vec<ra_tools::approval::RiskRule>,
+}
+
+impl ra_tools::approval::RiskPolicy for ConfigRiskPolicy {
+  fn evaluate(
+    &self,
+    tool: &str,
+    args: &serde_json::Value,
+  ) -> Option<ra_tools::approval::RiskAction> {
+    ra_tools::approval::evaluate_rules(&self.rules, tool, args)
+  }
+}
+
+/// 把 `[approval]` 规则编译为链尾风险策略；空规则返回 `None`
+/// （装配层据此不注入，老配置零行为变化）。
+///
+/// 动作映射：`ask_with_edit` 与 `ask` 同为 `Ask`，改参建议由规则的
+/// `edit_suggestion` 字段携带（`ask` 缺省该字段即无建议）。
+///
+/// # Errors
+///
+/// 动作值不在 `allow` / `deny` / `ask` / `ask_with_edit` 之内 →
+/// `config.approval_invalid` fail-fast。
+fn compile_risk_policy(
+  schema: &crate::config::schema::ApprovalSchema,
+) -> RiboResult<Option<Arc<dyn ra_tools::approval::RiskPolicy>>> {
+  if schema.rules.is_empty() {
+    return Ok(None);
+  }
+  let mut rules = Vec::with_capacity(schema.rules.len());
+  for raw in &schema.rules {
+    let action = match raw.action.as_str() {
+      "allow" => ra_tools::approval::RiskActionKind::Allow,
+      "deny" => ra_tools::approval::RiskActionKind::Deny,
+      "ask" | "ask_with_edit" => ra_tools::approval::RiskActionKind::Ask,
+      other => {
+        return Err(ra_core::error::RiboError::new(
+          CONFIG_DOMAIN,
+          "approval_invalid",
+          format!("invalid approval rule action: {other}"),
+        ));
+      }
+    };
+    rules.push(ra_tools::approval::RiskRule {
+      tool: raw.tool.clone(),
+      params: raw
+        .params
+        .iter()
+        .map(|(key, pattern)| (key.clone(), pattern.clone()))
+        .collect(),
+      action,
+      // 改参建议：配置为键值表，原样编译为 JSON 对象（不插值、无通配）
+      suggested_edit: raw.edit_suggestion.as_ref().map(|map| {
+        serde_json::Value::Object(
+          map
+            .iter()
+            .map(|(key, value)| {
+              (key.clone(), serde_json::Value::String(value.clone()))
+            })
+            .collect(),
+        )
+      }),
+      note: raw.note.clone(),
+    });
+  }
+  Ok(Some(Arc::new(ConfigRiskPolicy { rules })))
 }
 
 /// 由 session schema 的两个阈值构造 checkpoint 策略，装配与测试共用同一路径。
@@ -237,6 +312,7 @@ pub(crate) async fn probe_default_model(
   let context = Context {
     system_prompt: Vec::new(),
     message: vec![Message::User(UserMessage {
+      visibility: None,
       content: UserContent::Text("ping".to_string()),
       timestamp: ra_core::utils::time::now_ms(),
     })],
@@ -1610,6 +1686,15 @@ fn assemble_impl(
   // 同时注入 `[tools.output]` 的截断配置（默认与内置工具上限对齐）。
   let manager =
     Arc::new(ToolManager::with_config(tool_manager_config_from(outcome)));
+  // 链尾风险策略：[approval] 规则非空时注入（空规则 = 不干预，
+  // manager 维持 None）；规则编译错误为装配期 fail-fast
+  if let Some(policy) = compile_risk_policy(&outcome.approval)? {
+    tracing::info!(
+      rules = outcome.approval.rules.len(),
+      "approval risk policy configured"
+    );
+    manager.set_risk_policy(policy);
+  }
   // 审计与授权基座：Global 域启用时生效，目录来源与
   // 日志根目录一致。审计写入不走 tracing，写失败不中断。
   let audit_logger: Option<Arc<AuditLogger>> = outcome
@@ -1779,7 +1864,8 @@ fn assemble_impl(
   );
   let mut agent = BaseAgent::new(deps, provider.clone())
     .with_max_iterations(outcome.session.max_iterations)
-    .with_budget(budget);
+    .with_budget(budget)
+    .with_planning(outcome.session.planning);
   // 审批通道：交互形态（REPL / TUI）装配桥、serve 模式装配 HTTP 路由，
   // 两者互斥；其余非交互形态不注入——Ask 维持 fail-closed 拒绝。
   let (approval_bridge, approval_rx) = if options.interactive_approval {
@@ -2078,6 +2164,128 @@ enabled = true
     );
     assert_eq!(outcome.mode, ConfigMode::Mock);
     validate_compression(&outcome).expect("mock mode skips registration check");
+  }
+}
+
+/// 场景：`[approval]` 层装配接线——规则编译求值、调优参数进
+/// ToolManagerConfig、非法动作装配期 fail-fast、空规则不干预。
+#[cfg(test)]
+mod approval_policy_tests {
+  use super::*;
+  use crate::config::LoadOutcome;
+  use ra_tools::approval::RiskAction;
+
+  /// 写临时 TOML 并加载 outcome（无 provider 时降级 Mock，不影响
+  /// approval 层解析）。
+  fn load_outcome(toml_text: &str) -> LoadOutcome {
+    let dir = tempfile::tempdir().expect("temp");
+    let path = dir.path().join("ribo.toml");
+    std::fs::write(&path, toml_text).expect("write config");
+    LoadOutcome::load(Some(&path), None)
+  }
+
+  const APPROVAL_BASE: &str = r#"
+[approval]
+timeout_secs = 60
+max_edit_retries = 5
+
+[[approval.rules]]
+tool = "fs.rm"
+action = "deny"
+params = { path = "/critical/*" }
+note = "禁止删除关键系统文件"
+
+[[approval.rules]]
+tool = "fs.write"
+action = "ask_with_edit"
+params = { path = "/etc/*" }
+edit_suggestion = { path = "/tmp/safe_write" }
+note = "系统目录写入需要人工审批"
+"#;
+
+  // 场景：规则编译与求值。
+  // 预期：deny 命中（前缀通配）理由取 note；ask_with_edit 命中携带
+  // 改参建议；谓词不匹配 / 工具不匹配返回 None（放行）。
+  #[test]
+  fn approval_rules_compile_and_evaluate() {
+    let outcome = load_outcome(APPROVAL_BASE);
+    let policy = compile_risk_policy(&outcome.approval)
+      .expect("合法规则编译成功")
+      .expect("非空规则应产出策略");
+    let deny = policy
+      .evaluate("fs.rm", &serde_json::json!({ "path": "/critical/db" }))
+      .expect("deny 规则应命中");
+    assert!(
+      matches!(deny, RiskAction::Deny { ref reason }
+        if reason.contains("禁止删除关键系统文件")),
+      "拒绝理由应取规则 note，实际 {deny:?}"
+    );
+    let ask = policy
+      .evaluate("fs.write", &serde_json::json!({ "path": "/etc/hosts" }))
+      .expect("ask 规则应命中");
+    assert!(
+      matches!(ask, RiskAction::Ask { ref suggested_edit, .. }
+        if suggested_edit
+          .as_ref()
+          .and_then(|v| v.get("path"))
+          .and_then(|p| p.as_str())
+          == Some("/tmp/safe_write")),
+      "改参建议应原样携带，实际 {ask:?}"
+    );
+    // 路径不匹配（通配未命中）与工具不匹配：均未命中 → None
+    assert!(
+      policy
+        .evaluate("fs.rm", &serde_json::json!({ "path": "/tmp/x" }))
+        .is_none()
+    );
+    assert!(policy.evaluate("echo", &serde_json::json!({})).is_none());
+  }
+
+  // 场景：配置无 [approval] 段（缺省空规则）。
+  // 预期：不产出策略（manager 维持 None，老配置零行为变化）。
+  #[test]
+  fn empty_rules_compile_to_none() {
+    let outcome = load_outcome("");
+    assert!(
+      compile_risk_policy(&outcome.approval)
+        .expect("空规则编译成功")
+        .is_none()
+    );
+  }
+
+  // 场景：规则动作值非法。
+  // 预期：`config.approval_invalid` fail-fast（装配期拦截）。
+  #[test]
+  fn invalid_action_fails_fast() {
+    let outcome = load_outcome(
+      "[[approval.rules]]\ntool = \"fs.rm\"\naction = \"maybe\"\n",
+    );
+    let err = match compile_risk_policy(&outcome.approval) {
+      Err(err) => err,
+      Ok(_) => panic!("非法动作应报错"),
+    };
+    assert_eq!(err.code(), "approval_invalid");
+  }
+
+  // 场景：timeout_secs / max_edit_retries 进入 ToolManagerConfig。
+  // 预期：显式值生效；缺省回 120s / 3（DEFAULT_* 常量）。
+  #[test]
+  fn approval_tuning_reaches_manager_config() {
+    let outcome = load_outcome(APPROVAL_BASE);
+    let config = tool_manager_config_from(&outcome);
+    assert_eq!(config.approval_timeout, Duration::from_secs(60));
+    assert_eq!(config.max_edit_retries, 5);
+
+    let outcome = load_outcome("");
+    let config = tool_manager_config_from(&outcome);
+    assert_eq!(
+      config.approval_timeout,
+      ra_tools::approval::DEFAULT_APPROVAL_TIMEOUT
+    );
+    assert_eq!(
+      config.max_edit_retries,
+      ra_tools::approval::DEFAULT_MAX_EDIT_RETRIES
+    );
   }
 }
 

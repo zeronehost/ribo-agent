@@ -15,7 +15,7 @@ Ribo Agent ships two binaries — `ribo` (a streaming command-line REPL) and `ri
 
 - **Two interfaces**: `ribo` is a streaming REPL; `ribo-tui` is a full-screen TUI (left status sidebar + right dialog / loading / input panes + help overlay); tool calls are inlined in the chat stream, and the sidebar is hidden when terminal width < 60.
 - **Multi-model & multi-provider**: built-in `openai-chat`, `openai-responses`, and `anthropic` adapters plus a `mock` simulator, with cross-provider fallback chains.
-- **Tool calling**: 9 built-in tools (echo, calculator, current time, and a six-piece filesystem family), with the filesystem tools confined to a sandbox root.
+- **Tool calling**: 13 built-in tools (calculator, current time, and a ten-piece filesystem family: read / write / edit / ls / glob / grep / mkdir / rm / move / copy, plus a development-only `echo` tool for connectivity checks), with the filesystem tools confined to a sandbox root.
 - **Gateway resilience**: request retries (exponential backoff + jitter), first-token timeout, cross-provider fallback, circuit breaking, and admission control.
 - **Sessions & context**: session persistence, configurable context compaction (summary / sliding window), system prompt and environment injection.
 - **Skill system**: loads `SKILL.md` skills from scan roots; load diagnostics are non-fatal.
@@ -214,11 +214,11 @@ The gateway layer provides retries, first-token timeout, cross-provider fallback
 
 ## Built-in Tools
 
-Registered via `ra_tools::builtin::register_builtin`, **9** in total:
+Registered via `ra_tools::builtin::register_builtin`, **13** in total (plus `skill_read` when a skill index is configured). `echo` is registered in development builds only (`cfg(debug_assertions)`) and does not exist in release builds.
 
 | Tool | Description | Sandbox |
 | :--- | :--- | :--- |
-| `echo` | Echo the input. | — |
+| `echo` | Echo the input; **development builds only**, not registered in release. | — |
 | `calculator` | Expression evaluation (`evalexpr`). | — |
 | `current_time` | Current time (`jiff`). | — |
 | `read` | Read a file's contents. | sandbox / read-only mounts |
@@ -227,8 +227,12 @@ Registered via `ra_tools::builtin::register_builtin`, **9** in total:
 | `ls` | List a directory. | sandbox / read-only mounts |
 | `glob` | Glob-match paths. | sandbox / read-only mounts |
 | `grep` | Search file contents. | sandbox / read-only mounts |
+| `mkdir` | Create directories (including parents, idempotent). | sandbox |
+| `rm` | Remove files / directories (directories require `recursive=true`). | sandbox |
+| `move` | Move / rename within the same sandbox. | sandbox |
+| `copy` | Copy files / directory trees (does not follow symlinks). | sandbox |
 
-The filesystem tools (read / write / edit / ls / glob / grep) share a single sandbox root `harness.root`; paths outside the project are available only through read-only `[fs.mounts]` declared in global settings.
+The filesystem tools (read / write / edit / ls / glob / grep / mkdir / rm / move / copy) share a single sandbox root `harness.root`; paths outside the project are available only through read-only `[fs.mounts]` declared in global settings.
 
 ---
 

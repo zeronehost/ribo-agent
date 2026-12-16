@@ -28,6 +28,7 @@ pub mod emit;
 pub mod error;
 pub mod events;
 pub mod events_json;
+mod planning;
 pub mod queue;
 pub mod session;
 pub mod traits;

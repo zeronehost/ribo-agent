@@ -5,17 +5,20 @@
 //! 管理器，是部署侧最常用的装配入口。
 
 mod calculator;
+#[cfg(debug_assertions)]
 mod echo;
 mod fs;
 mod skill_read;
 mod time;
 
+#[cfg(debug_assertions)]
+pub use self::echo::create_echo_tool;
 pub use self::{
   calculator::create_calculator_tool,
-  echo::create_echo_tool,
   fs::{
-    FsRoot, create_edit_tool, create_glob_tool, create_grep_tool,
-    create_ls_tool, create_read_tool, create_write_tool,
+    FsRoot, create_copy_tool, create_edit_tool, create_glob_tool,
+    create_grep_tool, create_ls_tool, create_mkdir_tool, create_move_tool,
+    create_read_tool, create_rm_tool, create_write_tool,
   },
   skill_read::{SkillEntry, SkillIndex, create_skill_read_tool},
   time::create_current_time_tool,
@@ -45,6 +48,7 @@ pub fn builtin_tools_with_root_and_skills(
   skills: Option<Arc<SkillIndex>>,
 ) -> Vec<Arc<dyn AgentTool>> {
   let mut tools = vec![
+    #[cfg(debug_assertions)]
     echo::create_echo_tool(),
     calculator::create_calculator_tool(),
     time::create_current_time_tool(),
@@ -54,6 +58,10 @@ pub fn builtin_tools_with_root_and_skills(
     fs::create_ls_tool(&fs_root),
     fs::create_glob_tool(&fs_root),
     fs::create_grep_tool(&fs_root),
+    fs::create_mkdir_tool(&fs_root),
+    fs::create_rm_tool(&fs_root),
+    fs::create_move_tool(&fs_root),
+    fs::create_copy_tool(&fs_root),
   ];
   if let Some(index) = skills {
     tools.push(skill_read::create_skill_read_tool(index));
@@ -131,8 +139,9 @@ mod tests {
 
   /// 场景：register_builtin 一次性注册全部内置工具。
   ///
-  /// 预期：get_tool_schemas 恰为 9 个工具，名称按字典序输出：
-  /// calculator / current_time / echo / edit / glob / grep / ls / read / write。
+  /// 预期：get_tool_schemas 恰为 13 个工具，名称按字典序输出：
+  /// calculator / copy / current_time / echo / edit / glob / grep / ls /
+  /// mkdir / move / read / rm / write。
   #[test]
   fn register_builtin_yields_full_sorted_toolset() {
     let tmp = TempRoot::new("builtin-register");
@@ -149,13 +158,17 @@ mod tests {
       names,
       vec![
         "calculator",
+        "copy",
         "current_time",
         "echo",
         "edit",
         "glob",
         "grep",
         "ls",
+        "mkdir",
+        "move",
         "read",
+        "rm",
         "write"
       ]
     );
@@ -182,7 +195,7 @@ mod tests {
       .into_iter()
       .map(|s| s.name)
       .collect();
-    assert_eq!(names.len(), 10);
+    assert_eq!(names.len(), 14);
     assert!(names.contains(&"skill_read".to_string()));
 
     let call = ToolCall {

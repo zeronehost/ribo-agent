@@ -295,11 +295,30 @@ impl App {
     if self.state.pending_approval.is_some() && !self.state.approval_editing {
       if key.kind == KeyEventKind::Press {
         if let Some(action) = keybindings::map_key(&key) {
-          if action == Action::Exit {
-            self.state.exiting = true;
+          match action {
+            Action::Exit => self.state.exiting = true,
+            // 浮层内容可能超出终端高度：滚动键作用于审批卡片，
+            // 渲染端按折行行数 clamp 偏移，越界按键无副作用
+            Action::ScrollUp => {
+              self.state.overlay_scroll =
+                self.state.overlay_scroll.saturating_sub(1);
+            }
+            Action::ScrollDown => {
+              self.state.overlay_scroll =
+                self.state.overlay_scroll.saturating_add(1);
+            }
+            Action::PageUp => {
+              self.state.overlay_scroll =
+                self.state.overlay_scroll.saturating_sub(10);
+            }
+            Action::PageDown => {
+              self.state.overlay_scroll =
+                self.state.overlay_scroll.saturating_add(10);
+            }
+            // 其余动作键（Esc / 提交 / 补全）在浮层态忽略：
+            // 审批必须被应答，Esc 不作决策
+            _ => {}
           }
-          // 其余动作键（Esc / 滚动 / 补全）在浮层态忽略：
-          // 审批必须被应答，Esc 不作决策
           return;
         }
         match key.code {
@@ -632,6 +651,7 @@ impl App {
   /// 设置通用浮层文本。
   fn set_overlay(&mut self, text: impl Into<String>) {
     self.state.overlay_text = Some(text.into());
+    self.state.overlay_scroll = 0;
   }
 
   /// 收到审批请求：登记挂起态（浮层接管按键）。
@@ -652,6 +672,7 @@ impl App {
       "approval request shown in tui");
     self.state.pending_approval = Some(Box::new(req));
     self.state.approval_editing = false;
+    self.state.overlay_scroll = 0;
   }
 
   /// 送出审批决策：按当前挂起请求的 `request_id` 取走 oneshot 发送。
@@ -1012,6 +1033,7 @@ mod tests {
   /// 用户消息。
   fn user_msg(text: &str) -> Message {
     Message::User(UserMessage {
+      visibility: None,
       content: UserContent::Text(text.to_string()),
       timestamp: 0,
     })
@@ -1046,6 +1068,7 @@ mod tests {
 
   fn tool_result_msg(name: &str, is_error: bool) -> Message {
     Message::ToolResult(ToolResultMessage {
+      visibility: None,
       tool_call_id: "c1".to_string(),
       tool_name: name.to_string(),
       is_error,
@@ -1957,5 +1980,86 @@ mod tests {
       .map(|c| c.symbol())
       .collect();
     assert!(!text.contains("[y]"), "编辑态不应渲染审批卡片");
+  }
+
+  // 场景（长审批卡片滚动回归）：参数展示远超终端高度时，首屏显示
+  // 卡片头部，滚动键能翻到尾部——此前浮层 Paragraph 无滚动且滚动键
+  // 被模态分支吞掉，尾部内容不可见。
+  #[tokio::test]
+  async fn approval_overlay_scrolls_long_card() {
+    let (mut app, _dir) = test_app();
+    set_running(&mut app);
+    let mut req = sample_request("req-scroll");
+    req.args_display = (1..=40)
+      .map(|i| format!("PARAM-LINE-{i:02}"))
+      .collect::<Vec<_>>()
+      .join("\n");
+    app.on_approval_request(req);
+    let mut terminal =
+      ratatui::Terminal::new(TestBackend::new(80, 12)).expect("backend");
+
+    let buffer_text = |terminal: &ratatui::Terminal<TestBackend>| -> String {
+      terminal
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|c| c.symbol())
+        .collect()
+    };
+
+    app.draw(&mut terminal).expect("draw");
+    let initial = buffer_text(&terminal);
+    assert!(initial.contains("req-scroll"), "首屏应含卡片头部");
+    assert!(!initial.contains("PARAM-LINE-39"), "尾部应在首屏之外");
+
+    // 下滚至底：卡片尾部可见，且挂起态未被滚动键误判为决策
+    for _ in 0..60 {
+      app
+        .on_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE))
+        .await;
+    }
+    app.draw(&mut terminal).expect("draw after scroll");
+    assert!(
+      buffer_text(&terminal).contains("PARAM-LINE-39"),
+      "滚动后尾部应可见"
+    );
+    assert!(app.state.pending_approval.is_some(), "滚动不应提交审批决策");
+
+    // 上滚回顶：头部重新可见，越界上滚不 panic
+    for _ in 0..60 {
+      app
+        .on_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE))
+        .await;
+    }
+    app.draw(&mut terminal).expect("draw after scroll up");
+    assert!(
+      buffer_text(&terminal).contains("req-scroll"),
+      "回到顶部后头部应可见"
+    );
+  }
+
+  // 场景：审批浮层翻页键生效、新请求重置偏移。
+  #[tokio::test]
+  async fn approval_overlay_page_keys_and_reset() {
+    let (mut app, _dir) = test_app();
+    set_running(&mut app);
+    app.on_approval_request(sample_request("req-page"));
+
+    app
+      .on_key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE))
+      .await;
+    assert_eq!(app.state.overlay_scroll, 10, "PgDn 应下翻 10 行");
+    app
+      .on_key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE))
+      .await;
+    assert_eq!(
+      app.state.overlay_scroll, 0,
+      "PgUp 应上翻 10 行并 clamp 到 0"
+    );
+
+    app.state.overlay_scroll = 99;
+    app.on_approval_request(sample_request("req-next"));
+    assert_eq!(app.state.overlay_scroll, 0, "新审批请求应重置滚动偏移");
   }
 }

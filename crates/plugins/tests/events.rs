@@ -87,6 +87,7 @@ type RiboResultAlias = ra_core::error::RiboResult<serde_json::Value>;
 /// 按生命周期顺序构造全部 11 个变体样本（与 ra-agent 事件测试同款）。
 fn all_variants() -> Vec<AgentEvent> {
   let user_message = Message::from(UserMessage {
+    visibility: None,
     content: UserContent::Text("secret-user-payload".to_string()),
     timestamp: 42,
   });
@@ -100,6 +101,7 @@ fn all_variants() -> Vec<AgentEvent> {
   })];
   assistant.stop_reason = StopReason::ToolUse;
   let tool_result = ToolResultMessage {
+    visibility: None,
     tool_call_id: "c1".to_string(),
     tool_name: "echo".to_string(),
     is_error: false,

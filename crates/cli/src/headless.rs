@@ -637,6 +637,7 @@ mod tests {
     ];
     let messages = vec![
       Message::from(UserMessage {
+        visibility: None,
         content: UserContent::Text("question".to_string()),
         timestamp: 1,
       }),
