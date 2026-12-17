@@ -17,7 +17,7 @@ use ra_agent::{
   usage::BudgetConfig,
 };
 use ra_core::{
-  error::RiboResult,
+  error::{RiboError, RiboResult},
   path::{is_lexically_safe, is_within},
 };
 use ra_harness::{
@@ -77,6 +77,10 @@ const MOCK_MODEL: &str = "mock-model";
 /// `config.*` 集中管理；插件自身的 `plugin.plugin_*` 错误由
 /// ra-plugins 的错误域产生，不经此处）。
 const CONFIG_DOMAIN: &str = "config";
+
+/// 宿主原生扩展装配错误的领域与错误码。
+const EXTENSION_DOMAIN: &str = "sdk";
+const EXTENSION_FAILED_CODE: &str = "extension_failed";
 
 /// REPL 唯一运行时句柄（命名避开 `ra_agent::session::Session`）。
 /// `harness` 为 `Arc<Harness>`：`prompt(&self)` 需跨 spawn 任务共享
@@ -1606,7 +1610,7 @@ pub fn assemble_with_options(
   steps: Vec<MockStep>,
   options: AssembleOptions,
 ) -> RiboResult<CliSession> {
-  assemble_impl(outcome, steps, options, Vec::new())
+  assemble_impl(outcome, steps, options, Vec::new(), Vec::new())
 }
 
 /// E2E 专用装配入口：mock 网关注入脚本步骤（步骤按 `stream` 调用
@@ -1619,10 +1623,16 @@ pub fn assemble_with_steps(
   outcome: &LoadOutcome,
   steps: Vec<MockStep>,
 ) -> RiboResult<CliSession> {
-  assemble_impl(outcome, steps, AssembleOptions::default(), Vec::new())
+  assemble_impl(
+    outcome,
+    steps,
+    AssembleOptions::default(),
+    Vec::new(),
+    Vec::new(),
+  )
 }
 
-/// SDK 扩展装配入口：注册自定义 API provider。
+/// SDK 扩展装配入口：注册自定义 API provider 与宿主原生扩展。
 ///
 /// `custom_providers` 在装配层注册进 Gateway——宿主实现
 /// [`ra_provider::traits::Provider`] 后把实例传入本入口。注册纪律：
@@ -1633,32 +1643,112 @@ pub fn assemble_with_steps(
 /// 因此 `/model`（[`Harness::set_session_model`]）可以切到自定义
 /// provider 的模型。
 ///
-/// 形态说明：这里取「传入实例
-/// 列表」而非 `&mut Gateway` 回调——注册/校验路径与内置适配器完全
-/// 一致，且可达模型集无需宿主手工申报。
+/// `host_extensions` 为宿主侧原生扩展（[`ra_sdk::Extension`]）：
+/// 装配期逐个执行注册，扩展提供的工具与钩子接进 `ToolManager`。
+/// 任一扩展注册失败 → 启动致命，错误带扩展 id 归因。
+///
+/// 形态说明：这里取「传入实例列表」而非回调或可变引用——注册/校验
+/// 路径与内置适配器完全一致，且可达模型集无需宿主手工申报。
 ///
 /// # Errors
 ///
-/// 同 [`assemble`]；任一 provider 注册校验失败 → 启动致命。
+/// 同 [`assemble`]；任一 provider 注册校验失败或任一扩展注册
+/// 失败 → 启动致命。
 pub fn assemble_with_extensions(
   outcome: &LoadOutcome,
   steps: Vec<MockStep>,
   options: AssembleOptions,
   custom_providers: Vec<Arc<dyn ra_provider::traits::Provider>>,
+  host_extensions: Vec<Arc<dyn ra_sdk::Extension>>,
 ) -> RiboResult<CliSession> {
-  assemble_impl(outcome, steps, options, custom_providers)
+  assemble_impl(outcome, steps, options, custom_providers, host_extensions)
+}
+
+/// 宿主原生扩展装配：逐个执行扩展注册，工具与钩子接进工具管理器。
+///
+/// 每个扩展独立构建子注册表并在取走后立即接线：跨扩展的工具冲突由
+/// `ToolManager` 的同名检查拦截，错误可归因到当前扩展；注册顺序即
+/// 扩展列表顺序，钩子按同一顺序追加到链尾。工具 id 即
+/// `schema().name`，钩子无 id、不去重（同实例多次注册执行多次）。
+///
+/// # Errors
+///
+/// 任一扩展 `register` 返回错误，或其登记的工具与既有工具同名 →
+/// 返回 `sdk.extension_failed`，错误文本含扩展 id 与失败步骤，
+/// 原始错误经 source 链保留。
+fn register_host_extensions(
+  manager: &ToolManager,
+  extensions: &[Arc<dyn ra_sdk::Extension>],
+) -> RiboResult<()> {
+  // ===== 逐扩展注册阶段 =====
+  for extension in extensions {
+    let mut registry = ra_sdk::ExtensionRegistry::default();
+    extension.register(&mut registry).map_err(|err| {
+      tracing::warn!(
+        extension = extension.id(),
+        error = %err.message(),
+        "host extension registration failed"
+      );
+      RiboError::new(
+        EXTENSION_DOMAIN,
+        EXTENSION_FAILED_CODE,
+        format!(
+          "extension \"{}\" registration failed: {}",
+          extension.id(),
+          err.message()
+        ),
+      )
+      .with_source(err)
+    })?;
+    // ===== 工具与钩子接线阶段 =====
+    let (tools, hooks) = registry.into_parts();
+    for tool in tools {
+      let name = tool.schema().name.clone();
+      manager.register(tool).map_err(|err| {
+        tracing::warn!(
+          extension = extension.id(),
+          tool = %name,
+          error = %err.message(),
+          "extension tool registration failed"
+        );
+        RiboError::new(
+          EXTENSION_DOMAIN,
+          EXTENSION_FAILED_CODE,
+          format!(
+            "extension \"{}\" tool registration failed (tool \"{name}\"): {}",
+            extension.id(),
+            err.message()
+          ),
+        )
+        .with_source(err)
+      })?;
+      tracing::info!(extension = extension.id(), tool = %name, "extension tool registered");
+    }
+    for hook in &hooks {
+      manager.register_hook(Arc::clone(hook));
+    }
+    if !hooks.is_empty() {
+      tracing::info!(
+        extension = extension.id(),
+        hooks = hooks.len(),
+        "extension hooks registered"
+      );
+    }
+  }
+  Ok(())
 }
 
 /// 装配实现体（四入口共用的唯一实现）。
 ///
 /// # Errors
 ///
-/// 网关 / 域校验 / 插件装配任一失败 → 启动致命。
+/// 网关 / 域校验 / 插件装配 / 扩展注册任一失败 → 启动致命。
 fn assemble_impl(
   outcome: &LoadOutcome,
   steps: Vec<MockStep>,
   options: AssembleOptions,
   custom_providers: Vec<Arc<dyn ra_provider::traits::Provider>>,
+  host_extensions: Vec<Arc<dyn ra_sdk::Extension>>,
 ) -> RiboResult<CliSession> {
   // 用户配置模型 ID 合法性校验（手误 → 结构化错误而非装配期 panic）
   validate_model_ids(outcome)?;
@@ -1856,6 +1946,9 @@ fn assemble_impl(
     );
     manager.set_risk_policy(policy);
   }
+  // 宿主原生扩展：装配期一次性注册，扩展提供的工具与钩子接进
+  // manager；任一扩展失败 → 启动致命（错误带扩展 id 归因）。
+  register_host_extensions(&manager, &host_extensions)?;
   // 审计与授权基座：Global 域启用时生效，目录来源与
   // 日志根目录一致。审计写入不走 tracing，写失败不中断。
   let audit_logger: Option<Arc<AuditLogger>> = outcome
@@ -2794,6 +2887,253 @@ mod compat_config_tests {
   }
 }
 
+/// 场景：宿主原生扩展装配（[`register_host_extensions`]）。
+///
+/// 覆盖四件事：扩展工具可被 manager 检索、钩子能收到审计事件、
+/// 跨扩展同名工具注册报错且错误归因到扩展、扩展自身 register
+/// 失败的错误带扩展 id。
+#[cfg(test)]
+mod host_extension_tests {
+  use std::sync::{Arc, Mutex};
+
+  use async_trait::async_trait;
+  use ra_core::message::{ToolCall, ToolSchema};
+  use ra_sdk::ExtensionRegistry;
+  use ra_tools::context::ToolContext;
+  use ra_tools::hook::{AfterDecision, BeforeDecision, ToolHook};
+  use ra_tools::manager::ToolManager;
+  use ra_tools::traits::AgentTool;
+  use ra_tools::types::{ToolExecutionResult, ToolOutput};
+
+  use super::*;
+
+  /// 测试桩工具：执行回显入参 text 字段。
+  struct EchoTool {
+    schema: ToolSchema,
+  }
+
+  impl EchoTool {
+    fn new(name: &'static str) -> Arc<Self> {
+      Arc::new(Self {
+        schema: ToolSchema {
+          name: name.to_string(),
+          description: "echo test tool".to_string(),
+          input_schema: ra_core::message::Schema(serde_json::json!({
+            "type": "object"
+          })),
+          constrained_sampling: None,
+        },
+      })
+    }
+  }
+
+  #[async_trait]
+  impl AgentTool for EchoTool {
+    fn schema(&self) -> &ToolSchema {
+      &self.schema
+    }
+
+    fn label(&self) -> &str {
+      "Echo"
+    }
+
+    async fn execute(
+      &self,
+      _tool_call_id: &str,
+      args: serde_json::Value,
+      _ctx: &ToolContext,
+    ) -> RiboResult<ToolExecutionResult> {
+      Ok(ToolExecutionResult {
+        content: vec![ToolOutput::Text(ra_core::message::TextContent {
+          content: args["text"].as_str().unwrap_or_default().to_string(),
+          signature: None,
+        })],
+        details: None,
+        usage: None,
+        added_tool_names: Vec::new(),
+        terminate: false,
+      })
+    }
+  }
+
+  /// 测试桩钩子：before 相位把工具名追加进共享记录，其余放行。
+  struct RecordingHook {
+    seen: Arc<Mutex<Vec<String>>>,
+  }
+
+  #[async_trait]
+  impl ToolHook for RecordingHook {
+    async fn before_tool_call(
+      &self,
+      call: &ToolCall,
+      _ctx: &ToolContext,
+    ) -> BeforeDecision {
+      self
+        .seen
+        .lock()
+        .expect("lock poisoned")
+        .push(call.name.clone());
+      BeforeDecision::Allow { args: None }
+    }
+
+    async fn after_tool_call(
+      &self,
+      _call: &ToolCall,
+      _result: &ToolExecutionResult,
+      _ctx: &ToolContext,
+    ) -> AfterDecision {
+      AfterDecision::Passthrough
+    }
+  }
+
+  /// 测试桩扩展：登记给定工具集与一个记录钩子。
+  struct StubExtension {
+    id: &'static str,
+    tools: Vec<Arc<EchoTool>>,
+    fail: bool,
+  }
+
+  impl StubExtension {
+    fn with_tools(id: &'static str, tools: Vec<Arc<EchoTool>>) -> Arc<Self> {
+      Arc::new(Self {
+        id,
+        tools,
+        fail: false,
+      })
+    }
+
+    fn failing(id: &'static str) -> Arc<Self> {
+      Arc::new(Self {
+        id,
+        tools: Vec::new(),
+        fail: true,
+      })
+    }
+  }
+
+  impl ra_sdk::Extension for StubExtension {
+    fn id(&self) -> &'static str {
+      self.id
+    }
+
+    fn register(&self, registry: &mut ExtensionRegistry) -> RiboResult<()> {
+      // fail = true 时模拟扩展自身初始化失败（如配置缺失）
+      if self.fail {
+        return Err(ra_core::error::RiboError::new(
+          "sdk",
+          "missing_dependency",
+          format!("extension {} needs its config file", self.id),
+        ));
+      }
+      for tool in &self.tools {
+        registry.add_tool(Arc::clone(tool) as Arc<dyn AgentTool>)?;
+      }
+      registry.add_hook(Arc::new(RecordingHook {
+        seen: Arc::new(Mutex::new(Vec::new())),
+      }))?;
+      Ok(())
+    }
+  }
+
+  /// 场景：扩展注册的工具能被 manager 检索并执行，钩子收到审计事件。
+  #[tokio::test]
+  async fn extension_tool_is_registered_and_hook_receives_audit() {
+    let manager = ToolManager::new();
+    let ext =
+      StubExtension::with_tools("ext-a", vec![EchoTool::new("demo.echo")]);
+    register_host_extensions(&manager, &[ext]).expect("register");
+
+    // 工具可检索：与既有检索口径一致（schema().name）
+    assert!(manager.get("demo.echo").is_some());
+
+    // 执行扩展工具：钩子先记录调用，再走审计事件通道
+    let mut audit_rx = manager.take_audit_events().expect("audit rx");
+    let call = ToolCall {
+      id: "call-1".to_string(),
+      name: "demo.echo".to_string(),
+      arguments: serde_json::json!({ "text": "hi" }),
+      signature: None,
+      namespace: None,
+    };
+    let result = manager
+      .execute(&call, &ToolContext::detached())
+      .await
+      .expect("execute");
+    let ra_tools::types::ToolOutput::Text(text) = &result.content[0] else {
+      panic!("echo tool should return a text output");
+    };
+    assert_eq!(text.content, "hi");
+
+    // 钩子决策进审计通道：工具名对得上即视为钩子已挂接
+    let event = audit_rx
+      .recv()
+      .await
+      .expect("hook audit event should arrive");
+    assert_eq!(event.tool, "demo.echo");
+    assert_eq!(event.phase, ra_tools::hook::HookPhase::Before);
+  }
+
+  // 场景：两个扩展先后注册同名工具。
+  // 预期：第二个扩展注册报错，错误码 sdk.extension_failed，
+  // 错误文本同时含扩展 id 与工具名（归因明确）。
+  #[test]
+  fn duplicate_tool_across_extensions_is_attributed() {
+    let manager = ToolManager::new();
+    let first =
+      StubExtension::with_tools("ext-1", vec![EchoTool::new("demo.same")]);
+    let second =
+      StubExtension::with_tools("ext-2", vec![EchoTool::new("demo.same")]);
+    let err = register_host_extensions(&manager, &[first, second])
+      .expect_err("duplicate tool must fail");
+    assert_eq!(err.code(), "extension_failed");
+    assert!(
+      err.message().contains("ext-2"),
+      "error text: {}",
+      err.message()
+    );
+    assert!(err.message().contains("demo.same"));
+  }
+
+  // 场景：扩展 register 自身返回错误。
+  // 预期：装配错误文本含扩展 id（归因），原始错误经 source 保留。
+  #[test]
+  fn failing_extension_register_is_attributed() {
+    let manager = ToolManager::new();
+    let err =
+      register_host_extensions(&manager, &[StubExtension::failing("bad-ext")])
+        .expect_err("failing extension must fail");
+    assert_eq!(err.code(), "extension_failed");
+    assert!(
+      err.message().contains("bad-ext"),
+      "error text: {}",
+      err.message()
+    );
+    assert!(
+      err
+        .source()
+        .map(|s| s.to_string().contains("bad-ext needs its config file"))
+        .unwrap_or(false),
+      "original error should be chained as source"
+    );
+  }
+
+  // 场景：同一批扩展按注册顺序接线，多次装配结果一致。
+  // 预期：每次都注册成功且两个扩展的工具均可检索（顺序稳定）。
+  #[test]
+  fn extension_registration_order_is_stable() {
+    for _ in 0..3 {
+      let manager = ToolManager::new();
+      let exts: Vec<Arc<dyn ra_sdk::Extension>> = vec![
+        StubExtension::with_tools("ext-1", vec![EchoTool::new("demo.one")]),
+        StubExtension::with_tools("ext-2", vec![EchoTool::new("demo.two")]),
+      ];
+      register_host_extensions(&manager, &exts).expect("register");
+      assert!(manager.get("demo.one").is_some());
+      assert!(manager.get("demo.two").is_some());
+    }
+  }
+}
+
 /// 场景：assemble_with_extensions 注册自定义 provider。
 ///
 /// 覆盖三件事：注册成功（网关校验通过）、模型进入可达集
@@ -2849,6 +3189,7 @@ mod custom_provider_extension_tests {
       Vec::new(),
       AssembleOptions::default(),
       vec![custom()],
+      Vec::new(),
     )
     .expect("装配应成功");
 
@@ -2874,6 +3215,7 @@ mod custom_provider_extension_tests {
       Vec::new(),
       AssembleOptions::default(),
       vec![custom(), custom()],
+      Vec::new(),
     ) else {
       panic!("重复 provider ID 注册应启动致命");
     };

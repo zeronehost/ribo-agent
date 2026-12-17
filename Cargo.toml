@@ -119,6 +119,7 @@ syn = { version = "2", features = ["full"] }
 ra-core = { path = "./crates/core" }
 ra-provider = { path = "./crates/provider" }
 ra-tools = { path = "./crates/tools" }
+ra-sdk = { path = "./crates/sdk" }
 ra-agent = { path = "./crates/agent" }
 ra-harness = { path = "./crates/harness" }
 ra-cli = { path = "./crates/cli" }

@@ -56,6 +56,12 @@
   cargo run -p ra-harness --example harness_fallback
   ```
 
+- **sdk-demo**：原生扩展示例（外部 crate 视角）：实现 `ra_sdk::Extension` 注册回显工具与记录钩子，测试覆盖注册表语义与经 `ToolManager` 的全链路执行。详见[原生扩展](./sdk-extensions.md)。
+
+  ```bash
+  cargo test -p sdk-demo
+  ```
+
 ## 需要真实密钥
 
 - **gateway_openai**：配置 `base_url` / `api_key` / `model` 后经网关请求真实 OpenAI 兼容端点，演示 SSE 流消费与用量统计。

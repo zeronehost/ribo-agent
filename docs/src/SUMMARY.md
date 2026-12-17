@@ -25,6 +25,7 @@
 - [插件装配、签名与发布](./plugin-release.md)
 - [插件安全模型](./plugin-security.md)
 - [性能与资源限额](./plugin-performance.md)
+- [原生扩展（ra-sdk）](./sdk-extensions.md)
 - [项目开发指南](./development.md)
 
 ---
