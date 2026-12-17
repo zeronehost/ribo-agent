@@ -109,6 +109,7 @@ api_key     = "$GW_KEY"
 supports_usage_in_streaming = false   # 默认 true；网关不认 stream_options 直接 400 时关闭
 max_tokens_field = "none"             # auto | max_tokens | max_completion_tokens | max_output_tokens | none
 supports_strict_mode = false          # 默认 true；网关不支持 strict 时关闭（schema 约束仍下发，靠本地校验兜底）
+# prompt_cache = true                  # 默认 false；请求侧 prompt caching（见下）
 
 [[providers.models]]
 id = "your-model-name"
@@ -128,6 +129,14 @@ id = "your-model-name"
 - `supports_strict_mode`：`false` 时 `response_format`（chat）与
   `text.format`（responses）仍下发 schema 约束，但省略 `strict`
   键，强校验靠本地修复重试兜底。anthropic 本就是软约束，无操作。
+- `prompt_cache`：`true` 时请求侧 prompt caching 开启（当前仅
+  `anthropic` adapter 消费）：system prompt 的 content block 上附
+  `cache_control`（ephemeral，5 分钟档），同一会话 system prompt
+  未变化时第二轮命中缓存，降低重复输入成本。命中效果看
+  `Usage.cache_read` 非零，不能只看请求成功。`openai-chat` /
+  `openai-responses` 无对应能力，开启时静默跳过（debug 日志）。
+  长跑会话成本敏感时建议对 anthropic 通道开启；缓存失效语义由
+  服务端管理（system prompt 内容变化即前缀失效），无需本地维护。
 
 排查建议：网关返回 400 且报文提到 `stream_options` / `strict` /
 `max_completion_tokens` 等不认识的字段时，按上面三项逐个关闭。

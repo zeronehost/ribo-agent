@@ -7,6 +7,7 @@
 
 ### 新增（Added）
 
+- **请求侧 prompt caching（第 24 项）**：此前只解析响应里的缓存用量，不主动下发缓存控制。现 `[providers.compat].prompt_cache`（默认 `false`）开启后，Anthropic adapter 在 system prompt 的 content block text block 上附 `cache_control: {"type": "ephemeral"}`（5 分钟档）——标记必须落在 block 上，放消息顶层或字符串形态会被服务端静默忽略；同一会话 system prompt 未变化时第二轮命中缓存，降低重复输入的 token 成本。OpenAI 系 adapter 无对应能力，开关开启时静默跳过（debug 日志）。Anthropic 用量解析补 `cache_read_input_tokens` / `cache_creation_input_tokens`：`input` 保持 `input_tokens` 原值（Anthropic 语义不含缓存，不从 input 扣减），`total_tokens` 保持 0（API 不上报总量），`context_tokens()` 走分量求和兜底。请求级 `StreamOptions.cache_control` 为可选覆盖位，未设置时由 compat 开关决定。配置默认关闭，未配置的 provider 请求体逐字段不变。
 - **`[memory].extractor = "llm"` 模型记忆提取器**：此前该字段虽接受 `llm` 字符串，但只有 `rule` 真正生效，填 `llm` 时只打一条告警就静默退回规则提取，用户以为启用了模型提取而实际没有。现新增 `LlmExtractor`，在回合闭合后复用结构化输出通道调用主模型，一次性从本回合用户消息中提取稳定偏好、身份与事实，能覆盖规则句式识别不到的隐含表达；输出按来源消息序号映射回原始下标生成确定性 id 与时间戳占位，与规则提取器共用同一 Store 和水位。模型调用失败、输出不合规或序号越界都不阻断用户回合：失败保留投影水位、下次启动重试，越界条目跳过，非法取值由配置解析层降级为 `rule` 并告警。默认仍为 `rule`，不产生额外模型调用。配置模板与文档同步说明。
 
 ### 变更（Changed）

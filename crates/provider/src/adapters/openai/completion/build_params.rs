@@ -34,6 +34,17 @@ pub(super) fn build(
   options: &StreamOptions,
   compat: &CompatConfig,
 ) -> serde_json::Value {
+  // 决策六（62 号设计）：本 adapter 无显式缓存控制能力，请求侧缓存
+  // 标记一律不下发。配置开启或请求级设置属于按 provider 误配 / 试探，
+  // 静默跳过（debug 日志，不告警——开关本来就按 provider 配置，
+  // 未支持是正常状态）。
+  if compat.prompt_cache || options.cache_control.is_some() {
+    tracing::debug!(
+      "cache control requested but this adapter has no cache-control \
+       capability; skipped"
+    );
+  }
+
   // 消息序列
   // 预留 1 个位置给系统提示，减少扩容。
   let mut messages = Vec::with_capacity(context.message.len() + 1);
@@ -532,6 +543,7 @@ mod tests {
       supports_usage_in_streaming: usage,
       max_tokens_field: field,
       supports_strict_mode: strict,
+      ..CompatConfig::default()
     }
   }
 

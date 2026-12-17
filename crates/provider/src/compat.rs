@@ -1,11 +1,13 @@
 //! Provider 兼容开关。
 //!
 //! 给「号称 OpenAI 兼容」的内网网关提供 per-provider 的小差异配置：
-//! 不改代码、只改配置即可关闭网关不认的字段。三项开关：
+//! 不改代码、只改配置即可关闭网关不认的字段。四项开关：
 //!
 //! - [`CompatConfig::supports_usage_in_streaming`]：流式 usage 尾帧；
 //! - [`CompatConfig::max_tokens_field`]：输出上限字段名；
-//! - [`CompatConfig::supports_strict_mode`]：结构化输出 strict 语义。
+//! - [`CompatConfig::supports_strict_mode`]：结构化输出 strict 语义；
+//! - [`CompatConfig::prompt_cache`]：请求侧 prompt caching（当前仅
+//!   Anthropic adapter 消费：system content block 附 `cache_control`）。
 //!
 //! 默认值全部等于未引入本模块前的行为：不声明 compat 的配置零变化。
 //! 不做网关探测自动推断——内网环境探测请求本身可能被拒，显式声明更可靠。
@@ -69,6 +71,11 @@ pub struct CompatConfig {
   /// 结构化输出是否下发 strict 语义。`false` 时格式约束仍下发
   ///（schema 照常），strict 键省略，靠 `structured_call` 本地校验兜底。
   pub supports_strict_mode: bool,
+  /// 请求侧 prompt caching 开关。`true` 时 Anthropic adapter 在 system
+  /// content block 的 text block 上附 `cache_control`（ephemeral，5 分钟
+  /// 档）；OpenAI 系 adapter 无对应能力，静默跳过（debug 日志）。请求级
+  /// `StreamOptions.cache_control` 显式设置时优先于本开关。
+  pub prompt_cache: bool,
 }
 
 impl Default for CompatConfig {
@@ -77,6 +84,7 @@ impl Default for CompatConfig {
       supports_usage_in_streaming: true,
       max_tokens_field: MaxTokensField::Auto,
       supports_strict_mode: true,
+      prompt_cache: false,
     }
   }
 }
@@ -92,6 +100,7 @@ mod tests {
     assert!(compat.supports_usage_in_streaming);
     assert_eq!(compat.max_tokens_field, MaxTokensField::Auto);
     assert!(compat.supports_strict_mode);
+    assert!(!compat.prompt_cache, "缓存开关默认关闭（零行为变化基线）");
   }
 
   /// 场景：配置字符串解析（含空串等价 auto 与大小写不敏感）。

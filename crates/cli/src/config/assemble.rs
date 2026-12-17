@@ -694,6 +694,7 @@ fn compat_config_for(entry: &ProviderEntry) -> RiboResult<CompatConfig> {
     supports_usage_in_streaming: schema.supports_usage_in_streaming,
     max_tokens_field: field,
     supports_strict_mode: schema.supports_strict_mode,
+    prompt_cache: schema.prompt_cache,
   })
 }
 
@@ -2607,6 +2608,7 @@ mod compat_config_tests {
       supports_usage_in_streaming: false,
       max_tokens_field: "max_completion_tokens".into(),
       supports_strict_mode: false,
+      ..Default::default()
     };
     let config = compat_config_for(&entry("openai-chat", Some(schema)))
       .expect("chat accepts all variants");
@@ -2624,6 +2626,7 @@ mod compat_config_tests {
         supports_usage_in_streaming: true,
         max_tokens_field: value.into(),
         supports_strict_mode: true,
+        ..Default::default()
       };
       let err = compat_config_for(&entry("anthropic", Some(schema)))
         .expect_err("anthropic must reject incompatible field names");
@@ -2635,6 +2638,7 @@ mod compat_config_tests {
         supports_usage_in_streaming: true,
         max_tokens_field: value.into(),
         supports_strict_mode: true,
+        ..Default::default()
       };
       assert!(
         compat_config_for(&entry("anthropic", Some(schema))).is_ok(),
@@ -2650,6 +2654,7 @@ mod compat_config_tests {
       supports_usage_in_streaming: true,
       max_tokens_field: "bogus".into(),
       supports_strict_mode: true,
+      ..Default::default()
     };
     let err =
       compat_config_for(&entry("openai-chat", Some(schema))).unwrap_err();

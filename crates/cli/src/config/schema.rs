@@ -156,6 +156,13 @@ pub struct CompatSchema {
   /// 结构化输出是否下发 strict 语义，默认 `true`。
   #[serde(default = "default_true")]
   pub supports_strict_mode: bool,
+  /// 请求侧 prompt caching 开关，默认 `false`。开启后 Anthropic
+  /// adapter 在 system content block 的 text block 上附 `cache_control`
+  ///（ephemeral，5 分钟档）；OpenAI 系 adapter 无对应能力，静默跳过。
+  /// 放 compat 段而非独立 `[providers.cache]` 的理由：缓存是 provider
+  /// 能力兼容项，与本段既有开关语义一致，不为此新建配置段。
+  #[serde(default)]
+  pub prompt_cache: bool,
 }
 
 impl Default for CompatSchema {
@@ -164,6 +171,7 @@ impl Default for CompatSchema {
       supports_usage_in_streaming: true,
       max_tokens_field: String::new(),
       supports_strict_mode: true,
+      prompt_cache: false,
     }
   }
 }

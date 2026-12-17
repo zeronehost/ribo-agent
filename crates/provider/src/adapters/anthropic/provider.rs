@@ -91,8 +91,12 @@ impl Provider for AnthropicProvider {
     // 构造请求（PreStream）
     // 端点取自模型快照；鉴权外附加头（模型 header + extra_headers）
     // 由 send_stream 统一追加。
-    let body =
-      crate::adapters::anthropic::build_params::build(model, context, options);
+    let body = crate::adapters::anthropic::build_params::build(
+      model,
+      context,
+      options,
+      &self.compat,
+    );
     let endpoint =
       format!("{}/v1/messages", model.base_url.trim_end_matches('/'));
 
