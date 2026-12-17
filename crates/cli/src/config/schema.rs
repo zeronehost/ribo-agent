@@ -61,6 +61,68 @@ impl Default for ServerSchema {
   }
 }
 
+/// `[webhooks]` 层：终态事件 Webhook 投递配置（默认空列表 = 不投递）。
+///
+/// 独立成段而非挂 `[server]`：Webhook 不只在 serve 模式用，CLI 单次
+/// 运行同样投递。URL / token 的 `$ENV` 展开与地址范围校验在装配期完成
+///（`config.invalid_webhook` fail-fast），本层只收原始值。
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct WebhooksSchema {
+  /// 投递端点列表。
+  pub endpoints: Vec<WebhookEndpointSchema>,
+  /// 投递并发上限（进程级，所有端点共享）；0 视为 1。
+  pub max_concurrency: usize,
+  /// 是否允许内网 / 回环 / 链路本地目标，默认 `false`（公网部署保持
+  /// `false` 防 SSRF；本地与内网 CI 显式开启）。开启后装配期与投递前
+  /// 的地址复验均跳过。
+  pub allow_private_hosts: bool,
+}
+
+impl Default for WebhooksSchema {
+  fn default() -> Self {
+    Self {
+      endpoints: Vec::new(),
+      max_concurrency: 4,
+      allow_private_hosts: false,
+    }
+  }
+}
+
+/// `[[webhooks.endpoints]]` 单条目。
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct WebhookEndpointSchema {
+  /// 目标 URL；支持 `$ENV_NAME` 占位（装配期展开，未设置即启动报错）。
+  pub url: String,
+  /// 触发投递的事件标签；第一版只支持 `agent_end`，其他值忽略并记
+  /// debug。空列表视为默认 `["agent_end"]`。
+  pub events: Vec<String>,
+  /// Bearer token；支持 `$ENV_NAME` 引用，投递时作为
+  /// `Authorization: Bearer <token>` 发出，不落日志。第一版只做静态
+  /// bearer，不做 HMAC 签名（跨信任域投递需求另排）。
+  pub auth_token: Option<String>,
+  /// 单次请求超时秒数。
+  pub timeout_secs: u64,
+  /// 最大重试次数（不含首次）；仅网络错误与 5xx 重试，4xx 不重试。
+  pub max_retries: u32,
+  /// 重试基础退避毫秒（指数退避 + 抖动，封顶 30s）。
+  pub retry_backoff_ms: u64,
+}
+
+impl Default for WebhookEndpointSchema {
+  fn default() -> Self {
+    Self {
+      url: String::new(),
+      events: vec!["agent_end".to_string()],
+      auth_token: None,
+      timeout_secs: 10,
+      max_retries: 3,
+      retry_backoff_ms: 500,
+    }
+  }
+}
+
 /// global 层：全局域开关与目录。
 ///
 /// `enabled` 默认 `true`，但全局目录不存在时自动禁用（非致命，不主动创建）。

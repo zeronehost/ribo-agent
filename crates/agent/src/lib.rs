@@ -8,6 +8,8 @@
 //! - [`abort`]：`CancellationToken` 树形取消句柄，贯穿 LLM 流与工具执行；
 //! - [`session`]：内存会话容器（转录、串行锁、取消根、过期清理）；
 //! - [`events`] / [`emit`]：生命周期事件定义与广播 / 收集实现；
+//! - [`webhook`]：终态事件 Webhook egress（payload 白名单、有界队列、
+//!   重试与 DNS 复验）；
 //! - [`adapter`]：ra-tools `ToolManager` 到 [`traits::ToolProvider`] 的适配；
 //! - [`agent`]：`BaseAgent` 门面（组装依赖、重入拒绝、注入与取消入口）；
 //! - [`turn_state`]：回合进行中阶段、轮级进度与阶段快照。
@@ -35,3 +37,4 @@ pub mod traits;
 pub mod turn_state;
 pub mod types;
 pub mod usage;
+pub mod webhook;

@@ -1133,6 +1133,7 @@ mod tests {
     });
     app.apply_event(&AgentEvent::AgentEnd {
       messages: Vec::new(),
+      outcome: ra_agent::types::LoopOutcome::Completed,
     });
 
     // 气泡快照：User → Assistant(聚合文本) → ToolResult
@@ -1194,6 +1195,7 @@ mod tests {
 
     app.apply_event(&AgentEvent::AgentEnd {
       messages: Vec::new(),
+      outcome: ra_agent::types::LoopOutcome::Completed,
     });
     assert_eq!(app.state.turn_phase, None);
     assert!(!app.state.status.in_flight);
@@ -1943,6 +1945,7 @@ mod tests {
     assert!(app.state.pending_approval.is_some());
     app.apply_event(&AgentEvent::AgentEnd {
       messages: Vec::new(),
+      outcome: ra_agent::types::LoopOutcome::Completed,
     });
     assert!(app.state.pending_approval.is_none());
     assert!(!app.state.approval_editing);

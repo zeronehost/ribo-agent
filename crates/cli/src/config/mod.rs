@@ -23,7 +23,7 @@ pub use schema::{
   GlobalSchema, HarnessLayerSchema, MemorySchema, PluginAclSchema,
   PluginEntrySchema, PluginVerifySchema, PluginsSchema, ProviderEntry,
   ProviderSchema, RetrySchema, RoutingSchema, ServerSchema, SessionSchema,
-  ToolsSchema,
+  ToolsSchema, WebhookEndpointSchema, WebhooksSchema,
 };
 
 use self::credentials::AuthConfig;
@@ -159,6 +159,8 @@ pub struct LoadOutcome {
   pub approval: ApprovalSchema,
   /// server 层：HTTP 服务模式的绑定地址与 token 映射。
   pub server: ServerSchema,
+  /// webhooks 层：终态事件 Webhook 投递端点（默认空 = 不投递）。
+  pub webhooks: WebhooksSchema,
   /// 运行模式。
   pub mode: ConfigMode,
   /// 局部降级与回退原因（启动横幅逐条展示）。
@@ -693,6 +695,8 @@ impl LoadOutcome {
       load_layer(table.as_ref(), "approval", &mut warnings);
     let server: ServerSchema =
       load_layer(table.as_ref(), "server", &mut warnings);
+    let webhooks: WebhooksSchema =
+      load_layer(table.as_ref(), "webhooks", &mut warnings);
     if let Some(dir) = cli_root {
       harness.root = dir.to_path_buf(); // CLI 参数覆盖
       origins.set("harness.root", ConfigOrigin::Cli);
@@ -722,6 +726,7 @@ impl LoadOutcome {
       memory,
       approval,
       server,
+      webhooks,
       mode: ConfigMode::Real,
       warnings,
       origins,

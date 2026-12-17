@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use dashmap::DashMap;
 use tokio::sync::broadcast;
 
-use crate::{events::AgentEvent, traits::AgentEmitter};
+use crate::{events::AgentEvent, traits::AgentEmitter, webhook::WebhookEgress};
 
 /// 会话级事件中心：按会话键维护独立广播通道，供服务模式隔离事件流。
 ///
@@ -22,6 +22,9 @@ pub struct SessionEventHub {
   /// 会话级宿主投影帧通道（如审批请求的 `approval_request` 帧）：
   /// 载荷为已序列化的 JSON 帧，独立于 [`AgentEvent`] 12 变体。
   notifications: Arc<DashMap<String, broadcast::Sender<serde_json::Value>>>,
+  /// Webhook egress 出口（与插件订阅平级的独立通道）：`None` = 未配置，
+  /// 零开销。有值时 `emit` 对终态事件做旁路入队，网络 IO 在后台 task。
+  webhook: Option<WebhookEgress>,
   buffer: usize,
 }
 
@@ -31,6 +34,7 @@ impl SessionEventHub {
     Self {
       channels: Arc::new(DashMap::new()),
       notifications: Arc::new(DashMap::new()),
+      webhook: None,
       buffer,
     }
   }
@@ -52,7 +56,13 @@ impl SessionEventHub {
   }
 
   /// 向指定会话投递事件；无订阅者时静默丢弃（记 debug）。
+  ///
+  /// 配置了 webhook egress 时，`AgentStart` / `AgentEnd` 同步旁路入队
+  ///（有界队列，满丢最旧；网络 IO 在后台 task，不进入本调用路径）。
   pub fn emit(&self, session_key: &str, event: AgentEvent) {
+    if let Some(webhook) = &self.webhook {
+      webhook.observe(session_key, &event);
+    }
     if let Some(sender) = self.channels.get(session_key)
       && let Err(err) = sender.send(event)
     {
@@ -62,6 +72,13 @@ impl SessionEventHub {
         "session event dropped: no subscribers"
       );
     }
+  }
+
+  /// 注入 webhook egress 出口（装配期一次性调用）。
+  ///
+  /// 由装配层从 `[webhooks]` 配置构造；未调用时保持 `None`（零行为变化）。
+  pub fn set_webhook_egress(&mut self, egress: Option<WebhookEgress>) {
+    self.webhook = egress;
   }
 
   /// 订阅指定会话的宿主投影帧流（首次订阅时建通道）。
@@ -284,6 +301,7 @@ mod tests {
     emitter
       .emit(AgentEvent::AgentEnd {
         messages: Vec::new(),
+        outcome: crate::types::LoopOutcome::Completed,
       })
       .await;
 

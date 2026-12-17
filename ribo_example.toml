@@ -209,3 +209,21 @@ include_environment = true     # 默认 true，系统提示注入 <environment> 
 # max_sse_connections = 32       # 可选不配置 = 不限；并发 SSE 连接上限，占满后新连接
 #                                # 429 + server.sse_limit，连接结束名额即时归还；
 #                                # 公网部署建议设置
+
+# ── webhooks 层（终态事件 Webhook 投递，CLI 与 serve 均生效）──
+# [webhooks]
+# allow_private_hosts = false    # 默认 false：拒绝内网/回环目标（防 SSRF），
+#                                # 且每次投递前重新解析复验 IP（防 DNS rebinding）；
+#                                # 本地/内网 CI 显式置 true
+# max_concurrency = 4            # 投递并发上限（进程级，所有端点共享）
+# [[webhooks.endpoints]]
+# url = "$CI_WEBHOOK_URL"        # 支持 $ENV 展开；未设置即启动报错（config.invalid_webhook）
+#                                # 只接受 http/https；scheme 缺失、主机空、解析失败启动报错
+# events = ["agent_end"]         # 第一版只支持 agent_end（回合结束终态），其他标签忽略
+# auth_token = "$CI_WEBHOOK_TOKEN"  # Bearer token，支持 $ENV 展开，不落日志；
+#                                # 只做静态 bearer，不做 HMAC 签名
+# timeout_secs = 10              # 单次请求超时
+# max_retries = 3                # 重试次数（不含首次）；仅网络错误与 5xx 重试，4xx 不重试
+# retry_backoff_ms = 500         # 退避基数（指数退避 + 抖动，封顶 30s）
+# payload 固定白名单：event / session_key / timestamp / status / stats
+#（message_count / tool_call_count / duration_ms），不携带消息正文与工具参数

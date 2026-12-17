@@ -92,9 +92,10 @@ pub fn event_to_json(event: &AgentEvent) -> Value {
       "message": message,
       "tool_results": tool_results,
     }),
-    AgentEvent::AgentEnd { messages } => json!({
+    AgentEvent::AgentEnd { messages, outcome } => json!({
       "type": "agent_end",
       "messages": messages,
+      "outcome": outcome.as_str(),
     }),
   }
 }
@@ -170,6 +171,7 @@ mod tests {
       },
       AgentEvent::AgentEnd {
         messages: vec![user_message()],
+        outcome: crate::types::LoopOutcome::Completed,
       },
     ];
     for event in events {
@@ -194,5 +196,23 @@ mod tests {
     let decoded: Message = serde_json::from_value(value["message"].clone())
       .expect("message payload should deserialize");
     assert_eq!(decoded, user_message());
+  }
+
+  // 场景：AgentEnd 的 outcome 字段输出序列化层 snake_case。
+  // 预期：completed / failed 分别映射为对应字符串（webhook 与 headless
+  // JSON 消费者据此区分成败）。
+  #[test]
+  fn agent_end_outcome_serializes_snake_case() {
+    for (outcome, expected) in [
+      (crate::types::LoopOutcome::Completed, "completed"),
+      (crate::types::LoopOutcome::Aborted, "aborted"),
+      (crate::types::LoopOutcome::Failed, "failed"),
+    ] {
+      let value = event_to_json(&AgentEvent::AgentEnd {
+        messages: Vec::new(),
+        outcome,
+      });
+      assert_eq!(value["outcome"].as_str(), Some(expected));
+    }
   }
 }

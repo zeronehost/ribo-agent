@@ -101,10 +101,16 @@ pub enum AgentEvent {
     /// 本轮工具结果（源顺序；无工具调用时为空）。
     tool_results: Vec<ToolResultMessage>,
   },
-  /// 一次运行结束，携带本次新增消息（转录序）。
+  /// 一次运行结束，携带本次新增消息与结束原因（转录序）。
+  ///
+  /// 失败不是独立事件变体：`AgentEnd` 是唯一终态，失败语义由
+  /// `outcome` 表达（`LoopOutcome::Failed` 等），与 `LoopReport.outcome`
+  /// 同源——webhook / headless JSON 消费者据此区分成功与失败。
   AgentEnd {
     /// 本次运行新增的全部消息。
     messages: Vec<Message>,
+    /// 结束原因；与 `LoopReport.outcome` 一致。
+    outcome: crate::types::LoopOutcome,
   },
 }
 
@@ -241,6 +247,7 @@ mod tests {
       },
       AgentEvent::AgentEnd {
         messages: Vec::new(),
+        outcome: crate::types::LoopOutcome::Completed,
       },
     ]
   }

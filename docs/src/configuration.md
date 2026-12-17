@@ -501,6 +501,55 @@ SSE 客户端断开时是否取消进行中的回合（仅 `?stream=1` 的单次
 
 并发 SSE 连接上限（覆盖 `?stream=1` 单次运行流与 `/events` 会话级订阅）。占满后新连接返回 429 与 `server.sse_limit`；连接结束或断开后名额即时归还。公网部署建议设置。见[HTTP 服务模式](./server.md)的「公网部署防护」。
 
+## webhooks 层
+
+终态事件 Webhook 投递：把回合结束事件（`agent_end`）推给外部 CI / 告警端点。CLI 单次运行与 serve 模式都生效；不配置端点时零开销。
+
+投递语义（第一版边界）：
+
+- **只投递终态**：仅 `agent_end` 一个标签；`events` 里填其他标签会被忽略（记 debug 日志，不报错）。细粒度事件流请走 serve 模式的 SSE。
+- **payload 固定白名单**：`event`（固定 `agent_end`）、`session_key`、`timestamp`、`status`（`completed` / `aborted` / `failed`）、`stats`（`message_count` / `tool_call_count` / `duration_ms`）。不携带消息正文、工具参数、模型名与 URL。
+- **失败不阻塞主流程**：投递走后台任务，端点挂掉不影响回合。网络错误与 5xx 按配置重试（指数退避 + 抖动，封顶 30s），4xx 不重试；重试耗尽记 warn 日志（session key、host、错误类型），不做离线补发。
+- **鉴权只做静态 bearer**：`auth_token` 展开后作为 `Authorization: Bearer <token>` 发出。**不做 HMAC 签名与防重放**，跨信任域投递需求另行评估。
+- **多租户边界**：端点配置是进程级的，serve 模式下所有会话都往同一组端点投递（payload 里以 `session_key` 区分）。
+
+### webhooks.endpoints
+
+- 类型：`[[webhooks.endpoints]]` 数组
+- 默认值：空数组（不投递）
+
+每个条目为一个投递端点：
+
+```toml
+[webhooks]
+allow_private_hosts = false      # 公网部署保持 false
+max_concurrency = 4              # 投递并发上限（进程级）
+
+[[webhooks.endpoints]]
+url = "$CI_WEBHOOK_URL"          # 支持 $ENV 展开；未设置即启动报错
+events = ["agent_end"]           # 第一版只支持 agent_end
+auth_token = "$CI_WEBHOOK_TOKEN" # 支持 $ENV 展开；不落日志
+timeout_secs = 10                # 单次请求超时
+max_retries = 3                  # 重试次数（不含首次），仅网络错误与 5xx
+retry_backoff_ms = 500           # 退避基数（指数退避，封顶 30s）
+```
+
+URL 装配期校验：只接受 `http` / `https`；scheme 缺失、主机名空、解析失败一律启动报错（`config.invalid_webhook`）。
+
+### webhooks.allow_private_hosts
+
+- 类型：`bool`
+- 默认值：`false`
+
+是否允许内网 / 回环 / 链路本地目标地址。`false` 时装配期校验 host 解析结果，且**每次投递前重新解析并复验 IP**（防 DNS rebinding），命中私网地址即拒绝启动或丢弃投递。本地与内网 CI 需显式置 `true`（并自行承担内网端点的信任边界）。公网部署保持 `false`。
+
+### webhooks.max_concurrency
+
+- 类型：`usize`
+- 默认值：`4`
+
+投递并发上限（进程级，所有端点共享），防止端点较多时打满连接。
+
 ## tools 层
 
 ### tools.builtin_enabled

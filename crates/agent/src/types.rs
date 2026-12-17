@@ -324,6 +324,20 @@ pub enum LoopOutcome {
   Failed,
 }
 
+impl LoopOutcome {
+  /// 序列化层的 snake_case 拼写（`completed` / `aborted` / `failed`）。
+  ///
+  /// 仅供事件 JSON 化（`events_json`）与 webhook payload 等**序列化层**
+  /// 使用；Rust 侧代码比较 outcome 一律用枚举变体，不比较字符串。
+  pub fn as_str(&self) -> &'static str {
+    match self {
+      Self::Completed => "completed",
+      Self::Aborted => "aborted",
+      Self::Failed => "failed",
+    }
+  }
+}
+
 /// 一次运行的产出报告。
 #[derive(Debug, Clone)]
 pub struct LoopReport {

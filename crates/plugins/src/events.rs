@@ -282,6 +282,7 @@ mod tests {
       },
       AgentEvent::AgentEnd {
         messages: Vec::new(),
+        outcome: ra_agent::types::LoopOutcome::Completed,
       },
     ]
   }

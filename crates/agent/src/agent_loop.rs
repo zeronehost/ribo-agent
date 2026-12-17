@@ -420,6 +420,7 @@ async fn run_loop(
         emitter
           .emit(AgentEvent::AgentEnd {
             messages: new_messages.clone(),
+            outcome: LoopOutcome::Failed,
           })
           .await;
         log_turn_finish(
@@ -454,6 +455,7 @@ async fn run_loop(
           emitter
             .emit(AgentEvent::AgentEnd {
               messages: new_messages.clone(),
+              outcome: LoopOutcome::Failed,
             })
             .await;
           log_turn_finish(
@@ -547,6 +549,7 @@ async fn run_loop(
           emitter
             .emit(AgentEvent::AgentEnd {
               messages: new_messages.clone(),
+              outcome: LoopOutcome::Failed,
             })
             .await;
           let finish = tracker.finish();
@@ -574,6 +577,7 @@ async fn run_loop(
           emitter
             .emit(AgentEvent::AgentEnd {
               messages: new_messages.clone(),
+              outcome: LoopOutcome::Aborted,
             })
             .await;
           let finish = tracker.finish();
@@ -671,6 +675,7 @@ async fn run_loop(
         emitter
           .emit(AgentEvent::AgentEnd {
             messages: new_messages.clone(),
+            outcome: LoopOutcome::Aborted,
           })
           .await;
         let finish = tracker.finish();
@@ -700,6 +705,7 @@ async fn run_loop(
   emitter
     .emit(AgentEvent::AgentEnd {
       messages: new_messages.clone(),
+      outcome: LoopOutcome::Completed,
     })
     .await;
   let finish = tracker.finish();
@@ -1778,6 +1784,20 @@ mod tests {
       1,
       "仅一个终态事件"
     );
+
+    // 终态事件携带失败语义：轮次超限的 outcome 为 failed，
+    // webhook / headless JSON 消费者据此不把失败当成成功。
+    let outcome =
+      run
+        .collector
+        .snapshot()
+        .iter()
+        .rev()
+        .find_map(|event| match event {
+          AgentEvent::AgentEnd { outcome, .. } => Some(*outcome),
+          _ => None,
+        });
+    assert_eq!(outcome, Some(LoopOutcome::Failed));
   }
 
   // 场景：截断失败不变式——Length 且带工具调用时全部原位失败。

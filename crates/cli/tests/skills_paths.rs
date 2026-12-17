@@ -29,6 +29,7 @@ fn outcome_with(
     memory: Default::default(),
     approval: Default::default(),
     server: Default::default(),
+    webhooks: Default::default(),
     mode: ConfigMode::Mock,
     warnings: Vec::new(),
     origins: Default::default(),

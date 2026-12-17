@@ -151,6 +151,7 @@ fn all_variants() -> Vec<AgentEvent> {
     },
     AgentEvent::AgentEnd {
       messages: Vec::new(),
+      outcome: ra_agent::types::LoopOutcome::Completed,
     },
   ]
 }

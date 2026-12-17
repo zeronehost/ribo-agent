@@ -9,8 +9,11 @@
 
 - **请求侧 prompt caching（第 24 项）**：此前只解析响应里的缓存用量，不主动下发缓存控制。现 `[providers.compat].prompt_cache`（默认 `false`）开启后，Anthropic adapter 在 system prompt 的 content block text block 上附 `cache_control: {"type": "ephemeral"}`（5 分钟档）——标记必须落在 block 上，放消息顶层或字符串形态会被服务端静默忽略；同一会话 system prompt 未变化时第二轮命中缓存，降低重复输入的 token 成本。OpenAI 系 adapter 无对应能力，开关开启时静默跳过（debug 日志）。Anthropic 用量解析补 `cache_read_input_tokens` / `cache_creation_input_tokens`：`input` 保持 `input_tokens` 原值（Anthropic 语义不含缓存，不从 input 扣减），`total_tokens` 保持 0（API 不上报总量），`context_tokens()` 走分量求和兜底。请求级 `StreamOptions.cache_control` 为可选覆盖位，未设置时由 compat 开关决定。配置默认关闭，未配置的 provider 请求体逐字段不变。
 - **`[memory].extractor = "llm"` 模型记忆提取器**：此前该字段虽接受 `llm` 字符串，但只有 `rule` 真正生效，填 `llm` 时只打一条告警就静默退回规则提取，用户以为启用了模型提取而实际没有。现新增 `LlmExtractor`，在回合闭合后复用结构化输出通道调用主模型，一次性从本回合用户消息中提取稳定偏好、身份与事实，能覆盖规则句式识别不到的隐含表达；输出按来源消息序号映射回原始下标生成确定性 id 与时间戳占位，与规则提取器共用同一 Store 和水位。模型调用失败、输出不合规或序号越界都不阻断用户回合：失败保留投影水位、下次启动重试，越界条目跳过，非法取值由配置解析层降级为 `rule` 并告警。默认仍为 `rule`，不产生额外模型调用。配置模板与文档同步说明。
+- **Webhook 终态事件投递（第 29 项）**：此前事件只在进程内 fan-out 与 SSE，没有主动 HTTP 外发，CI / 告警系统拿不到回合结束信号。新增 `[webhooks]` 配置段（CLI 单次运行与 serve 均生效），`AgentEnd` 经与插件订阅平级的独立 egress 通道、由后台任务按端点并发投递到外部 HTTP 端点。payload 固定白名单五个字段（`event` / `session_key` / `timestamp` / `status` / `stats` 纯统计），不携带消息正文、工具参数与模型名，杜绝数据外泄口。投递失败不阻塞主流程：网络错误与 5xx 按端点配置重试（指数退避 + 抖动，封顶 30s），4xx 不重试，重试耗尽记 warn（session key、host、错误类型，不落完整 URL 与 token），不做离线补发。安全边界：URL 装配期只接受 `http` / `https` 并解析复验地址（`allow_private_hosts` 默认 `false` 拒绝私网 / 回环 / 链路本地，防 SSRF），且每次投递前重新解析复验 IP（防 DNS rebinding，失败即丢弃）；HTTP 客户端关闭重定向（跟随重定向可绕过 IP 复验）；鉴权只做静态 bearer（`auth_token` 支持 `$ENV` 展开，不落日志），**不做 HMAC 签名与防重放**，跨信任域投递另行评估。有界队列满载丢最旧并记 warn；多会话投递互不串话（payload 按 `session_key` 区分）；端点配置进程级，serve 多租户共享同一组端点。URL / 地址 / `$ENV` 非法装配期报 `config.invalid_webhook` fail-fast。配置文档与模板同步。
 
 ### 变更（Changed）
+
+- **`AgentEnd` 事件新增 `outcome` 字段**：此前 `AgentEvent::AgentEnd` 只携带新增消息，失败语义只存在于 `LoopReport.outcome` 且不随事件投递，headless JSON 与 webhook 消费者无法区分成功与失败。现 `AgentEnd` 携带 `outcome`（`completed` / `aborted` / `failed`，与 `LoopReport.outcome` 同源），全部发射点（含轮次超限与预算熔断的补发路径）统一填写；`events_json` 的 `agent_end` 输出随之多一个 `outcome` 字段。新增字段的兼容性变更：旧消费者忽略未知字段即可；变体集合与顺序不变，失败不是独立事件。
 
 - **`[memory].extractor` 从 `string` 改为 `rule` / `llm` 枚举**：字段不再是任意字符串，装配期不再做字符串合法性校验，改由 schema 的 lowercase 枚举解析；这是本次支持 `llm` 取值的配套调整，不保留对旧写法的兼容（非法值按配置层既有行为降级为默认值并告警）。
 

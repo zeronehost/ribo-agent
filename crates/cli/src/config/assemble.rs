@@ -2,6 +2,7 @@
 
 use std::{
   collections::HashSet,
+  net::ToSocketAddrs,
   path::{Path, PathBuf},
   sync::Arc,
   time::{Duration, Instant},
@@ -464,6 +465,118 @@ fn validate_budget(outcome: &LoadOutcome) -> RiboResult<()> {
     return Err(invalid("budget.model_max_tokens", budget.model_max_tokens));
   }
   Ok(())
+}
+
+/// `[webhooks]` 装配期校验与端点转换（校验 + `$ENV` 展开 + 地址复验）。
+///
+/// 规则（对应 `todo/v2/63` 设计决策六 / 七 / 九）：
+///
+/// - `url` / `auth_token` 支持 `$ENV_NAME` 展开；URL 环境变量未设置或
+///   展开为空 → `config.invalid_webhook` fail-fast（端点没有 URL 无
+///   语义，不同于 provider api_key 的跳过降级）；token 环境变量未设置
+///   → `None`（无鉴权投递）；
+/// - URL 只接受 `http` / `https`；scheme 缺失、主机名空、解析失败一律
+///   启动报错；
+/// - `allow_private_hosts = false` 时解析 host 并复验 IP，命中私网 /
+///   回环 / 链路本地 → fail-fast（与投递前复验共用
+///   [`ra_agent::webhook::is_restricted_addr`] 同一口径）；
+/// - `events` 只支持 `agent_end`：不含该标签的端点整体跳过（记 debug，
+///   不报错）；列表中其他标签忽略；
+/// - 端点列表为空 → 返回空 `Vec`（不构造 egress，零开销）。
+///
+/// # Errors
+///
+/// 任一端点 URL / 地址非法 → `config.invalid_webhook` fail-fast。
+fn validate_webhooks(
+  outcome: &LoadOutcome,
+) -> RiboResult<Vec<ra_agent::webhook::WebhookEndpointConfig>> {
+  const CODE: &str = "invalid_webhook";
+  fn invalid(detail: String) -> ra_core::error::RiboError {
+    ra_core::error::RiboError::new(CONFIG_DOMAIN, CODE, detail)
+  }
+  fn expand_env(raw: &str, field: &str) -> RiboResult<String> {
+    let Some(name) = raw.strip_prefix('$') else {
+      return Ok(raw.to_string());
+    };
+    match std::env::var(name) {
+      Ok(value) if !value.trim().is_empty() => Ok(value),
+      _ => Err(invalid(format!("{field} env `{name}` is not set or empty"))),
+    }
+  }
+
+  let mut resolved = Vec::new();
+  for (index, raw) in outcome.webhooks.endpoints.iter().enumerate() {
+    // events 过滤：只支持 agent_end，其他标签忽略（决策二）
+    if !raw.events.iter().any(|tag| tag == "agent_end") {
+      tracing::debug!(
+        endpoint_index = index,
+        "webhook endpoint skipped: no supported event tags (only agent_end)"
+      );
+      continue;
+    }
+    let url =
+      expand_env(&raw.url, &format!("webhooks.endpoints[{index}].url"))?;
+    // reqwest 重导出 url::Url，不新增 crate 依赖
+    let parsed = reqwest::Url::parse(&url).map_err(|err| {
+      invalid(format!("webhooks.endpoints[{index}].url: {err}"))
+    })?;
+    if parsed.scheme() != "http" && parsed.scheme() != "https" {
+      return Err(invalid(format!(
+        "webhooks.endpoints[{index}].url: scheme must be http or https, got `{}`",
+        parsed.scheme()
+      )));
+    }
+    let Some(host) = parsed.host_str().filter(|h| !h.is_empty()) else {
+      return Err(invalid(format!(
+        "webhooks.endpoints[{index}].url: host is empty"
+      )));
+    };
+    let allow_private = outcome.webhooks.allow_private_hosts;
+    if !allow_private {
+      let port = parsed.port_or_known_default().unwrap_or(0);
+      let addrs = (host, port)
+        .to_socket_addrs()
+        .map_err(|err| {
+          invalid(format!(
+            "webhooks.endpoints[{index}].url: resolve `{host}` failed: {err}"
+          ))
+        })?
+        .collect::<Vec<_>>();
+      if addrs.is_empty() {
+        return Err(invalid(format!(
+          "webhooks.endpoints[{index}].url: resolve `{host}` returned no addresses"
+        )));
+      }
+      for addr in addrs {
+        if ra_agent::webhook::is_restricted_addr(addr.ip()) {
+          return Err(invalid(format!(
+            "webhooks.endpoints[{index}].url: `{host}` resolves to restricted address {} (set allow_private_hosts = true for intranet CI)",
+            addr.ip()
+          )));
+        }
+      }
+    }
+    let auth_header = match &raw.auth_token {
+      Some(token) => {
+        let token = expand_env(
+          token,
+          &format!("webhooks.endpoints[{index}].auth_token"),
+        )?;
+        Some(format!("Bearer {token}"))
+      }
+      None => None,
+    };
+    resolved.push(ra_agent::webhook::WebhookEndpointConfig {
+      url: url.clone(),
+      host: host.to_string(),
+      auth_header,
+      timeout: Duration::from_secs(raw.timeout_secs),
+      max_retries: raw.max_retries,
+      backoff: Duration::from_millis(raw.retry_backoff_ms),
+      allow_private_hosts: allow_private,
+    });
+  }
+  Ok(resolved)
 }
 
 /// 装配期 routing 引用校验：
@@ -1558,6 +1671,18 @@ fn assemble_impl(
   validate_compression(outcome)?;
   // budget 限额非负校验（0 = 不限，负值无语义）
   validate_budget(outcome)?;
+  // webhooks 端点校验与 `$ENV` 展开（非法 URL / 受限地址 fail-fast）
+  let webhook_endpoints = validate_webhooks(outcome)?;
+  let webhook_egress = ra_agent::webhook::WebhookEgress::spawn(
+    webhook_endpoints,
+    outcome.webhooks.max_concurrency,
+  );
+  if let Some(egress) = &webhook_egress {
+    tracing::info!(
+      endpoints = egress.endpoint_hosts().len(),
+      "webhook egress configured"
+    );
+  }
   // 网关
   let (mut gateway, model) = match outcome.mode {
     ConfigMode::Real => build_real_gateway(outcome)?,
@@ -1896,7 +2021,8 @@ fn assemble_impl(
   let mut agent = BaseAgent::new(deps, provider.clone())
     .with_max_iterations(outcome.session.max_iterations)
     .with_budget(budget)
-    .with_planning(outcome.session.planning);
+    .with_planning(outcome.session.planning)
+    .with_webhook_egress(webhook_egress);
   // 审批通道：交互形态（REPL / TUI）装配桥、serve 模式装配 HTTP 路由，
   // 两者互斥；其余非交互形态不注入——Ask 维持 fail-closed 拒绝。
   let (approval_bridge, approval_rx) = if options.interactive_approval {
@@ -2815,5 +2941,131 @@ mod validate_model_id_tests {
       err.to_string().contains("models.id"),
       "错误消息应指向 providers.models 字段: {err}"
     );
+  }
+}
+
+/// 场景：`[webhooks]` 装配期校验。
+///
+/// 覆盖 URL scheme / host / `$ENV` 展开 / 受限地址 / events 过滤 /
+/// 端点转换六条路径；错误码 `config.invalid_webhook`（裸码断言）。
+#[cfg(test)]
+mod webhook_validation_tests {
+  use super::*;
+  use crate::config::LoadOutcome;
+
+  /// 写临时 TOML 并加载 outcome（单文件 Project 层）。
+  fn load_outcome(toml_text: &str) -> LoadOutcome {
+    let dir = tempfile::tempdir().expect("temp");
+    let path = dir.path().join("ribo.toml");
+    std::fs::write(&path, toml_text).expect("write config");
+    LoadOutcome::load(Some(&path), None)
+  }
+
+  #[test]
+  fn non_http_scheme_rejected() {
+    let outcome = load_outcome(
+      "[[webhooks.endpoints]]\nurl = \"ftp://example.com/hook\"\n",
+    );
+    let err = validate_webhooks(&outcome).expect_err("must reject");
+    assert_eq!(err.code(), "invalid_webhook");
+    assert!(err.to_string().contains("scheme"), "{err}");
+  }
+
+  #[test]
+  fn malformed_url_rejected() {
+    let outcome =
+      load_outcome("[[webhooks.endpoints]]\nurl = \"ht tp://bad\"\n");
+    let err = validate_webhooks(&outcome).expect_err("must reject");
+    assert_eq!(err.code(), "invalid_webhook");
+  }
+
+  #[test]
+  fn missing_url_env_is_fatal() {
+    // $WEBHOOK_URL 环境变量不存在（CI 环境不预设该名字）
+    let outcome =
+      load_outcome("[[webhooks.endpoints]]\nurl = \"$RIBO_NO_SUCH_ENV_URL\"\n");
+    let err = validate_webhooks(&outcome).expect_err("must reject");
+    assert_eq!(err.code(), "invalid_webhook");
+    assert!(
+      err.to_string().contains("RIBO_NO_SUCH_ENV_URL"),
+      "错误消息应指向缺失的环境变量: {err}"
+    );
+  }
+
+  #[test]
+  fn loopback_host_rejected_without_allow_private() {
+    let outcome = load_outcome(
+      "[[webhooks.endpoints]]\nurl = \"http://127.0.0.1:9000/hook\"\n",
+    );
+    let err = validate_webhooks(&outcome).expect_err("must reject");
+    assert_eq!(err.code(), "invalid_webhook");
+    assert!(err.to_string().contains("restricted"), "{err}");
+  }
+
+  #[test]
+  fn loopback_host_allowed_with_allow_private() {
+    let outcome = load_outcome(
+      "[webhooks]\nallow_private_hosts = true\n[[webhooks.endpoints]]\nurl = \"http://127.0.0.1:9000/hook\"\ntimeout_secs = 5\nmax_retries = 1\nretry_backoff_ms = 100\n",
+    );
+    let endpoints = validate_webhooks(&outcome).expect("allow_private 放行");
+    assert_eq!(endpoints.len(), 1);
+    assert_eq!(endpoints[0].host, "127.0.0.1");
+    assert!(endpoints[0].allow_private_hosts);
+    assert_eq!(endpoints[0].timeout, Duration::from_secs(5));
+    assert_eq!(endpoints[0].max_retries, 1);
+    assert_eq!(endpoints[0].backoff, Duration::from_millis(100));
+    assert!(endpoints[0].auth_header.is_none());
+  }
+
+  #[test]
+  fn env_expanded_url_and_token() {
+    // SAFETY：测试进程串行运行该用例（cargo test 默认多线程，
+    // 环境变量用唯一名字避免与其他用例互扰）
+    unsafe {
+      std::env::set_var("RIBO_TEST_HOOK_URL", "http://example.com/hook")
+    };
+    unsafe { std::env::set_var("RIBO_TEST_HOOK_TOKEN", "tk-1") };
+    let outcome = load_outcome(
+      "[[webhooks.endpoints]]\nurl = \"$RIBO_TEST_HOOK_URL\"\nauth_token = \"$RIBO_TEST_HOOK_TOKEN\"\n",
+    );
+    let endpoints = validate_webhooks(&outcome).expect("expand ok");
+    assert_eq!(endpoints.len(), 1);
+    assert_eq!(endpoints[0].url, "http://example.com/hook");
+    assert_eq!(endpoints[0].host, "example.com");
+    assert_eq!(endpoints[0].auth_header.as_deref(), Some("Bearer tk-1"));
+    unsafe { std::env::remove_var("RIBO_TEST_HOOK_URL") };
+    unsafe { std::env::remove_var("RIBO_TEST_HOOK_TOKEN") };
+  }
+
+  #[test]
+  fn endpoint_without_agent_end_tag_is_skipped() {
+    let outcome = load_outcome(
+      "[[webhooks.endpoints]]\nurl = \"http://127.0.0.1:9000/hook\"\nevents = [\"turn_end\"]\n",
+    );
+    // 无 agent_end 标签：整体跳过（不报错），解析出的端点为空
+    let endpoints = validate_webhooks(&outcome).expect("skip not fatal");
+    assert!(endpoints.is_empty());
+  }
+
+  #[test]
+  fn defaults_map_to_agent_side_config() {
+    // 缺省端点：events 默认含 agent_end、超时 10s、重试 3 次、退避 500ms
+    let outcome = load_outcome(
+      "[webhooks]\nallow_private_hosts = true\n[[webhooks.endpoints]]\nurl = \"http://127.0.0.1:9000/hook\"\n",
+    );
+    let endpoints = validate_webhooks(&outcome).expect("defaults ok");
+    assert_eq!(endpoints.len(), 1);
+    assert_eq!(endpoints[0].timeout, Duration::from_secs(10));
+    assert_eq!(endpoints[0].max_retries, 3);
+    assert_eq!(endpoints[0].backoff, Duration::from_millis(500));
+  }
+
+  #[test]
+  fn empty_endpoints_yields_empty_vec() {
+    let outcome = load_outcome("[webhooks]\nmax_concurrency = 2\n");
+    let endpoints = validate_webhooks(&outcome).expect("empty ok");
+    assert!(endpoints.is_empty());
+    assert_eq!(outcome.webhooks.max_concurrency, 2);
+    assert!(!outcome.webhooks.allow_private_hosts);
   }
 }
