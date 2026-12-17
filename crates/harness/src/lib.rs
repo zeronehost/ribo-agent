@@ -50,10 +50,11 @@ pub use self::instructions::{
   InstructionRoot, Instructions, MAX_AGENTS_BYTES, load_instructions,
 };
 pub use self::memory::{
-  FileMemoryStore, MAX_QUERY_CHARS, MAX_RECORDS_PER_MESSAGE, MemoryConfig,
-  MemoryCursor, MemoryExtractor, MemoryHit, MemoryKind, MemoryQuery,
-  MemoryRecord, MemoryScope, MemoryStore, RuleExtractor, format_memory_section,
-  memory_ordinal, memory_record_id, project_run, truncate_query,
+  FileMemoryStore, LlmExtractor, MAX_QUERY_CHARS, MAX_RECORDS_PER_MESSAGE,
+  MemoryConfig, MemoryCursor, MemoryExtractor, MemoryHit, MemoryKind,
+  MemoryQuery, MemoryRecord, MemoryScope, MemoryStore, RuleExtractor,
+  format_memory_section, memory_ordinal, memory_record_id, project_run,
+  truncate_query,
 };
 pub use self::replay::{
   CompactionDiff, Landmark, LandmarkView, ReplayEvent, ReplayTimeline,

@@ -125,7 +125,9 @@ cargo run -p ra-tui        # 全屏终端 TUI
 | `provider` / `routing` | `[[providers]]`（adapter / base_url / api_key / `[[providers.models]]`）、`[routing].default`、`[[routing.fallback]]` | default = mock/mock-model、无 provider、无规则 |
 | `retry` | `max_retries`、`initial_backoff_ms`、`jitter_ratio` | 3 / 500ms / 0.25 |
 | `compression` | `enabled`、`trigger_ratio`、`keep_recent_turns`、`summarizer_model`、`max_summary_chars`、`hysteresis_ratio`、`cooldown_turns`、`enable_incremental`、`incremental_rebuild_every`、`max_summary_input_tokens` | 关闭 / 0.75 / 4 / None / 2048 / 1.10 / 2 / true / 8 / 0 |
-| `session` | `default_key`、`history_lines` | `"default"` / 10 |
+| `session` | `default_key` | `"default"` |
+| `memory` | `enabled`、`max_items`、`max_chars`、`min_score`、`extractor` | 关闭 / 5 / 1024 / 0.3 / `rule` |
+| `budget` | `session_max_tokens`、`session_max_cost`、`model_max_tokens` | 0 / 0.0 / 0（均不限） |
 | `tools` | `builtin_enabled` | true / 沙箱恒 = harness.root（无 fs_root 配置） |
 | `harness` | `root`、`include_environment` | `"."` / true（技能固定 `.ribo/skills/`） |
 
@@ -151,7 +153,7 @@ api_key     = "$OPENAI_API_KEY"
 
 [[providers.models]]
 id             = "your-model-name"
-context_window = 131072       # 可选，默认 8192
+context_window = 131072       # 务必按模型文档填写；默认 8192 偏小
 
 [[providers.models]]          # 同通道备选模型（隐式降级链）
 id             = "your-model-lite"

@@ -11,10 +11,12 @@
 //! - 注入只进系统提示 custom 段，不进 `ctx.messages`。
 
 mod extractor;
+mod llm_extractor;
 mod projection;
 
 pub use self::extractor::RuleExtractor;
 pub(crate) use self::extractor::user_text;
+pub use self::llm_extractor::LlmExtractor;
 pub use self::projection::project_run;
 
 use std::{collections::HashMap, path::PathBuf, sync::RwLock};

@@ -341,8 +341,6 @@ impl Default for CompressionSchema {
 pub struct SessionSchema {
   /// 初始会话键（`/sessions <名称>` 切换基准）。
   pub default_key: String,
-  /// 预留字段：`/history` 缺省条数当前固定为 10，暂不读取此配置。
-  pub history_lines: usize,
   /// 单回合最大迭代轮数（一轮 = 一次助手响应 + 其工具批）。
   /// 超限返回 `agent.max_iterations`；已产出消息保留在转录供续跑。
   /// 默认 150，与 `LoopConfig::DEFAULT_MAX_ITERATIONS` 对齐。
@@ -364,7 +362,6 @@ impl Default for SessionSchema {
   fn default() -> Self {
     Self {
       default_key: "default".to_string(),
-      history_lines: 10,
       max_iterations: ra_agent::types::LoopConfig::DEFAULT_MAX_ITERATIONS,
       checkpoint_max_bytes:
         ra_agent::types::CheckpointPolicy::DEFAULT_MAX_BYTES,
@@ -449,6 +446,16 @@ pub struct FsMountsSchema {
   pub mounts: std::collections::HashMap<String, PathBuf>,
 }
 
+/// 记忆提取器类型：规则提取或模型提取。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MemoryExtractorSchema {
+  /// 规则提取器：只认显式偏好 / 身份句式，无模型调用。
+  Rule,
+  /// 模型提取器：调用主模型做结构化提取，产生额外 token 成本。
+  Llm,
+}
+
 /// memory 层：长期记忆。
 ///
 /// 默认全部关闭 / 与 `MemoryConfig::default()` 对齐——注入改变模型输入，
@@ -464,9 +471,8 @@ pub struct MemorySchema {
   pub max_chars: usize,
   /// 命中分数下限。
   pub min_score: f32,
-  /// 提取器：`rule` | `llm`。`llm` 保留为扩展点——当前一律走规则版，
-  /// 配置为 `llm` 时装配层告警并降级（不引入模型调用与成本）。
-  pub extractor: String,
+  /// 提取器类型。非法取值由配置解析层降级为 `rule` 并告警。
+  pub extractor: MemoryExtractorSchema,
 }
 
 impl Default for MemorySchema {
@@ -476,7 +482,7 @@ impl Default for MemorySchema {
       max_items: 5,
       max_chars: 1024,
       min_score: 0.3,
-      extractor: "rule".to_string(),
+      extractor: MemoryExtractorSchema::Rule,
     }
   }
 }
@@ -765,7 +771,7 @@ refs = "/opt/refs"
     assert_eq!(memory.max_items, 5);
     assert_eq!(memory.max_chars, 1024);
     assert!((memory.min_score - 0.3).abs() < f32::EPSILON);
-    assert_eq!(memory.extractor, "rule");
+    assert_eq!(memory.extractor, MemoryExtractorSchema::Rule);
 
     // 显式开启 + 自定义参数
     let table: toml::Table = toml::from_str(
@@ -775,7 +781,7 @@ enabled = true
 max_items = 8
 max_chars = 2048
 min_score = 0.5
-extractor = "rule"
+extractor = "llm"
 "#,
     )
     .expect("valid TOML");
@@ -787,7 +793,7 @@ extractor = "rule"
     assert_eq!(memory.max_items, 8);
     assert_eq!(memory.max_chars, 2048);
     assert!((memory.min_score - 0.5).abs() < f32::EPSILON);
-    assert_eq!(memory.extractor, "rule");
+    assert_eq!(memory.extractor, MemoryExtractorSchema::Llm);
   }
 
   /// 场景：`[approval]` 层解析与缺省空规则。
@@ -968,7 +974,6 @@ id = "m"
     let session: SessionSchema = toml::from_str(
       r#"
 default_key = "default"
-history_lines = 10
 max_iterations = 150
 "#,
     )

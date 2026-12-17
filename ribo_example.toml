@@ -19,7 +19,8 @@
 #     debug 回退 Mock，release 启动致命；
 #   - 单个配置层解析失败（未知字段忽略除外）→ 该层保留默认 + warning。
 #
-# 各层相互独立、层间零交叉；下方各层值与代码 Default 一致。
+# 各层独立解析、按字段名归层；少数字段有跨层或命令行约束，见对应行注释。
+# 下方各层值与代码 Default 一致。
 
 # ── provider 层 ─────────────────────────────────────────────
 # adapter 白名单：openai-chat | openai-responses | anthropic
@@ -68,6 +69,9 @@ initial_backoff_ms = 500       # 默认 500，首次重试基础退避
 jitter_ratio = 0.25            # 默认 0.25，延迟 ±25% 随机抖动
 
 # ── compression 层（ContextConfig.compaction，运行期唯一真值）──
+# 注意：enabled = false 时，本段其余参数全部不生效——它们只在压缩开启后
+# 才被读取。summarizer_model 缺省时压缩退化为纯滑窗，不调用 LLM；此时
+# max_summary_input_tokens 也不参与计算。
 [compression]
 enabled = false                # 默认 false：未显式开启绝不丢弃历史
 trigger_ratio = 0.75           # 默认 0.75，估算 token 超过 context_window × 比例触发
@@ -78,13 +82,14 @@ max_summary_chars = 2048       # 默认 2048，摘要按字符截断
 hysteresis_ratio = 1.10        # 默认 1.10，估算需达到上次触发的该倍数才重摘要（范围 1–10）
 cooldown_turns = 2             # 默认 2，触发后冷却轮数（冷却期复用摘要、不调 LLM，≤100）
 enable_incremental = true      # 默认 true，增量压缩（false = 每次全量摘要）
-incremental_rebuild_every = 8  # 默认 8，每 N 次增量强制全量重建（范围 1–32；1 = 每次全量）
+incremental_rebuild_every = 8  # 默认 8，每 N 次增量强制全量重建（范围 1–32；
+                                # 仅 enable_incremental = true 时生效；1 = 每次全量，
+                                # 与 enable_incremental = false 效果相同，二选一即可）
 # max_summary_input_tokens = 0 # 默认 0 = 自动取摘要模型窗口 70%；>0 手动指定摘要输入上限
 
 # ── session 层（REPL 会话状态）──────────────────────────────
 [session]
 default_key = "default"        # 默认 "default"，REPL 启动会话键（/sessions <名称> 切换）
-history_lines = 10             # 默认 10；/history 缺省条数当前固定为 10，不读取此配置（字段保留备用，TUI 无 /history 命令）
 max_iterations = 150           # 默认 150，单回合最大迭代轮数（一轮 = 一次助手响应
                                # + 其工具批）；超限返回 agent.max_iterations，
                                # 已产出消息保留在转录可直接续跑
@@ -99,6 +104,7 @@ planning = false               # 默认 false，回合前的显式规划开关�
 
 # ── budget 层（按会话累计用量限额，触限下一轮开始前熔断）──────
 # 账本为内存态：同一会话跨回合累计，进程重启后清零。
+# 三个限额均为 0 = 不限；负值或费用限额填 nan 会在装配期报错 config.invalid_budget。
 # [budget]
 # session_max_tokens = 0       # 默认 0 = 不限额；会话累计 token 上限，
 #                              # 达到上限返回 agent.budget_exceeded
@@ -111,6 +117,15 @@ planning = false               # 默认 false，回合前的显式规划开关�
 [tools]
 builtin_enabled = true         # 默认 true，注册全部内置工具
 
+# ── memory 层（长期记忆，默认关闭）──────────────────────────
+# [memory]
+# enabled = false               # 默认 false；开启后投影 + 系统提示注入，改变模型输入
+# max_items = 5                 # 默认 5，每次注入的最大条数
+# max_chars = 1024              # 默认 1024，注入段最大字符数
+# min_score = 0.3               # 默认 0.3，命中分数下限
+# extractor = "rule"            # 默认 rule，可选 llm；rule 只认显式句式、无模型调用，
+#                               # llm 调用主模型做结构化提取，每次投影产生 token 成本
+#
 # ── approval 层（人工审批风险策略，整段缺省 = 不干预）─────────
 # [approval]
 # timeout_secs = 120            # 默认 120，审批等待超时秒数，到期 fail-closed 拒绝
@@ -183,6 +198,9 @@ include_environment = true     # 默认 true，系统提示注入 <environment> 
 # tokens = { "my-secret-token" = "alice" }  # token → 用户映射；空表时 serve 拒绝启动；
 #                                # 请求须带 Authorization: Bearer <token>，
 #                                # token 决定会话命名空间 {用户}/{请求键}
+#                                # 注意：token 是明文值，不支持 $ENV 占位——它是
+#                                # 服务鉴权凭据而非 provider 密钥。请用文件权限
+#                                # 保护本配置，不要提交到仓库。
 # cancel_on_disconnect = true    # 默认 true，SSE 客户端断开即取消进行中的回合；
 #                                # false = 回合跑完为止（发起后关连接、稍后读历史）
 # rate_limit_per_minute = 120    # 可选不配置 = 不限；全局每分钟最大请求数（固定窗口，

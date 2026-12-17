@@ -911,7 +911,7 @@ mod tests {
     let proj = dir.path().join("proj");
     std::fs::create_dir_all(&proj).expect("mkdir proj");
     let cfg = proj.join("ribo.toml");
-    std::fs::write(&cfg, "[session]\nhistory_lines = 3\n").expect("write");
+    std::fs::write(&cfg, "[session]\ndefault_key = \"proj\"\n").expect("write");
     let outcome = LoadOutcome::load(Some(&cfg), None);
     assert_eq!(outcome.harness.root, proj.as_path());
     assert_eq!(outcome.origins.get("harness.root"), ConfigOrigin::Project);
@@ -1014,7 +1014,7 @@ include_environment = false
 fs_root = "tool-space"
 
 [session]
-history_lines = 5
+default_key = "custom"
 max_iterations = 200
 "#,
     )
@@ -1024,7 +1024,7 @@ max_iterations = 200
     assert_eq!(outcome.harness.root, Path::new("custom-data"));
     assert!(!outcome.harness.include_environment);
     assert!(outcome.fs_mounts.mounts.is_empty());
-    assert_eq!(outcome.session.history_lines, 5);
+    assert_eq!(outcome.session.default_key, "custom");
     assert_eq!(outcome.session.max_iterations, 200, "配置覆盖默认轮次");
     assert_eq!(outcome.provider.providers.len(), 1);
     assert_eq!(outcome.provider.providers[0].models[0].context_window, 8192); // 缺省

@@ -86,7 +86,9 @@ API 端点。
 - 类型：`u32`
 - 默认值：`8192`
 
-模型上下文窗口（token）。
+模型上下文窗口（token）。状态行 ctx 占比的分母与压缩触发预算共用此值。
+
+默认值 8192 对多数现代模型偏小，会让占比虚高、压缩过早触发。每个模型都应显式填写供应商公布的窗口值；配置模板用的是 131072。缺省该字段不会报错，但行为通常不是你想要的。
 
 ### providers.compat
 
@@ -203,6 +205,8 @@ targets = [{ provider = "anthropic-backup" }]
 
 ## compression 层
 
+`enabled = false` 时，本层其余参数全部不生效——它们只在压缩开启后才被读取。`summarizer_model` 缺省时压缩退化为纯滑窗，不调用 LLM，`max_summary_input_tokens` 也不参与计算。
+
 ### compression.enabled
 
 - 类型：`bool`
@@ -215,7 +219,7 @@ targets = [{ provider = "anthropic-backup" }]
 - 类型：`f64`
 - 默认值：`0.75`
 
-估算 token 超过 `context_window × trigger_ratio` 时触发压缩。
+估算 token 超过 `context_window × trigger_ratio` 时触发压缩。允许取值 0–1；填 0 表示任何非空上下文都触发，通常不实用。
 
 ### compression.keep_recent_turns
 
@@ -264,7 +268,7 @@ targets = [{ provider = "anthropic-backup" }]
 - 类型：`u32`
 - 默认值：`8`（范围 1–32）
 
-每 N 次增量压缩强制一次全量重建（`1` = 每次全量）。
+每 N 次增量压缩强制一次全量重建（`1` = 每次全量）。仅在 `enable_incremental = true` 时生效；如果想每次全量，把 `enable_incremental` 设为 `false` 即可，不必再动这个字段。
 
 ### compression.max_summary_input_tokens
 
@@ -290,13 +294,6 @@ targets = [{ provider = "anthropic-backup" }]
 - 默认值：`"default"`
 
 REPL 启动时的会话键；`/sessions <名称>` 可切换或新建会话。
-
-### session.history_lines
-
-- 类型：`usize`
-- 默认值：`10`
-
-预留字段：`/history` 缺省条数当前固定为 10，暂不读取此配置（TUI 无 /history 命令，对话区即完整历史）。
 
 ### session.max_iterations
 
@@ -328,9 +325,50 @@ checkpoint 兜底写盘的轮次阈值，按本回合自上次快照以来经过
 
 开启后**每个回合都会多一次 LLM 调用**——适合多步骤长任务；简单问答场景不建议开启。规划消耗计入 `[budget]` 预算：预算任一 token 维度剩余低于预留阈值（1000 token）时跳过规划，规划把预算烧穿时循环会在轮首立即熔断（计划消息保留在转录），这是预算语义的直接结果。
 
+## memory 层
+
+长期记忆：从会话历史中提取记忆条目，注入系统提示。默认关闭——注入会改变模型输入，属于高影响行为，需要显式开启。
+
+### memory.enabled
+
+- 类型：`bool`
+- 默认值：`false`
+
+是否启用长期记忆（投影 + 系统提示注入）。
+
+### memory.max_items
+
+- 类型：`usize`
+- 默认值：`5`
+
+每次注入的最大记忆条数。
+
+### memory.max_chars
+
+- 类型：`usize`
+- 默认值：`1024`
+
+注入段的最大字符数。
+
+### memory.min_score
+
+- 类型：`f32`
+- 默认值：`0.3`
+
+命中分数下限，低于该值的记忆不注入。
+
+### memory.extractor
+
+- 类型：`"rule"` | `"llm"`
+- 默认值：`"rule"`
+
+提取器类型。`rule` 只从用户消息中提取显式偏好 / 身份句式，不产生模型调用；`llm` 用主模型对回合闭合时的用户消息做一次结构化提取，能覆盖未落入显式句式的偏好与事实，代价是每次投影多一次模型调用和额外 token 成本。两种提取器共用同一 Store 和水位，投影失败（含模型调用失败）都保留水位、下次启动重试，不影响用户回合。非法取值由配置解析层降级为 `rule` 并告警。存储初始化失败时记忆功能关闭并记告警，不影响主流程。
+
 ## budget 层
 
 按会话累计用量设置限额，触限即在下一轮开始前熔断，避免长跑任务无限消耗。账本是内存态：同一会话跨回合累计，进程重启后清零；不做账单级持久化。
+
+三个限额取 `0` 表示不限。负值没有对应语义，费用限额填 `nan` 也一样——这两种写法会在装配期报 `config.invalid_budget` 并拒绝启动，不会静默当作不限额。
 
 ### budget.session_max_tokens
 

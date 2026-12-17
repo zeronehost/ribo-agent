@@ -21,9 +21,10 @@ use ra_core::{
 };
 use ra_harness::{
   CompactionConfig, Compactor, ContextConfig, FileMemoryStore, Harness,
-  HarnessContext, InstructionRoot, JsonlSessionStore, MemoryConfig,
-  MemoryStore, PersistentSessionProvider, RuleExtractor, SkillRoot,
-  SkillsLoader, SystemPromptBuilder, load_instructions,
+  HarnessContext, InstructionRoot, JsonlSessionStore, LlmExtractor,
+  MemoryConfig, MemoryExtractor, MemoryStore, PersistentSessionProvider,
+  RuleExtractor, SkillRoot, SkillsLoader, SystemPromptBuilder,
+  load_instructions,
 };
 
 use crate::audit::{AuditKind, AuditLogger, AuditRecord};
@@ -56,7 +57,9 @@ use ra_provider::{
 use ra_tools::manager::ToolManager;
 
 use super::{ConfigMode, LoadOutcome, PluginAclSchema};
-use crate::config::schema::{FallbackTargetSchema, ProviderEntry};
+use crate::config::schema::{
+  FallbackTargetSchema, MemoryExtractorSchema, ProviderEntry,
+};
 
 use ra_tools::builtin::FsRoot;
 
@@ -99,8 +102,6 @@ pub struct CliSession {
   pub model_name: String,
   /// 主模型上下文窗口（状态行 ctx 占比的分母；0 = 未知）。
   pub context_window: u32,
-  /// `/history` 默认条数等 REPL 行为参数。
-  pub history_lines: usize,
   /// 初始会话键（session 层 `default_key`；`/sessions <名称>` 切换基准）。
   pub default_key: String,
   /// 装配期加载的技能名（`/skills` 输出）。
@@ -386,7 +387,7 @@ fn validate_compression(outcome: &LoadOutcome) -> RiboResult<()> {
     || !(0.0..=1.0).contains(&compression.trigger_ratio)
   {
     return Err(invalid(format!(
-      "trigger_ratio must be in (0, 1], got {}",
+      "trigger_ratio must be in [0, 1], got {}",
       compression.trigger_ratio
     )));
   }
@@ -425,6 +426,42 @@ fn validate_compression(outcome: &LoadOutcome) -> RiboResult<()> {
         "summarizer_model `{summarizer}` is not registered by any provider"
       )));
     }
+  }
+  Ok(())
+}
+
+/// 校验 `[budget]` 三个限额非负；错误码 `config.invalid_budget`。
+///
+/// 限额的 0 语义是「不限」，负值与 NaN 没有对应语义——静默当作不限会让
+/// 填错的用户误以为设了限额，因此装配期直接拒绝。
+///
+/// # Errors
+///
+/// 任一限额为负或费用限额为 NaN → `config.invalid_budget` fail-fast。
+fn validate_budget(outcome: &LoadOutcome) -> RiboResult<()> {
+  const CODE: &str = "invalid_budget";
+  fn invalid(
+    field: &str,
+    value: impl std::fmt::Display,
+  ) -> ra_core::error::RiboError {
+    ra_core::error::RiboError::new(
+      CONFIG_DOMAIN,
+      CODE,
+      format!("{field} must not be negative, got {value}"),
+    )
+  }
+  let budget = &outcome.budget;
+  if budget.session_max_tokens < 0 {
+    return Err(invalid(
+      "budget.session_max_tokens",
+      budget.session_max_tokens,
+    ));
+  }
+  if budget.session_max_cost.is_nan() || budget.session_max_cost < 0.0 {
+    return Err(invalid("budget.session_max_cost", budget.session_max_cost));
+  }
+  if budget.model_max_tokens < 0 {
+    return Err(invalid("budget.model_max_tokens", budget.model_max_tokens));
   }
   Ok(())
 }
@@ -1518,6 +1555,8 @@ fn assemble_impl(
   }
   // compression 数值范围校验（摘要模型注册校验按模式在函数内判定）
   validate_compression(outcome)?;
+  // budget 限额非负校验（0 = 不限，负值无语义）
+  validate_budget(outcome)?;
   // 网关
   let (mut gateway, model) = match outcome.mode {
     ConfigMode::Real => build_real_gateway(outcome)?,
@@ -1634,16 +1673,7 @@ fn assemble_impl(
   };
   let memory_store: Option<Arc<dyn MemoryStore>> = if memory_config.enabled {
     match FileMemoryStore::new(outcome.harness.root.join("memory")) {
-      Ok(store) => {
-        if outcome.memory.extractor != "rule" {
-          tracing::warn!(
-            extractor = %outcome.memory.extractor,
-            "memory.extractor value is reserved for future LLM extraction; \
-             falling back to rule extractor"
-          );
-        }
-        Some(Arc::new(store) as Arc<dyn MemoryStore>)
-      }
+      Ok(store) => Some(Arc::new(store) as Arc<dyn MemoryStore>),
       Err(err) => {
         tracing::warn!(
           error = %err,
@@ -1937,13 +1967,17 @@ fn assemble_impl(
       handle.remove_session_grants(key);
     }));
   }
-  // 写后投影与注入共享同一 Store；extractor 当前固定规则版。
+  // 写后投影与注入共享同一 Store；提取器按 [memory].extractor 选择。
+  // LLM 版复用主模型标识，不额外引入配置项。
   if let Some(memory) = &memory_store {
-    harness = harness.with_memory_projection(
-      memory.clone(),
-      Arc::new(RuleExtractor),
-      memory_config,
-    );
+    let extractor: Arc<dyn MemoryExtractor> = match outcome.memory.extractor {
+      MemoryExtractorSchema::Rule => Arc::new(RuleExtractor),
+      MemoryExtractorSchema::Llm => {
+        Arc::new(LlmExtractor::new(gateway.clone(), model.id.clone()))
+      }
+    };
+    harness =
+      harness.with_memory_projection(memory.clone(), extractor, memory_config);
   }
   // 回滚分支摘要与上下文压缩共享同一 Compactor（仅消费渲染文本）。
   harness = harness.with_compactor(compactor, branch_summary_model);
@@ -2036,7 +2070,6 @@ fn assemble_impl(
     context_window,
     provider_id,
     model_name,
-    history_lines: outcome.session.history_lines,
     default_key: outcome.session.default_key.clone(),
     skills: skill_names,
     skill_origins,
@@ -2123,6 +2156,40 @@ enabled = true
     );
     let err = validate_compression(&outcome).expect_err("must reject");
     assert_eq!(err.code(), "compression_invalid");
+  }
+
+  #[test]
+  fn negative_budget_limits_rejected() {
+    // 场景：三个限额分别填负值，均无对应语义。
+    // 预期：装配期 fail-fast，错误码 config.invalid_budget。
+    for text in [
+      "[budget]\nsession_max_tokens = -1\n",
+      "[budget]\nsession_max_cost = -0.5\n",
+      "[budget]\nmodel_max_tokens = -1\n",
+    ] {
+      let outcome = load_outcome(text);
+      let err = validate_budget(&outcome).expect_err("must reject");
+      assert_eq!(err.code(), "invalid_budget");
+    }
+  }
+
+  #[test]
+  fn nan_cost_limit_rejected() {
+    // 场景：费用限额为 NaN（TOML 合法字面量）。
+    // 预期：与负值同样拒绝，避免静默当作不限。
+    let outcome = load_outcome("[budget]\nsession_max_cost = nan\n");
+    let err = validate_budget(&outcome).expect_err("must reject");
+    assert_eq!(err.code(), "invalid_budget");
+  }
+
+  #[test]
+  fn zero_and_positive_budget_limits_accepted() {
+    // 场景：0（不限）与正数两种合法取值。
+    // 预期：校验通过，不误伤现有配置。
+    let outcome = load_outcome(
+      "[budget]\nsession_max_tokens = 0\nsession_max_cost = 10.5\nmodel_max_tokens = 500\n",
+    );
+    validate_budget(&outcome).expect("valid budget");
   }
 
   #[test]
