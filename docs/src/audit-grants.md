@@ -38,6 +38,8 @@
 - 其余类型 → `<num>` / `<bool>` / `<null>` / `<obj>` 类型标签；
 - 嵌套对象递归一层，口径相同。
 
+敏感键判定实现在 `ra-core::redact`（`is_sensitive_key`），审计摘要与输入侧防护（见[配置详解](./configuration.md#input_guard-层)）共用同一份——新增敏感词只需改一处，两侧同步生效。
+
 单行长度上限 4 KB（常量，不开放配置）：超长时先逐键把值替换为 `<truncated>`（键名保留），仍超则整段 `args_digest` 降级、最后截断 `reason` / `subject`；ts / kind / decision 等固定字段始终完整。
 
 ## 临时 / 限时授权

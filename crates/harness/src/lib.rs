@@ -7,6 +7,7 @@ pub mod compaction;
 pub mod compaction_state;
 pub mod config;
 pub mod context;
+pub mod input_check;
 pub mod instructions;
 pub mod memory;
 pub mod replay;

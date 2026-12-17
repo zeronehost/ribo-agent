@@ -1822,7 +1822,12 @@ fn assemble_impl(
     Some(compactor.clone()),
     skills,
     ctx_cfg,
-  );
+  )
+  // 输入侧防护开关：`[input_guard]` 层唯一真值（默认全开）
+  .with_input_guard(ra_harness::input_check::InputGuardConfig {
+    redaction: outcome.input_guard.redaction,
+    injection: outcome.input_guard.injection,
+  });
   if let Some(memory) = &memory_store {
     context = context.with_memory(memory.clone(), memory_config.clone());
   }

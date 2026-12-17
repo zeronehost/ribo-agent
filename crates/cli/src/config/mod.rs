@@ -20,10 +20,10 @@ pub use origin::{ConfigOrigin, ConfigOrigins};
 use schema::ProviderWithOrigin;
 pub use schema::{
   ApprovalSchema, BudgetSchema, CompressionSchema, FsMountsSchema,
-  GlobalSchema, HarnessLayerSchema, MemorySchema, PluginAclSchema,
-  PluginEntrySchema, PluginVerifySchema, PluginsSchema, ProviderEntry,
-  ProviderSchema, RetrySchema, RoutingSchema, ServerSchema, SessionSchema,
-  ToolsSchema, WebhookEndpointSchema, WebhooksSchema,
+  GlobalSchema, HarnessLayerSchema, InputGuardSchema, MemorySchema,
+  PluginAclSchema, PluginEntrySchema, PluginVerifySchema, PluginsSchema,
+  ProviderEntry, ProviderSchema, RetrySchema, RoutingSchema, ServerSchema,
+  SessionSchema, ToolsSchema, WebhookEndpointSchema, WebhooksSchema,
 };
 
 use self::credentials::AuthConfig;
@@ -157,6 +157,8 @@ pub struct LoadOutcome {
   pub memory: MemorySchema,
   /// approval 层：人工审批（HITL）风险策略规则（缺省无规则 = 不干预）。
   pub approval: ApprovalSchema,
+  /// input_guard 层：输入侧脱敏与注入检测开关（默认全开）。
+  pub input_guard: InputGuardSchema,
   /// server 层：HTTP 服务模式的绑定地址与 token 映射。
   pub server: ServerSchema,
   /// webhooks 层：终态事件 Webhook 投递端点（默认空 = 不投递）。
@@ -693,6 +695,8 @@ impl LoadOutcome {
       load_layer(table.as_ref(), "memory", &mut warnings);
     let approval: ApprovalSchema =
       load_layer(table.as_ref(), "approval", &mut warnings);
+    let input_guard: InputGuardSchema =
+      load_layer(table.as_ref(), "input_guard", &mut warnings);
     let server: ServerSchema =
       load_layer(table.as_ref(), "server", &mut warnings);
     let webhooks: WebhooksSchema =
@@ -725,6 +729,7 @@ impl LoadOutcome {
       harness,
       memory,
       approval,
+      input_guard,
       server,
       webhooks,
       mode: ConfigMode::Real,

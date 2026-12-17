@@ -291,6 +291,7 @@ async fn assemble_full_agent_loop_invokes_plugin_tool() {
     },
     memory: Default::default(),
     approval: Default::default(),
+    input_guard: Default::default(),
     server: Default::default(),
     mode: ConfigMode::Mock,
     warnings: Vec::new(),

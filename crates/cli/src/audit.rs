@@ -131,13 +131,9 @@ impl AuditRecord {
   }
 }
 
-/// 敏感键判定：键名归一（小写、连字符→下划线）后含敏感词即命中。
-fn is_sensitive_key(key: &str) -> bool {
-  let normalized = key.to_lowercase().replace('-', "_");
-  ["password", "token", "secret", "api_key", "credential"]
-    .iter()
-    .any(|word| normalized.contains(word))
-}
+/// 敏感键判定：下沉到 `ra-core::redact` 的统一实现（键名归一后含
+/// 敏感词即命中），审计摘要与输入侧脱敏共用同一口径。
+use ra_core::redact::is_sensitive_key;
 
 /// 非敏感字符串值的哈希标签：sha256 前 8 位十六进制。
 fn hash_tag(value: &str) -> String {
@@ -492,6 +488,47 @@ mod tests {
       args_digest(&json!({ "path": "/tmp/x" })),
       args_digest(&json!({ "path": "/tmp/x" }))
     );
+  }
+
+  // 场景：脱敏判定下沉 `ra-core::redact` 后行为一致。
+  // 预期：args_digest 的敏感键集合（含大小写 / 连字符变体）与
+  // redact_sensitive 替换的键集合完全相同，无口径漂移。
+  #[test]
+  fn digest_agrees_with_core_redact_on_sensitive_keys() {
+    let args = json!({
+      "api_key": "sk-abc123",
+      "X-Api-Token": "bearer-xyz",
+      "aws-secret": "s3cr3t",
+      "path": "/tmp/a.txt",
+      "nested": { "user_password": "hunter2", "note": "plain" }
+    });
+    let digest = args_digest(&args);
+    let mut redacted = args.clone();
+    ra_core::redact::redact_sensitive(&mut redacted);
+    // 两边遍历同一键集合，敏感性判定必须逐键一致
+    let collect = |value: &serde_json::Value, out: &mut Vec<String>| {
+      if let serde_json::Value::Object(map) = value {
+        for (key, item) in map {
+          if item == "<redacted>" {
+            out.push(key.clone());
+          }
+        }
+      }
+    };
+    let mut digest_keys = Vec::new();
+    collect(&digest, &mut digest_keys);
+    let mut redacted_keys = Vec::new();
+    collect(&redacted, &mut redacted_keys);
+    digest_keys.sort();
+    redacted_keys.sort();
+    assert_eq!(
+      digest_keys, redacted_keys,
+      "审计摘要与输入侧脱敏的敏感键判定应一致"
+    );
+    // 嵌套键也一致
+    assert_eq!(digest["nested"]["user_password"], "<redacted>");
+    assert_eq!(redacted["nested"]["user_password"], "<redacted>");
+    assert_eq!(redacted["nested"]["note"], "plain");
   }
 
   // 场景：超长参数 → 单行 ≤ 4 KB，键名保留、超长值被替换，

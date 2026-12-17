@@ -516,6 +516,30 @@ pub struct FsMountsSchema {
   pub mounts: std::collections::HashMap<String, PathBuf>,
 }
 
+/// `[input_guard]`：输入侧防护——消息进模型上下文前的敏感字段脱敏
+/// 与注入模式检测。
+///
+/// 默认全开：脱敏只作用于上下文展示副本（不写回转录、不改工具参数
+/// 执行真值），注入命中只记日志（不拒绝、不追加系统提示文本——追加
+/// 会破坏 system 段 prompt caching）。关闭即回到无防护的旧行为。
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct InputGuardSchema {
+  /// 是否对结构化 JSON 展示值做敏感字段脱敏（按键名匹配）。
+  pub redaction: bool,
+  /// 是否做注入模式检测（命中标记 + 日志，不拒绝输入）。
+  pub injection: bool,
+}
+
+impl Default for InputGuardSchema {
+  fn default() -> Self {
+    Self {
+      redaction: true,
+      injection: true,
+    }
+  }
+}
+
 /// 记忆提取器类型：规则提取或模型提取。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
