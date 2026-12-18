@@ -1,6 +1,6 @@
 //! `.wasm` 签名与来源校验（「来源校验」）。
 //!
-//! **信任链的最后一项**：[`AuthorityManifest`](crate::authority::AuthorityManifest)
+//! **信任链的最后一项**：[`AuthorityManifest`]
 //! 保证「guest 自述与宿主侧载清单一致」，但不保证清单与 wasm 字节本身
 //! 来自可信发布方——攻击者可同时替换 wasm 与清单。本模块以宿主侧载的
 //! Ed25519 公钥白名单为信任锚，验证发布方签名，并把签名载荷与

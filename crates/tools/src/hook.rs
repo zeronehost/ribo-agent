@@ -32,9 +32,15 @@ pub const AUDIT_CHANNEL_CAPACITY: usize = 64;
 #[derive(Debug, Clone)]
 pub enum BeforeDecision {
   /// 放行；`Some` 为改参（重新过 schema 校验，失败按 Deny 处理）。
-  Allow { args: Option<Value> },
+  Allow {
+    /// 改参后的新参数；`None` = 原样放行。
+    args: Option<Value>,
+  },
   /// 拒绝执行；reason 回灌。
-  Deny { reason: String },
+  Deny {
+    /// 拒绝理由，以 `tool.denied` 错误回灌模型。
+    reason: String,
+  },
   /// 转人工审批（按 Deny 收敛）。
   Ask,
 }
@@ -51,10 +57,14 @@ pub enum AfterDecision {
   Passthrough,
   /// 字段级覆盖结果内容（下一个 after 钩子看到改后内容）。
   Patch {
+    /// 覆盖后的内容块列表。
     content: Vec<crate::types::ToolOutput>,
   },
   /// 提前终止剩余工具批调度。
-  EarlyStop { reason: String },
+  EarlyStop {
+    /// 终止理由，进审计事件留痕。
+    reason: String,
+  },
 }
 
 /// 审计事件：钩子决策留痕，供宿主审计日志消费。

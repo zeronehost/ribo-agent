@@ -144,14 +144,21 @@ pub enum ConfigMode {
 /// 装配输入：六层 schema + 模式与降级原因。
 #[derive(Debug, Clone)]
 pub struct LoadOutcome {
+  /// provider 层：模型路由与 compat 开关。
   pub provider: ProviderSchema,
+  /// retry 层：请求重试与降级规则。
   pub retry: RetrySchema,
+  /// compression 层：上下文压缩参数。
   pub compression: CompressionSchema,
+  /// session 层：会话与 checkpoint 策略。
   pub session: SessionSchema,
   /// budget 层：预算限额与熔断（默认全 0 = 不限额）。
   pub budget: BudgetSchema,
+  /// tools 层：内置工具开关与输出截断配置。
   pub tools: ToolsSchema,
+  /// plugins 层：wasm 插件开关与加载选项。
   pub plugins: PluginsSchema,
+  /// harness 层：工作区根与指令加载配置。
   pub harness: HarnessLayerSchema,
   /// memory 层：长期记忆（默认关闭）。
   pub memory: MemorySchema,

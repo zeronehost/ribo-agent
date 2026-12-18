@@ -1047,7 +1047,7 @@ impl Compactor {
 
   /// 分支摘要：对回滚放弃的分叉段做一次性结构化摘要。
   ///
-  /// 复用结构化模板与 [`run_summarize`](Self::run_summarize)
+  /// 复用结构化模板与 `run_summarize`
   /// 管线（schema 校验 + 修复重试），只返回渲染文本——调用方
   /// 不消费 `summary_json`（分支摘要无增量更新需求）。不读不写
   /// per-session 状态、不落盘（落盘由 `Harness::rollback` 负责）。

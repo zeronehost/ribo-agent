@@ -1,7 +1,7 @@
 //! 工具边界适配：ra-tools `ToolManager` 到 `ToolProvider` 的桥接。
 //!
 //! ra-tools 不反向依赖 ra-agent，故适配器放在本 crate：
-//! 循环只认 [`ToolProvider`](crate::traits::ToolProvider) trait，
+//! 循环只认 [`ToolProvider`] trait，
 //! 生产实现由此处包装 `ToolManager` 提供。
 
 use std::sync::Arc;

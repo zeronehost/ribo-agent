@@ -37,7 +37,7 @@ use crate::wasm::component::convert::parse_manifest;
 /// guest 自述相同的双向钳制，保证两侧比较语义一致。
 ///
 /// `event_subscribe` 是**宿主扩展字段**（事件订阅白名单）：由宿主侧载
-/// 声明，guest 自述不参与订阅授权（见 [`RawAuthorityManifest`]）。
+/// 声明，guest 自述不参与订阅授权（见 `RawAuthorityManifest`）。
 #[derive(Debug, Clone)]
 pub struct AuthorityManifest {
   /// 权威 plugin_id：与 guest 自述不一致 → 拒绝加载。

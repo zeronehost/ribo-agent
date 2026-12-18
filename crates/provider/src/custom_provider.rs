@@ -1,10 +1,11 @@
 //! 自定义 provider 示例：演示宿主如何实现
-//! [`Provider`](crate::traits::Provider) 并注册进 Gateway。
+//! [`Provider`] 并注册进 Gateway。
 //!
 //! 协议是自造的「行式 mock 流」：一次请求回放预置的文本块序列，
 //! 逐块推送 `TextDelta` 事件并以 `Done` 终结，usage 在终结消息上
 //! 上报。真实宿主的实现方式与此同构：把上游字节流（SSE / NDJSON /
-//! gRPC 均可）解析成 `ProviderEvent` 推给生产端，契约见 trait 文档
+//! gRPC 均可）解析成 `ProviderEvent` 推给生产端，契约见
+//! [`Provider`] trait 的方法文档
 //! （建流失败走 `Err`，流内失败走 `producer.error`，实现内部不重试）。
 //!
 //! 注册路径：SDK 入口调用

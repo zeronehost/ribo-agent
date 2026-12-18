@@ -333,7 +333,7 @@ fn estimate_prompt_tokens(system_prompt: &[Content]) -> usize {
     .sum()
 }
 
-/// 冷启动统计估算（[`SessionStatsEstimator`] 实现）。
+/// 冷启动统计估算（`SessionStatsEstimator` 实现）。
 ///
 /// 冷启动尚未发生压缩：总量 = 当前转录估算，已压缩 = 0。
 /// 「当前使用量」为 **0**——本次进程尚未发起任何请求，窗口尚未被占用；

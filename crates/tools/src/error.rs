@@ -1,7 +1,7 @@
 //! 工具域错误：错误码常量与构造辅助。
 //!
 //! 全部错误码以 `tool.` 为前缀；构造函数按语义预设
-//! [`Severity`](ra_core::error::Severity) 并附 `tool_name` /
+//! [`Severity`] 并附 `tool_name` /
 //! `reason` context，供上层分类与排障。
 
 use ra_core::error::{RiboError, Severity};

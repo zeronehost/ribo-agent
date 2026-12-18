@@ -86,9 +86,13 @@ const EXTENSION_FAILED_CODE: &str = "extension_failed";
 /// `harness` 为 `Arc<Harness>`：`prompt(&self)` 需跨 spawn 任务共享
 ///（Harness 全 Arc 字段，包装零成本）。
 pub struct CliSession {
+  /// 运行时句柄：会话驱动、历史与上下文装配都经它调用。
   pub harness: Arc<Harness>,
+  /// 全局事件广播接收端（REPL / TUI 渲染消费）。
   pub events: tokio::sync::broadcast::Receiver<ra_agent::events::AgentEvent>,
+  /// 配置模式（mock / real，启动横幅展示）。
   pub mode: ConfigMode,
+  /// 装配期诊断（代码信任降级等；交互形态进启动横幅）。
   pub warnings: Vec<String>,
   /// 审批桥（REPL / TUI 交互形态装配；print / json 为默认值——通道
   /// 未注入，`Ask` 维持 fail-closed 拒绝）。

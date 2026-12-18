@@ -16,6 +16,8 @@
 
 ### 变更（Changed）
 
+- **全仓公开项中文文档注释补齐（第 32 项）**：以 `missing_docs` lint 逐 crate 严格扫描定位缺口，补齐约 110 处手写公开项的文档注释——覆盖 `ra-provider`（OpenAI 子模块声明、降级目标变体字段）、`ra-tools`（钩子决策变体字段）、`ra-agent`（checkpoint 默认常量）、`ra-harness`（记忆记录与查询、回放事件与界标视图、投影载荷，最大缺口来源）、`ra-cli`（子命令枚举、装配输入字段、按工具截断配置）、`ra-server`（稳定错误码、错误 envelope、查询参数）。均为注释补充，不改任何函数签名与运行逻辑。`wasmtime::component::bindgen!` 生成的绑定模块属生成代码无法逐项注释，以带说明的模块级 `allow(missing_docs)` 豁免（仅影响临时严格扫描，默认编译不受影响）；修复一处公开文档链接私有类型产生的 rustdoc 告警，并把一处「契约见 trait 文档」的模糊指引改为指向代码符号的标准链接。注释中不再有设计文档编号类出处说明。
+
 - **`AgentEnd` 事件新增 `outcome` 字段**：此前 `AgentEvent::AgentEnd` 只携带新增消息，失败语义只存在于 `LoopReport.outcome` 且不随事件投递，headless JSON 与 webhook 消费者无法区分成功与失败。现 `AgentEnd` 携带 `outcome`（`completed` / `aborted` / `failed`，与 `LoopReport.outcome` 同源），全部发射点（含轮次超限与预算熔断的补发路径）统一填写；`events_json` 的 `agent_end` 输出随之多一个 `outcome` 字段。新增字段的兼容性变更：旧消费者忽略未知字段即可；变体集合与顺序不变，失败不是独立事件。
 
 - **`[memory].extractor` 从 `string` 改为 `rule` / `llm` 枚举**：字段不再是任意字符串，装配期不再做字符串合法性校验，改由 schema 的 lowercase 枚举解析；这是本次支持 `llm` 取值的配套调整，不保留对旧写法的兼容（非法值按配置层既有行为降级为默认值并告警）。

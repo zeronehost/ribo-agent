@@ -4,7 +4,7 @@
 //!
 //! # HTTP 协议
 //!
-//! - 端点：`POST /v1/messages`，base_url 由 [`Model`](crate::model::Model) 提供。
+//! - 端点：`POST /v1/messages`，base_url 由 [`Model`] 提供。
 //! - 鉴权：`x-api-key: {api_key}` + `anthropic-version: 2023-06-01`。
 //! - 流式：`Accept: text/event-stream` + body 里 `stream: true`。
 
@@ -23,7 +23,7 @@ use crate::{
 /// Anthropic 提供商适配器。
 ///
 /// 鉴权、模型目录与 HTTP 客户端由共享骨架
-/// [`ProviderCore`](crate::adapters::common::ProviderCore) 持有；
+/// `ProviderCore` 持有；
 /// 本适配器只额外记录 API 版本头。
 pub struct AnthropicProvider {
   /// 适配器公共骨架：身份、模型目录、HTTP 客户端与鉴权密钥。

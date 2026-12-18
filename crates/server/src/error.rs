@@ -7,16 +7,27 @@ use ra_core::error::RiboError;
 
 /// 稳定错误码：客户端可依赖的错误分类。
 pub mod codes {
+  /// 鉴权失败（缺失或无效 token）。
   pub const AUTH_INVALID: &str = "auth.invalid";
+  /// 会话不存在或不属于当前用户。
   pub const SESSION_NOT_FOUND: &str = "session.not_found";
+  /// 会话正在运行，拒绝并发写入类操作。
   pub const SESSION_BUSY: &str = "session.busy";
+  /// 会话键不合法（空串、含斜杠等）。
   pub const INVALID_KEY: &str = "validation.invalid_key";
+  /// 请求参数不合法。
   pub const INVALID_REQUEST: &str = "validation.invalid_request";
+  /// 切换目标模型不在可达模型集内。
   pub const MODEL_NOT_FOUND: &str = "validation.model_not_found";
+  /// 审批请求不存在或已终态。
   pub const APPROVAL_NOT_FOUND: &str = "validation.approval_not_found";
+  /// 审批通道未装配（非交互形态），无法受理决策。
   pub const APPROVAL_UNAVAILABLE: &str = "approval.not_found";
+  /// 请求速率超限（`[server].rate_limit_per_minute`）。
   pub const RATE_LIMITED: &str = "server.rate_limited";
+  /// 并发 SSE 连接超限（`[server].max_sse_connections`）。
   pub const SSE_LIMIT: &str = "server.sse_limit";
+  /// 服务内部故障。
   pub const INTERNAL: &str = "server.internal";
 }
 
@@ -31,23 +42,31 @@ pub fn config_error(
 /// 统一错误 envelope。
 #[derive(Debug, serde::Serialize, utoipa::ToSchema)]
 pub struct ErrorEnvelope {
+  /// 错误体（稳定错误码 + 用户可读消息）。
   pub error: ErrorBody,
 }
 
+/// 错误体：响应 JSON 的 `error` 字段。
 #[derive(Debug, serde::Serialize, utoipa::ToSchema)]
 pub struct ErrorBody {
+  /// 稳定错误码，客户端据此分支处理。
   pub code: String,
+  /// 面向用户的短消息（不含模型正文与敏感信息）。
   pub message: String,
 }
 
 /// handler 统一错误：状态码 + 稳定错误码 + 用户可读消息。
 pub struct ApiError {
+  /// HTTP 状态码。
   pub status: StatusCode,
+  /// 稳定错误码（[`codes`] 之一）。
   pub code: &'static str,
+  /// 面向用户的短消息。
   pub message: String,
 }
 
 impl ApiError {
+  /// 会话不存在（404 + `session.not_found`）。
   pub fn not_found(key: &str) -> Self {
     Self {
       status: StatusCode::NOT_FOUND,

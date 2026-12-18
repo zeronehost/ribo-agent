@@ -22,7 +22,7 @@ use crate::{
 
 /// 主循环的请求上下文：每轮 LLM 请求前的完整状态。
 ///
-/// 由 [`ContextProvider`](crate::traits::ContextProvider) 构建并逐轮演进：
+/// 由 [`ContextProvider`] 构建并逐轮演进：
 /// `messages` 随助手消息、工具结果回灌与队列注入不断追加。
 ///
 /// 标记 `#[non_exhaustive]`：未来新增状态位（如压缩状态）不再破坏性变更。
@@ -44,7 +44,7 @@ pub struct AgentContext {
 
 impl AgentContext {
   /// crate 内构造器：`#[non_exhaustive]` 下外部 crate 无法用字面量构造
-  ///（[`ContextProvider`](crate::traits::ContextProvider) 的宿主实现走此入口）。
+  ///（[`ContextProvider`] 的宿主实现走此入口）。
   pub fn new(
     system_prompt: Vec<Content>,
     messages: Vec<Message>,
@@ -148,6 +148,7 @@ impl CheckpointPolicy {
   ///
   /// 可由配置 `[session]` 段覆盖（经装配层注入 [`BaseAgent`](crate::agent::BaseAgent)）。
   pub const DEFAULT_MAX_BYTES: usize = 10 * 1024 * 1024;
+  /// 默认轮次阈值（50 轮，经验值）。
   pub const DEFAULT_MAX_TURNS: usize = 50;
 }
 

@@ -334,9 +334,17 @@ pub struct FallbackMatchSchema {
 #[serde(untagged)]
 pub enum FallbackTargetSchema {
   /// 显式二元组（跨命名体系精确降级）。
-  Model { provider: String, model: String },
+  Model {
+    /// 目标 provider id。
+    provider: String,
+    /// 目标模型名。
+    model: String,
+  },
   /// 仅指定通道（同名 → 目标默认）。
-  Provider { provider: String },
+  Provider {
+    /// 目标 provider id。
+    provider: String,
+  },
 }
 
 /// retry 层：仅暴露三个常用字段，`RetryPolicy` 其余字段取 Default。
@@ -382,7 +390,7 @@ pub struct CompressionSchema {
   pub cooldown_turns: u32,
   /// 是否启用增量压缩（默认 true）；关闭则每次全量摘要。
   pub enable_incremental: bool,
-  /// 每 N 次增量后强制全量重建（默认 8，范围 [1,32]；1 = 每次全量）。
+  /// 每 N 次增量后强制全量重建（默认 8，范围 `[1,32]`；1 = 每次全量）。
   pub incremental_rebuild_every: u32,
   /// 摘要输入 token 上限（默认 0 = 自动取模型窗口 70%）。
   pub max_summary_input_tokens: usize,
@@ -470,8 +478,11 @@ pub struct ToolOutputLimitsSchema {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct ToolOutputSchema {
+  /// 输出行数上限（0 = 不按行截断）。
   pub max_lines: usize,
+  /// 输出字节上限（0 = 不按字节截断）。
   pub max_bytes: usize,
+  /// 截断保留策略（`head` / `tail`）。
   pub strategy: String,
 }
 

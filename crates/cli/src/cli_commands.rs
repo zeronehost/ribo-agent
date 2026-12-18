@@ -30,16 +30,19 @@ fn cmd_error(code: &'static str, message: impl Into<String>) -> RiboError {
 pub enum SubCommand {
   /// 凭证管理：`auth login|status|logout <provider>`
   Auth {
+    /// 凭证子动作（login / status / logout）。
     #[command(subcommand)]
     action: AuthAction,
   },
   /// 信任管理：`trust add|remove|list <path>`
   Trust {
+    /// 信任子动作（add / remove / list）。
     #[command(subcommand)]
     action: TrustAction,
   },
   /// 工具授权：`grants add|list|revoke`（临时 / 限时授权）
   Grants {
+    /// 授权子动作（add / list / revoke）。
     #[command(subcommand)]
     action: GrantsAction,
   },
@@ -54,6 +57,7 @@ pub enum SubCommand {
   },
   /// 插件概览：`plugins list`
   Plugins {
+    /// 插件子动作（list）。
     #[command(subcommand)]
     action: PluginsAction,
   },
@@ -114,6 +118,7 @@ pub enum SubCommand {
   },
 }
 
+/// 凭证管理子动作：写入 / 查看 / 删除 provider 的 API key。
 #[derive(Debug, Subcommand)]
 pub enum AuthAction {
   /// 设置 provider 的 API key（交互提示从 stdin 读取）
@@ -133,6 +138,7 @@ pub enum AuthAction {
   },
 }
 
+/// 代码信任子动作：授予 / 撤销 / 列出项目信任记录。
 #[derive(Debug, Subcommand)]
 pub enum TrustAction {
   /// 授予项目代码信任
@@ -152,6 +158,7 @@ pub enum TrustAction {
   List,
 }
 
+/// 工具授权子动作：添加 / 列出 / 撤销临时或限时授权。
 #[derive(Debug, Subcommand)]
 pub enum GrantsAction {
   /// 添加工具授权（默认 oneshot；授权动作本身写审计）
@@ -180,6 +187,7 @@ pub enum GrantsAction {
   },
 }
 
+/// 插件子动作：当前仅查看。
 #[derive(Debug, Subcommand)]
 pub enum PluginsAction {
   /// 列出插件条目与只读挂载点（取代插件域）

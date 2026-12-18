@@ -159,7 +159,7 @@ impl core::fmt::Debug for CompiledCache {
 ///
 /// - `engine`：编译 / 实例化配置，供所有 Store 共享；
 /// - `compiled_cache`：blake3 内容为键的 Component 缓存（与 engine 同生命周期）；
-/// - 后台 ticker：本类型唯一的「时钟」职责（独立 OS 线程，见 [`start`](Self::start)）。
+/// - 后台 ticker：本类型唯一的「时钟」职责（独立 OS 线程，见 `start`）。
 ///
 /// **禁令**：`engine.increment_epoch()` 只允许出现在 `start` 的
 /// 线程闭包中；`WasmPluginHost::new()` / `load()` / 取消路径 / host
@@ -523,7 +523,7 @@ fn classify_both(msg: String, root: &str) -> Option<WasmRuntimeError> {
 ///
 /// # Errors
 ///
-/// 返回插件域错误码（按 [`WasmRuntimeError`] 分级映射）。
+/// 返回插件域错误码（按内部 `WasmRuntimeError` 分级映射）。
 // 签名由 engine / component / linker / shared / acl / tool / args / ctx /
 // plugin_id / timeout 十参，与 WasmPlugin::execute 的调用形态对齐；
 // 参数打包成 struct 反而破坏文档契约，故记录理由后豁免参数数量检查。

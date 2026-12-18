@@ -185,7 +185,7 @@ impl Harness {
   /// 组装门面并自定义软阈值 checkpoint 策略。
   ///
   /// 循环在轮次边界（上一轮 `CheckingCancellation` 判定续跑之后、本轮
-  /// `BuildingRequest` 之前）触发兜底快照，经 [`StoreRunPersister`] 写入
+  /// `BuildingRequest` 之前）触发兜底快照，经 `StoreRunPersister` 写入
   /// 会话 JSONL；回合收尾（成功落盘或错误补写）后追加 `type=run_end`
   /// 闭合标记。回放以 `message` 记录为权威，仅进程中断（无任何
   /// `message` 记录）时以快照恢复。
@@ -367,7 +367,7 @@ impl Harness {
 
   /// 订阅生命周期事件流。
   ///
-  /// 透传 [`BaseAgent::subscribe`](ra_agent::agent::BaseAgent::subscribe)
+  /// 透传 `BaseAgent::subscribe`
   /// （`Agent` trait 方法）：REPL 等宿主由此获得 `AgentEvent` 广播接收器，
   /// 无须感知 `BaseAgent`。
   ///

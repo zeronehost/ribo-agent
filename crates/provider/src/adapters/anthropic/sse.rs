@@ -3,7 +3,7 @@
 //! 格式参考：<https://docs.anthropic.com/en/api/messages-streaming>
 //!
 //! 传输层（字节 → 行 → 帧）与解析任务骨架复用
-//! [`crate::stream::SseParser`] / [`crate::adapters::parse_task`]；
+//! `crate::stream::SseParser` / `crate::adapters::parse_task`；
 //! 本模块只保留 Anthropic 方言的「帧 → 事件」映射与错误码表。
 
 use ra_core::message::StopReason;

@@ -3,7 +3,7 @@
 //! 与同目录的 Chat Completions 适配并列，复用同一条 `Provider` 契约，
 //! 但在线格式上完全独立：
 //!
-//! - [`provider`]：`OpenAiResponsesAdapter`，`Provider` 实现（薄壳）；
+//! - `provider`：`OpenAiResponsesAdapter`，`Provider` 实现（薄壳）；
 //! - `build_params`：`Context` + `StreamOptions` → Responses 请求体；
 //! - `sse`：Responses 事件流 → 统一事件模型（复用 `openai::sse` 传输层）。
 //!
