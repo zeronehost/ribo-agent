@@ -14,8 +14,11 @@ use ra_core::message::{
 };
 
 use crate::{
-  adapters::common::join_text, context::Context, model::Model,
-  options::StreamOptions,
+  adapters::common::join_text,
+  compat::CompatConfig,
+  context::Context,
+  model::Model,
+  options::{CacheControl, CacheScope, StreamOptions},
 };
 
 /// 构建 Anthropic Messages API 请求体。
@@ -23,6 +26,7 @@ pub fn build(
   model: &Model,
   context: &Context,
   options: &StreamOptions,
+  compat: &CompatConfig,
 ) -> serde_json::Value {
   let mut body = serde_json::json!({
     "model": model.id.as_str(),
@@ -34,10 +38,16 @@ pub fn build(
   let messages = collect_messages(context);
   body["messages"] = messages;
 
-  // system 字段
-  if let Some(system) = collect_system(&context.system_prompt) {
-    body["system"] = serde_json::Value::String(system);
-  }
+  // system 字段：原文收集 + 软约束追加 + 缓存标记，三件事一处收口，
+  // 避免字符串 / block 数组两种形态在多处分别处理。
+  // 缓存生效判定：请求级 `options.cache_control` 显式设置时优先；
+  // 未设置时按 per-provider 兼容开关 `compat.prompt_cache` 补缺省标记
+  //（决策六：开关只在该 provider 生效，其他 provider 不开是正常状态）。
+  let cache = options
+    .cache_control
+    .clone()
+    .or_else(|| compat.prompt_cache.then(CacheControl::system));
+  let mut system = collect_system(&context.system_prompt);
 
   // 结构化输出软约束
   // Anthropic 无原生 json_schema 线格式字段：把格式要求与 schema 追加到
@@ -50,11 +60,28 @@ pub fn build(
        object.\nJSON Schema:\n{}",
       format.schema
     );
-    let system = match body.get("system").and_then(|v| v.as_str()) {
+    system = Some(match system {
       Some(existing) => format!("{existing}\n\n{constraint}"),
       None => constraint,
-    };
-    body["system"] = serde_json::Value::String(system);
+    });
+  }
+
+  if let Some(text) = system {
+    // `cache_control` 必须落在 system content block 的 text block 上
+    //（决策七）：消息顶层或字符串形态上的标记会被服务端静默忽略。
+    // 无缓存标记时保持字符串形态，与未引入本特性前逐字段一致。
+    match cache {
+      Some(c) if c.scope == CacheScope::System => {
+        body["system"] = serde_json::json!([{
+          "type": "text",
+          "text": text,
+          "cache_control": { "type": "ephemeral" },
+        }]);
+      }
+      _ => {
+        body["system"] = serde_json::Value::String(text);
+      }
+    }
   }
 
   // tools / tool_choice
@@ -271,7 +298,11 @@ mod tests {
   use super::*;
   use crate::ids::{ModelId, ProviderId};
   use crate::model::Model;
-  use crate::test_support::init;
+  use crate::{
+    compat::CompatConfig,
+    options::{CacheControl, CacheScope},
+    test_support::init,
+  };
   use ra_core::message::{
     Content, Message, TextContent, UserContent, UserMessage,
   };
@@ -307,6 +338,7 @@ mod tests {
       &model(),
       &context_with_user("hello"),
       &StreamOptions::default(),
+      &CompatConfig::default(),
     );
     assert_eq!(body["model"], "anthropic/claude-3-haiku-20240307");
     assert_eq!(body["stream"], true);
@@ -334,7 +366,12 @@ mod tests {
       ..StreamOptions::default()
     };
 
-    let body = build(&model(), &context_with_user("hi"), &options);
+    let body = build(
+      &model(),
+      &context_with_user("hi"),
+      &options,
+      &CompatConfig::default(),
+    );
     assert_eq!(body["thinking"]["type"], "enabled");
     assert_eq!(body["thinking"]["budget_tokens"], 8192, "应取最高已配置档");
 
@@ -343,6 +380,7 @@ mod tests {
       &model(),
       &context_with_user("hi"),
       &StreamOptions::default(),
+      &CompatConfig::default(),
     );
     assert!(
       body.get("thinking").is_none(),
@@ -355,7 +393,12 @@ mod tests {
     init();
     let mut ctx = context_with_user("hi");
     ctx.tool_choice = ToolChoice::None;
-    let body = build(&model(), &ctx, &StreamOptions::default());
+    let body = build(
+      &model(),
+      &ctx,
+      &StreamOptions::default(),
+      &CompatConfig::default(),
+    );
     assert!(body.get("tools").is_none(), "None 策略应跳过 tools 字段");
     assert!(
       body.get("tool_choice").is_none(),
@@ -368,7 +411,12 @@ mod tests {
     init();
     let mut ctx = context_with_user("hi");
     ctx.tool_choice = ToolChoice::Required;
-    let body = build(&model(), &ctx, &StreamOptions::default());
+    let body = build(
+      &model(),
+      &ctx,
+      &StreamOptions::default(),
+      &CompatConfig::default(),
+    );
     let tc = body["tool_choice"].as_object().expect("object");
     assert_eq!(tc["type"], "any");
   }
@@ -386,7 +434,12 @@ mod tests {
       }),
       ..StreamOptions::default()
     };
-    let body = build(&model(), &context_with_user("hi"), &with_format);
+    let body = build(
+      &model(),
+      &context_with_user("hi"),
+      &with_format,
+      &CompatConfig::default(),
+    );
     let system = body["system"].as_str().expect("system 应为字符串");
     assert!(
       system.contains("JSON Schema"),
@@ -405,7 +458,7 @@ mod tests {
       content: "base prompt".to_string(),
       signature: None,
     })];
-    let body = build(&model(), &ctx, &with_format);
+    let body = build(&model(), &ctx, &with_format, &CompatConfig::default());
     let system = body["system"].as_str().expect("system 应为字符串");
     assert!(system.starts_with("base prompt"), "追加而非覆盖: {system}");
 
@@ -413,7 +466,103 @@ mod tests {
       &model(),
       &context_with_user("hi"),
       &StreamOptions::default(),
+      &CompatConfig::default(),
     );
     assert!(body.get("system").is_none());
+  }
+
+  fn context_with_system(text: &str) -> Context {
+    let mut ctx = context_with_user("hi");
+    ctx.system_prompt = vec![Content::Text(TextContent {
+      content: text.to_string(),
+      signature: None,
+    })];
+    ctx
+  }
+
+  fn compat_with_prompt_cache() -> CompatConfig {
+    CompatConfig {
+      prompt_cache: true,
+      ..CompatConfig::default()
+    }
+  }
+
+  /// 场景：compat.prompt_cache 开启（per-provider 缓存开关）。
+  ///
+  /// 预期：system 从字符串变为 content block 数组，`cache_control`
+  /// 落在 text block 内（决策七：消息顶层或字符串形态会被服务端
+  /// 静默忽略，所以断言必须走 JSON 路径，不能只看字段存在）。
+  #[test]
+  fn build_prompt_cache_marks_system_text_block() {
+    init();
+    let body = build(
+      &model(),
+      &context_with_system("long system prompt"),
+      &StreamOptions::default(),
+      &compat_with_prompt_cache(),
+    );
+    let blocks = body["system"].as_array().expect("system 应为 block 数组");
+    assert_eq!(blocks.len(), 1);
+    assert_eq!(blocks[0]["type"], "text");
+    assert_eq!(blocks[0]["text"], "long system prompt");
+    assert_eq!(blocks[0]["cache_control"]["type"], "ephemeral");
+    // 标记不在消息顶层（顶层标记会被忽略）
+    assert!(body.get("cache_control").is_none());
+  }
+
+  /// 场景：默认 compat（缓存关闭）。
+  ///
+  /// 预期：system 保持字符串形态，与未引入缓存特性前一致
+  ///（零行为变化基线）。
+  #[test]
+  fn build_without_cache_keeps_string_system() {
+    init();
+    let body = build(
+      &model(),
+      &context_with_system("plain system"),
+      &StreamOptions::default(),
+      &CompatConfig::default(),
+    );
+    assert_eq!(body["system"], "plain system");
+  }
+
+  /// 场景：缓存开关开启但没有 system prompt。
+  ///
+  /// 预期：不发 system 字段（空提示没有可缓存的段）。
+  #[test]
+  fn build_prompt_cache_without_system_omits_field() {
+    init();
+    let body = build(
+      &model(),
+      &context_with_user("hi"),
+      &StreamOptions::default(),
+      &compat_with_prompt_cache(),
+    );
+    assert!(body.get("system").is_none());
+  }
+
+  /// 场景：请求级 `options.cache_control` 显式设置（compat 关闭）。
+  ///
+  /// 预期：请求级设置优先生效，system 进入 block 数组形态；
+  /// 请求级未设置时回退 compat 开关（见 prompt_cache 用例）。
+  #[test]
+  fn build_request_level_cache_control_takes_precedence() {
+    init();
+    let options = StreamOptions {
+      cache_control: Some(CacheControl::system()),
+      ..StreamOptions::default()
+    };
+    let body = build(
+      &model(),
+      &context_with_system("cached via request option"),
+      &options,
+      &CompatConfig::default(),
+    );
+    assert_eq!(
+      body["system"][0]["cache_control"]["type"], "ephemeral",
+      "请求级设置优先于 compat 开关"
+    );
+    assert_eq!(body["system"][0]["text"], "cached via request option");
+    assert_eq!(CacheControl::system().scope, CacheScope::System);
   }
 }

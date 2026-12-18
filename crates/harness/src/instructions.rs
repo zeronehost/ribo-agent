@@ -5,7 +5,7 @@
 //!   一律不识别）；
 //! - 只读**域根单文件**：不向上递归（`root/../AGENTS.md`），不向下递归
 //!   （`root/sub/AGENTS.md`）——指令域边界固定为域根自身；
-//! - 拼接顺序 Global → Project → Plugin[*]（声明序），每段带
+//! - 拼接顺序 Global → Project → `Plugin[*]`（声明序），每段带
 //!   `<!-- source: ... -->` 标注；矛盾不自动裁决，全文保留；
 //! - 单文件 32KB 上限，超长按 UTF-8 字符边界截断并附提示；
 //! - 零文件 → [`Instructions::is_empty()`] 为 true，调用方不产系统提示段。

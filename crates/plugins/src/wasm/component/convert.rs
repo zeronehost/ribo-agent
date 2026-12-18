@@ -2,7 +2,7 @@
 //!
 //! 职责：
 //!
-//! - `tool-manifest`（WIT record）→ [`ToolManifest`](crate::traits::ToolManifest)：
+//! - `tool-manifest`（WIT record）→ [`ToolManifest`]：
 //!   `parameters` JSON 字符串反序列化、`timeout-hint-ms` 双向钳制、
 //!   `memory-limit-bytes` 收窄到 `usize`；
 //! - `tool-outcome`（WIT variant）→ `serde_json::Value`：错误类型化直译；
@@ -136,7 +136,9 @@ struct RawPluginManifest {
 
 /// 宿主侧载清单的解析结果（plugin_id + 工具清单）。
 pub struct PluginManifest {
+  /// 插件唯一 id（重复加载检测与审计留痕使用）。
   pub plugin_id: String,
+  /// 插件自述的工具清单（名称、描述、超时等）。
   pub tools: Vec<ToolManifest>,
 }
 

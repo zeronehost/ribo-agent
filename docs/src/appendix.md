@@ -62,6 +62,8 @@ initial_backoff_ms = 500       # 默认 500，首次重试基础退避
 jitter_ratio = 0.25            # 默认 0.25，延迟 ±25% 随机抖动
 
 # ── compression 层 ──────────────────────────────────────────
+# enabled = false 时本段其余参数全部不生效；summarizer_model 缺省时压缩
+# 退化为纯滑窗，max_summary_input_tokens 也不参与计算。
 [compression]
 enabled = false                # 默认 false：未显式开启绝不丢弃历史
 trigger_ratio = 0.75           # 默认 0.75，估算 token 超过 context_window × 比例触发
@@ -72,13 +74,13 @@ max_summary_chars = 2048       # 默认 2048，摘要按字符截断
 hysteresis_ratio = 1.10        # 默认 1.10，估算需达到上次触发的该倍数才重摘要（范围 1–10）
 cooldown_turns = 2             # 默认 2，触发后冷却轮数（冷却期复用摘要、不调 LLM，≤100）
 enable_incremental = true      # 默认 true，增量压缩（false = 每次全量摘要）
-incremental_rebuild_every = 8  # 默认 8，每 N 次增量强制全量重建（范围 1–32；1 = 每次全量）
+incremental_rebuild_every = 8  # 默认 8，每 N 次增量强制全量重建（范围 1–32；
+                                # 仅增量开启时生效；1 = 每次全量，与 false 等价）
 # max_summary_input_tokens = 0 # 默认 0 = 自动取摘要模型窗口 70%；>0 手动指定摘要输入上限
 
 # ── session 层 ──────────────────────────────────────────────
 [session]
 default_key = "default"        # 默认 "default"，REPL 启动会话键（/sessions <名称> 切换）
-history_lines = 10             # 默认 10；/history 缺省条数当前固定为 10，不读取此配置（字段保留备用，TUI 无 /history 命令）
 max_iterations = 150           # 默认 150；单回合最大迭代轮数，超限返回 agent.max_iterations
 checkpoint_max_bytes = 10485760 # 默认 10 MB；未落盘字节阈值，0 禁用该维度
 checkpoint_max_turns = 50      # 默认 50；自上次快照以来的轮次阈值，0 禁用该维度
@@ -96,6 +98,15 @@ strategy = "head"              # 默认 head；tail = 保留结尾
 
 # [tools.output.per_tool.<工具名>] 可对单个工具精确覆盖 max_lines/max_bytes/strategy
 
+# ── memory 层（长期记忆，默认关闭）──────────────────────────
+# [memory]
+# enabled = false               # 默认 false；开启后投影 + 系统提示注入，改变模型输入
+# max_items = 5                 # 默认 5，每次注入的最大条数
+# max_chars = 1024              # 默认 1024，注入段最大字符数
+# min_score = 0.3               # 默认 0.3，命中分数下限
+# extractor = "rule"            # 默认 rule，可选 llm；rule 只认显式句式、无模型调用，
+#                               # llm 调用主模型做结构化提取，每次投影产生 token 成本
+#
 # ── harness 层 ──────────────────────────────────────────────
 [harness]
 root = "."                     # 默认 "."（进程 cwd），内部产物集中 .ribo/：

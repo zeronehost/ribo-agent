@@ -11,7 +11,7 @@
 //!   （messages / tools / tool_choice / system）。
 //! - [`sse`] — Anthropic 方言的帧分派（`message_*` / `content_block_*` →
 //!   `ProviderEvent`）与流内错误码表；解析任务骨架复用
-//!   [`spawn_sse_task`](crate::adapters::parse_task::spawn_sse_task)。
+//!   `spawn_sse_task`。
 //!
 //! # 设计原则
 //!

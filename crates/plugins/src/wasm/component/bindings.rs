@@ -12,4 +12,8 @@
 //! 本文件不重复声明任何接口形状；版本不符 / 接口缺失由 `bindgen!`
 //! 的类型检查在 `instantiate` 期拒绝。
 
+// bindgen! 展开的绑定项是生成代码，无法逐项补文档注释；missing_docs
+// 只在临时严格扫描时全局开启，本 allow 仅作用于本生成模块。
+#![allow(missing_docs)]
+
 wasmtime::component::bindgen!("plugin" in "../../wit/plugin.wit");

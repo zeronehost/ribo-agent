@@ -56,7 +56,9 @@ pub struct TimelineMessage {
 pub enum Landmark {
   /// 摘要旁路记录。不带 run_id——归属按消息区间近似标注。
   Compaction {
+    /// 记录所在 JSONL 行号。
     line: usize,
+    /// 记录时间戳（Unix 秒）。
     ts: i64,
     /// 检查点指纹（十进制字符串原文）。
     checkpoint: String,
@@ -69,15 +71,22 @@ pub enum Landmark {
   },
   /// 回合闭合标记：该 run 的落盘已结束。
   RunEnd {
+    /// 记录所在 JSONL 行号。
     line: usize,
+    /// 回合 id。
     run_id: String,
+    /// 记录时间戳（Unix 秒）。
     ts: i64,
   },
   /// 软阈值兜底快照。
   Partial {
+    /// 记录所在 JSONL 行号。
     line: usize,
+    /// 回合 id。
     run_id: String,
+    /// 记录时间戳（Unix 秒）。
     ts: i64,
+    /// 快照内的消息条数。
     message_count: usize,
   },
 }
@@ -119,38 +128,57 @@ impl Landmark {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ReplayEvent {
   /// 用户输入。
-  UserInput { ts: i64, text: String },
+  UserInput {
+    /// 事件时间戳（Unix 秒）。
+    ts: i64,
+    /// 用户输入文本。
+    text: String,
+  },
   /// 助手消息完成（文本 + 工具调用清单）。
   MessageEnd {
+    /// 事件时间戳（Unix 秒）。
     ts: i64,
+    /// 产出该消息的模型。
     model: String,
+    /// 消息正文文本。
     text: String,
     /// 本条助手消息发起的工具调用（按源顺序）。
     tool_calls: Vec<ToolCallView>,
   },
   /// 工具调用开始（参数全文）。
   ToolStart {
+    /// 事件时间戳（Unix 秒）。
     ts: i64,
+    /// 工具调用 id。
     call_id: String,
+    /// 工具名。
     tool: String,
+    /// 调用参数（JSON 全文）。
     args: String,
   },
   /// 工具调用结束（按 `tool_call_id` 与发起的调用配对）。
   ToolEnd {
+    /// 事件时间戳（Unix 秒）。
     ts: i64,
+    /// 工具调用 id。
     call_id: String,
+    /// 工具名。
     tool: String,
     /// 结果文本摘要（首段文本截断，`t` 键看全文）。
     summary: String,
+    /// 结果是否为错误。
     is_error: bool,
     /// 结果没有对应的发起调用（旧记录 / 跨 run 孤儿结果）。
     unpaired: bool,
   },
   /// 界标。`approximate` = 该界标不带 run_id，按消息区间近似归属。
   Landmark {
+    /// 事件时间戳（Unix 秒）。
     ts: i64,
+    /// 界标视图（序列化后与事件同级展开）。
     #[serde(flatten)]
     kind: LandmarkView,
+    /// 界标是否按消息区间近似归属。
     approximate: bool,
   },
 }
@@ -158,8 +186,11 @@ pub enum ReplayEvent {
 /// 工具调用视图（`MessageEnd` 事件内嵌）。
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ToolCallView {
+  /// 工具调用 id。
   pub call_id: String,
+  /// 工具名。
   pub tool: String,
+  /// 调用参数（JSON 全文）。
   pub args: String,
 }
 
@@ -167,17 +198,25 @@ pub struct ToolCallView {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "landmark", rename_all = "snake_case")]
 pub enum LandmarkView {
+  /// 摘要旁路记录视图。
   Compaction {
+    /// 检查点指纹。
     checkpoint: String,
+    /// 摘要模型。
     model: String,
     /// 保留集节点 id 数（`kept_message_ids` 有值时）。
     kept_count: Option<usize>,
   },
+  /// 回合闭合标记视图。
   RunEnd {
+    /// 回合 id。
     run_id: String,
   },
+  /// 软阈值兜底快照视图。
   Partial {
+    /// 回合 id。
     run_id: String,
+    /// 快照内的消息条数。
     message_count: usize,
   },
 }
@@ -185,11 +224,13 @@ pub enum LandmarkView {
 /// 一次 run 的概要（`ribo replay --session <key>` 无 `--run` 时列出）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct RunSummary {
+  /// 回合 id。
   pub run_id: String,
   /// 首条消息行号。
   pub first_line: usize,
   /// 末条消息行号。
   pub last_line: usize,
+  /// 本回合的消息条数。
   pub message_count: usize,
   /// 是否有对应的 run_end 闭合标记。
   pub closed: bool,

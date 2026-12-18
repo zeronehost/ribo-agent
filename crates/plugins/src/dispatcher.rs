@@ -30,8 +30,7 @@ use crate::registry::PluginRegistry;
 
 /// 订阅白名单：`plugin_id → 允许接收的事件种类集合`。
 ///
-/// 装配期从 [`AuthorityManifest::event_subscribe`](crate::authority::
-/// AuthorityManifest) 提取；未声明的插件不出现在本表中 = 不订阅。
+/// 装配期从 `AuthorityManifest::event_subscribe` 提取；未声明的插件不出现在本表中 = 不订阅。
 pub type Subscriptions = Vec<(String, HashSet<PluginEventKind>)>;
 
 /// 分发器句柄：供上层（CLI/TUI）在退出路径取消并回收 task。

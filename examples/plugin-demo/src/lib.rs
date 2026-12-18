@@ -3,9 +3,9 @@
 //! 构建产物（wasm32-unknown-unknown，cdylib）经宿主
 //! `WasmPluginHost::load` 加载，覆盖三类场景：
 //!
-//! - [`echo`](mod@plugin)：纯 CPU 工具（幂等，默认 2s 超时）；
-//! - [`greet`](mod@plugin)：config（args 信封）+ storage 一次读写；
-//! - [`spin`](mod@plugin)：死循环，演示 epoch 超时 →
+//! - `echo`：纯 CPU 工具（幂等，默认 2s 超时）；
+//! - `greet`：config（args 信封）+ storage 一次读写；
+//! - `spin`：死循环，演示 epoch 超时 →
 //!   `plugin.plugin_timeout`（不打开工具面熔断）。
 //!
 //! 只想要最小插件时，照 `echo` 的形状复制即可；`greet` 和 `spin`
@@ -16,7 +16,7 @@
 //!
 //! # Examples
 //!
-//! ```ignore
+//! ```text
 //! // 构建 guest（产物：workspace 根 target/wasm32-unknown-unknown/debug/plugin_demo.wasm）
 //! cargo build --manifest-path examples/plugin-demo/Cargo.toml \
 //!   --target wasm32-unknown-unknown

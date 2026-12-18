@@ -47,7 +47,7 @@ pub enum StorageError {
   Denied,
   /// 表内部错 → WIT `StorageError::Internal`。
   ///
-  /// 当前 [`PluginTable`] 基于 HashMap，本变体尚无真实触发路径；
+  /// 当前 `PluginTable` 基于 HashMap，本变体尚无真实触发路径；
   /// 保留是为 variant 契约完整，component/host.rs 已实现对应映射分支。
   #[allow(dead_code)] // 契约保留项：无触发路径属预期，见上注释
   Internal(String),

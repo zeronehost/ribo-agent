@@ -136,14 +136,14 @@ impl WasmPluginHost {
 
   /// 带来源校验的加载（签名校验，「来源校验」）。
   ///
-  /// 与 [`load_with_authority`] 的差别：在**编译之前**验证 Ed25519 签名，
+  /// 与 `load_with_authority` 的差别：在**编译之前**验证 Ed25519 签名，
   /// 载荷绑定 wasm 摘要 + 原始 manifest 摘要 + plugin_id。生产策略下
   /// 缺签名 / 摘要不符 / 签名者未授信均拒绝加载（启动致命）。
   ///
   /// # Errors
   ///
   /// 来源校验失败 → `plugin.plugin_signature_invalid`；其余同
-  /// [`load_with_authority`]。
+  /// `load_with_authority`。
   pub fn load_verified(
     &self,
     wasm_bytes: &[u8],

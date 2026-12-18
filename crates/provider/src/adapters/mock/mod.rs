@@ -1,7 +1,7 @@
 //! 回放式 mock 适配器：测试与示例的默认提供方。
 //!
-//! 模块拆分：[`script`] 定义脚本化步骤、[`recorder`] 定义
-//! 调用记录、[`provider`] 承载 [`MockProvider`]（`Provider` 实现 +
+//! 模块拆分：`script` 定义脚本化步骤、`recorder` 定义
+//! 调用记录、`provider` 承载 [`MockProvider`]（`Provider` 实现 +
 //! 后台回放任务），全部公开类型经本模块再导出。
 //!
 //! # 契约

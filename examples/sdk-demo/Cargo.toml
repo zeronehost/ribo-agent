@@ -1,0 +1,20 @@
+[package]
+name = "sdk-demo"
+description = "SDK 扩展点演示：外部 crate 视角注册原生工具与钩子"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+publish.workspace = true
+repository.workspace = true
+readme.workspace = true
+license.workspace = true
+
+[dependencies]
+ra-core = { workspace = true }
+ra-sdk = { workspace = true }
+ra-tools = { workspace = true }
+serde_json = { workspace = true }
+async-trait = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

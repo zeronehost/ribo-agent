@@ -7,6 +7,7 @@ pub mod compaction;
 pub mod compaction_state;
 pub mod config;
 pub mod context;
+pub mod input_check;
 pub mod instructions;
 pub mod memory;
 pub mod replay;
@@ -50,10 +51,11 @@ pub use self::instructions::{
   InstructionRoot, Instructions, MAX_AGENTS_BYTES, load_instructions,
 };
 pub use self::memory::{
-  FileMemoryStore, MAX_QUERY_CHARS, MAX_RECORDS_PER_MESSAGE, MemoryConfig,
-  MemoryCursor, MemoryExtractor, MemoryHit, MemoryKind, MemoryQuery,
-  MemoryRecord, MemoryScope, MemoryStore, RuleExtractor, format_memory_section,
-  memory_ordinal, memory_record_id, project_run, truncate_query,
+  FileMemoryStore, LlmExtractor, MAX_QUERY_CHARS, MAX_RECORDS_PER_MESSAGE,
+  MemoryConfig, MemoryCursor, MemoryExtractor, MemoryHit, MemoryKind,
+  MemoryQuery, MemoryRecord, MemoryScope, MemoryStore, RuleExtractor,
+  format_memory_section, memory_ordinal, memory_record_id, project_run,
+  truncate_query,
 };
 pub use self::replay::{
   CompactionDiff, Landmark, LandmarkView, ReplayEvent, ReplayTimeline,
@@ -183,7 +185,7 @@ impl Harness {
   /// 组装门面并自定义软阈值 checkpoint 策略。
   ///
   /// 循环在轮次边界（上一轮 `CheckingCancellation` 判定续跑之后、本轮
-  /// `BuildingRequest` 之前）触发兜底快照，经 [`StoreRunPersister`] 写入
+  /// `BuildingRequest` 之前）触发兜底快照，经 `StoreRunPersister` 写入
   /// 会话 JSONL；回合收尾（成功落盘或错误补写）后追加 `type=run_end`
   /// 闭合标记。回放以 `message` 记录为权威，仅进程中断（无任何
   /// `message` 记录）时以快照恢复。
@@ -365,7 +367,7 @@ impl Harness {
 
   /// 订阅生命周期事件流。
   ///
-  /// 透传 [`BaseAgent::subscribe`](ra_agent::agent::BaseAgent::subscribe)
+  /// 透传 `BaseAgent::subscribe`
   /// （`Agent` trait 方法）：REPL 等宿主由此获得 `AgentEvent` 广播接收器，
   /// 无须感知 `BaseAgent`。
   ///

@@ -60,6 +60,36 @@ pub struct StreamOptions {
   /// `None` 表示沿用默认值 2，`Some(0)` 表示校验失败立即报错不重试。
   /// 与 [`RetryOptions::max_retries`]（网络/限流重试）独立计数，互不消耗。
   pub max_format_repair_attempts: Option<u32>,
+  /// 请求侧缓存控制；`None` 表示本请求不下发显式缓存标记（adapter
+  /// 可能按 per-provider 兼容开关 `CompatConfig::prompt_cache` 补缺省
+  /// 标记）。与 `response_format` 同口径：未设置时所有支持方行为由
+  /// compat 决定，不支持方静默跳过。
+  pub cache_control: Option<CacheControl>,
+}
+
+/// 请求侧缓存策略（Anthropic prompt caching 线格式语义）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CacheControl {
+  /// 缓存生效范围。第一版仅 [`CacheScope::System`]（只标记 system
+  /// prompt 段）；枚举而非 bool，为「system + 历史」扩展留位。
+  pub scope: CacheScope,
+}
+
+/// 缓存生效范围。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CacheScope {
+  /// 仅标记 system prompt 段（Anthropic：`cache_control` 落在 system
+  /// content block 的 text block 上，5 分钟 ephemeral 档）。
+  System,
+}
+
+impl CacheControl {
+  /// 第一版唯一取值：system 段缓存标记。
+  pub fn system() -> Self {
+    Self {
+      scope: CacheScope::System,
+    }
+  }
 }
 
 /// 本次调用期望的响应结构约束。
@@ -89,6 +119,7 @@ impl Default for StreamOptions {
       min_context_window: 0,
       response_format: None,
       max_format_repair_attempts: None,
+      cache_control: None,
     }
   }
 }
@@ -175,6 +206,17 @@ impl CancelToken {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  // 场景：默认选项不含缓存标记（兼容性关键断言——漏了 Default 里的
+  // cache_control: None 会让所有未显式构造完整结构体的调用方编译不过，
+  // 而填了 Some 会让未配置缓存的 provider 请求体发生变化）。
+  // 预期：`StreamOptions::default().cache_control` 为 `None`。
+  #[test]
+  fn default_cache_control_is_none() {
+    assert!(StreamOptions::default().cache_control.is_none());
+    // system() 构造的取值域只有 System 一个变体
+    assert_eq!(CacheControl::system().scope, CacheScope::System);
+  }
 
   // 场景：from_token 桥接的令牌与源令牌共享取消状态。
   // 预期：根令牌触发后，包装令牌立即观测到取消，且 cancelled() 可等待完成。

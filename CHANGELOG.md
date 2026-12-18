@@ -3,6 +3,33 @@
 > 本项目所有值得注意的变更都会记录在本文件中。
 > 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## \[0.0.13] — 2026-12-17
+
+### 新增（Added）
+
+- **宿主侧原生扩展 SDK（第 31 项）**：此前外部 crate 要给宿主添加工具或钩子，只能改宿主内部模块或经 `ToolManager` 的内部路径，公开 API 没有统一注册入口。新增 `ra-sdk` crate（`crates/sdk`）：`Extension` trait（`id()` / `register()`）+ `ExtensionRegistry`（`add_tool` / `add_hook` / `len` / `is_empty` / `into_parts`），工具 id 即 `schema().name`，同名重复注册报 `sdk.duplicate_tool`；钩子无 id、不去重、按注册顺序执行；`into_parts` 一次性消费，注册表只依赖 `ra-core` / `ra-tools`，不引入第三方依赖。装配接线在 `ra-cli`（`assemble_with_extensions` 新增宿主扩展参数）：逐扩展构建注册表并接进 `ToolManager`，注册顺序即扩展列表顺序，错误码 `sdk.extension_failed` 带扩展 id 与失败步骤归因、原始错误经 source 链保留；`Agent` 不直接持有 provider 或扩展（D2 约束）。与 wasm 插件（`ra-plug-pdk`）边界写明：原生扩展编译进宿主进程走普通 trait，wasm 插件面向 guest 侧组件 ABI，两套体系不合并。示例 `examples/sdk-demo` 为真正的外部 crate 视角（仅依赖公开 API），随 `cargo test --workspace` 覆盖；文档新增「原生扩展」页并同步示例导览与工具钩子页。不做运行时动态加载 / 卸载，第一版只在装配期静态注册。
+
+- **请求侧 prompt caching（第 24 项）**：此前只解析响应里的缓存用量，不主动下发缓存控制。现 `[providers.compat].prompt_cache`（默认 `false`）开启后，Anthropic adapter 在 system prompt 的 content block text block 上附 `cache_control: {"type": "ephemeral"}`（5 分钟档）——标记必须落在 block 上，放消息顶层或字符串形态会被服务端静默忽略；同一会话 system prompt 未变化时第二轮命中缓存，降低重复输入的 token 成本。OpenAI 系 adapter 无对应能力，开关开启时静默跳过（debug 日志）。Anthropic 用量解析补 `cache_read_input_tokens` / `cache_creation_input_tokens`：`input` 保持 `input_tokens` 原值（Anthropic 语义不含缓存，不从 input 扣减），`total_tokens` 保持 0（API 不上报总量），`context_tokens()` 走分量求和兜底。请求级 `StreamOptions.cache_control` 为可选覆盖位，未设置时由 compat 开关决定。配置默认关闭，未配置的 provider 请求体逐字段不变。
+- **`[memory].extractor = "llm"` 模型记忆提取器**：此前该字段虽接受 `llm` 字符串，但只有 `rule` 真正生效，填 `llm` 时只打一条告警就静默退回规则提取，用户以为启用了模型提取而实际没有。现新增 `LlmExtractor`，在回合闭合后复用结构化输出通道调用主模型，一次性从本回合用户消息中提取稳定偏好、身份与事实，能覆盖规则句式识别不到的隐含表达；输出按来源消息序号映射回原始下标生成确定性 id 与时间戳占位，与规则提取器共用同一 Store 和水位。模型调用失败、输出不合规或序号越界都不阻断用户回合：失败保留投影水位、下次启动重试，越界条目跳过，非法取值由配置解析层降级为 `rule` 并告警。默认仍为 `rule`，不产生额外模型调用。配置模板与文档同步说明。
+- **Webhook 终态事件投递（第 29 项）**：此前事件只在进程内 fan-out 与 SSE，没有主动 HTTP 外发，CI / 告警系统拿不到回合结束信号。新增 `[webhooks]` 配置段（CLI 单次运行与 serve 均生效），`AgentEnd` 经与插件订阅平级的独立 egress 通道、由后台任务按端点并发投递到外部 HTTP 端点。payload 固定白名单五个字段（`event` / `session_key` / `timestamp` / `status` / `stats` 纯统计），不携带消息正文、工具参数与模型名，杜绝数据外泄口。投递失败不阻塞主流程：网络错误与 5xx 按端点配置重试（指数退避 + 抖动，封顶 30s），4xx 不重试，重试耗尽记 warn（session key、host、错误类型，不落完整 URL 与 token），不做离线补发。安全边界：URL 装配期只接受 `http` / `https` 并解析复验地址（`allow_private_hosts` 默认 `false` 拒绝私网 / 回环 / 链路本地，防 SSRF），且每次投递前重新解析复验 IP（防 DNS rebinding，失败即丢弃）；HTTP 客户端关闭重定向（跟随重定向可绕过 IP 复验）；鉴权只做静态 bearer（`auth_token` 支持 `$ENV` 展开，不落日志），**不做 HMAC 签名与防重放**，跨信任域投递另行评估。有界队列满载丢最旧并记 warn；多会话投递互不串话（payload 按 `session_key` 区分）；端点配置进程级，serve 多租户共享同一组端点。URL / 地址 / `$ENV` 非法装配期报 `config.invalid_webhook` fail-fast。配置文档与模板同步。
+- **输入侧注入检测与内容脱敏（第 30 项）**：消息进入模型上下文之前做一次敏感字段脱敏与注入模式检测，避免敏感值直接送进 LLM，并让常见提示注入样本有确定处置路径。脱敏纯函数从 `ra-cli` 审计下沉为 `ra-core::redact`（`is_sensitive_key` / `redact_sensitive`，审计摘要与输入侧共用同一敏感键口径，新增敏感词单点生效）；`ra-harness` 新增 `input_check` 模块，`ContextProvider::build` 在 UI-only 过滤后、压缩前对上下文副本执行检测——脱敏只对结构化 JSON 展示值（工具结果 `details`）按敏感键名替换为 `<redacted>`，不改变对象结构、不写回会话转录、不触碰工具参数执行真值（schema 校验不受影响）；注入检测第一版纯规则（指令覆盖 / 伪装系统角色 / 密钥外传三类最小短语集，覆盖 user 文本与工具结果文本——工具回显是间接注入向量），命中只记 warn 日志（记规则 ID 不记正文），不拒绝输入。检测结果只做运行时标记与日志，不改消息结构、不向系统提示追加任何文本（追加会随命中结果逐轮变化，破坏 system 段 prompt caching；集成测试断言命中与否 system prompt 逐字节相等）。助手消息不做处理。新增 `[input_guard]` 配置段（`redaction` / `injection`，默认全开）。边界写明：按键名脱敏不扫描正文，值里裸写的敏感内容抓不到；误报漏判存在，处置为标记 + 日志、误判代价可控。
+
+### 变更（Changed）
+
+- **全仓公开项中文文档注释补齐（第 32 项）**：以 `missing_docs` lint 逐 crate 严格扫描定位缺口，补齐约 110 处手写公开项的文档注释——覆盖 `ra-provider`（OpenAI 子模块声明、降级目标变体字段）、`ra-tools`（钩子决策变体字段）、`ra-agent`（checkpoint 默认常量）、`ra-harness`（记忆记录与查询、回放事件与界标视图、投影载荷，最大缺口来源）、`ra-cli`（子命令枚举、装配输入字段、按工具截断配置）、`ra-server`（稳定错误码、错误 envelope、查询参数）。均为注释补充，不改任何函数签名与运行逻辑。`wasmtime::component::bindgen!` 生成的绑定模块属生成代码无法逐项注释，以带说明的模块级 `allow(missing_docs)` 豁免（仅影响临时严格扫描，默认编译不受影响）；修复一处公开文档链接私有类型产生的 rustdoc 告警，并把一处「契约见 trait 文档」的模糊指引改为指向代码符号的标准链接。注释中不再有设计文档编号类出处说明。
+
+- **`AgentEnd` 事件新增 `outcome` 字段**：此前 `AgentEvent::AgentEnd` 只携带新增消息，失败语义只存在于 `LoopReport.outcome` 且不随事件投递，headless JSON 与 webhook 消费者无法区分成功与失败。现 `AgentEnd` 携带 `outcome`（`completed` / `aborted` / `failed`，与 `LoopReport.outcome` 同源），全部发射点（含轮次超限与预算熔断的补发路径）统一填写；`events_json` 的 `agent_end` 输出随之多一个 `outcome` 字段。新增字段的兼容性变更：旧消费者忽略未知字段即可；变体集合与顺序不变，失败不是独立事件。
+
+- **`[memory].extractor` 从 `string` 改为 `rule` / `llm` 枚举**：字段不再是任意字符串，装配期不再做字符串合法性校验，改由 schema 的 lowercase 枚举解析；这是本次支持 `llm` 取值的配套调整，不保留对旧写法的兼容（非法值按配置层既有行为降级为默认值并告警）。
+
+### 修复（Fixed）
+
+- **`[budget]` 负值与 NaN 静默当作不限额**：三个限额字段此前没有非负校验，而熔断判断用 `> 0`，填负值会静默变成「不限额」，用户以为设了限额实际没生效。现装配期校验三个字段非负、费用限额非 NaN，非法值报 `config.invalid_budget` 拒绝启动；0 仍为不限额的合法语义，不误伤现有配置。
+- **`copy` 中途失败不再留半成品**：目录复制无事务，条目数超限、遇到符号链接等中途失败会把已复制条目留在目标目录（复现确认：501 条目超限后目标残留 500 个），取消同样如此。现复制阶段走统一回滚出口——目录源与新建文件源失败（含取消）整体删除本次目标；文件覆盖失败从同目录临时备份恢复原文件内容，成功提交后清理备份（失败 / 清理失败只记 warn，不改变主错误），备份带随机后缀避免冲突。回滚不跟随符号链接，不会波及源侧内容；目录源 + 覆盖的组合维持现有前置拒绝不变。回归测试覆盖超限、预取消、覆盖失败恢复（Unix 断链 / Windows 共享冲突两套构造）与备份清理。
+- **移除未接线的 `[session].history_lines` 配置**：该字段自加入起从未被读取（`/history` 缺省条数固定为 10），却出现在配置模板与文档中，改了值没有任何效果。现从 schema、`CliSession` 与模板文档中移除。serde 默认忽略未知字段，旧配置里残留该项会被静默忽略，行为不变。
+- **`compression.trigger_ratio` 校验文案与实际不符**：实际接受 0–1（含 0），错误文案却写 `(0, 1]`，按提示排查的用户会被带偏。文案改为 `[0, 1]`，校验逻辑不变。
+- **配置模板与文档补齐生效条件**：标注 `[compression]` 的 `enabled = false` 时其余参数不生效、`summarizer_model` 缺省时退化为滑窗、`incremental_rebuild_every` 仅在增量开启时生效；补充长期以来缺失的 `[memory]` 与 `[budget]` 配置段说明，并强调 `context_window` 默认 8192 对现代模型偏小、应按模型文档显式填写。
+
 ## \[0.0.12] — 2026-12-15
 
 ### 新增（Added）

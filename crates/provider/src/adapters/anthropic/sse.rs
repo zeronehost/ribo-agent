@@ -3,7 +3,7 @@
 //! 格式参考：<https://docs.anthropic.com/en/api/messages-streaming>
 //!
 //! 传输层（字节 → 行 → 帧）与解析任务骨架复用
-//! [`crate::stream::SseParser`] / [`crate::adapters::parse_task`]；
+//! `crate::stream::SseParser` / `crate::adapters::parse_task`；
 //! 本模块只保留 Anthropic 方言的「帧 → 事件」映射与错误码表。
 
 use ra_core::message::StopReason;
@@ -78,6 +78,10 @@ struct MessageUsage {
   input_tokens: Option<i64>,
   #[serde(default)]
   output_tokens: Option<i64>,
+  #[serde(default)]
+  cache_read_input_tokens: Option<i64>,
+  #[serde(default)]
+  cache_creation_input_tokens: Option<i64>,
 }
 
 // 帧分派（dispatch_frame）
@@ -195,9 +199,15 @@ pub(crate) fn dispatch_frame(
         aggregator.set_finish_reason(&reason);
       }
       if let Some(u) = payload.usage {
+        // Anthropic 的 input_tokens 不含缓存部分（未缓存输入），
+        // 缓存读取 / 写入是并列分项，不再从 input 扣减；
+        // total_tokens 保持 0（API 不上报总量），`context_tokens()`
+        // 走分量求和兜底（input + output + cache_read + cache_write）。
         aggregator.set_usage(ra_core::message::Usage {
           input: u.input_tokens.unwrap_or(0),
           output: u.output_tokens.unwrap_or(0),
+          cache_read: u.cache_read_input_tokens.unwrap_or(0),
+          cache_write: u.cache_creation_input_tokens.unwrap_or(0),
           ..Default::default()
         });
       }
@@ -447,5 +457,64 @@ mod tests {
       }
       other => panic!("expected Done, got {other:?}"),
     }
+  }
+
+  /// 场景：`message_delta.usage` 携带缓存用量字段（请求侧缓存命中后
+  /// 服务端上报 `cache_read_input_tokens` / `cache_creation_input_tokens`）。
+  ///
+  /// 预期：`cache_read` / `cache_write` 正确解析；`input` 保持
+  /// `input_tokens` 原值（Anthropic 语义不含缓存，不从 input 扣减）；
+  /// `total_tokens` 保持 0，`context_tokens()` 走分量求和兜底。
+  #[tokio::test]
+  async fn message_delta_parses_cache_usage_without_deduction() {
+    init();
+    let (producer, _stream) = ProviderEventStreamProducer::build();
+    let mut producer = Some(producer);
+    let mut aggregator = StreamAggregator::new(
+      ProviderId::parse("anthropic").expect("valid provider id"),
+      ModelId::parse("claude").expect("valid model id"),
+    );
+
+    let frame = SseFrame {
+      event: Some("message_delta".to_string()),
+      data: concat!(
+        r#"{"type":"message_delta","#,
+        r#""delta":{"stop_reason":"end_turn"},"#,
+        r#""usage":{"input_tokens":1200,"output_tokens":300,"#,
+        r#""cache_read_input_tokens":8000,"cache_creation_input_tokens":2000}}"#
+      )
+      .to_string(),
+    };
+    let flow = dispatch_frame(&frame, &mut aggregator, &mut producer);
+    assert!(matches!(flow, LineFlow::Continue));
+
+    let message = aggregator.snapshot();
+    let usage = &message.usage;
+    assert_eq!(usage.input, 1200, "input 保持原值，不从缓存扣减");
+    assert_eq!(usage.output, 300);
+    assert_eq!(usage.cache_read, 8000);
+    assert_eq!(usage.cache_write, 2000);
+    assert_eq!(usage.total_tokens, 0, "Anthropic 不上报总量，保持 0");
+    assert_eq!(
+      usage.context_tokens(),
+      1200 + 300 + 8000 + 2000,
+      "context_tokens 走分量求和兜底"
+    );
+
+    // 缓存字段缺失时取 0，行为与引入前一致
+    let frame = SseFrame {
+      event: Some("message_delta".to_string()),
+      data: r#"{"type":"message_delta","delta":{},"usage":{"input_tokens":10,"output_tokens":5}}"#
+        .to_string(),
+    };
+    let flow = dispatch_frame(&frame, &mut aggregator, &mut producer);
+    assert!(matches!(flow, LineFlow::Continue));
+    let message = aggregator.snapshot();
+    let usage = &message.usage;
+    assert_eq!(usage.cache_read, 0);
+    assert_eq!(usage.cache_write, 0);
+    // 注意：不要在未终结的流上 `stream.next().await` —— producer 仍存活、
+    // 流不会关闭，该调用会永久阻塞（本测试断言全部基于 snapshot()，
+    // 无需再消费事件）。
   }
 }

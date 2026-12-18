@@ -3,7 +3,7 @@
 //! 插件域独立声明 `DOMAIN = "plugin"`（不复用 `ra-tools` 的 `tool` 域，
 //! 避免上层 [`ToolManager`](ra_tools::manager::ToolManager) / agent 主循环
 //! 在 `domain` 维度上误判）。所有插件失败统一收敛为
-//! [`RiboError`](ra_core::error::RiboError)——不新增错误变体、不引入
+//! [`RiboError`]——不新增错误变体、不引入
 //! 第二套对外错误类型，语义分级由稳定错误码（`code()`）区分。
 //!
 //! 错误码总览：

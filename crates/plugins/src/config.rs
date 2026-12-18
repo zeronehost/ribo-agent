@@ -52,7 +52,7 @@ impl Default for PluginRuntimeConfig {
 }
 
 impl PluginRuntimeConfig {
-  /// 进程启动配置：默认值 + 环境变量覆写（仅在 [`PluginRuntime::start`]
+  /// 进程启动配置：默认值 + 环境变量覆写（仅在 `PluginRuntime::start`
   /// 读取一次，`OnceLock` 后不再变化）。
   ///
   /// 支持的环境变量（仅进程启动期生效，运行期修改无效）：
@@ -63,8 +63,6 @@ impl PluginRuntimeConfig {
   ///
   /// 非法数值一律忽略并保留默认值——进程级基础设施不因环境变量拼写
   /// 错误而启动失败（启动致命仅保留给插件 wasm / ACL / 权威清单错误）。
-  ///
-  /// [`PluginRuntime::start`]: crate::wasm::runtime::PluginRuntime::start
   pub fn from_env() -> Self {
     let mut cfg = Self::default();
     if let Ok(v) = std::env::var("RIBO_PLUGINS_ENABLE_FUEL") {

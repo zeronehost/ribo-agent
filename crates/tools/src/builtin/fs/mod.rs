@@ -146,7 +146,7 @@ impl FsRoot {
   ///
   /// 在词法归一化之后追加**物理归属校验**：从候选路径的最近已存在祖先
   /// 开始 canonicalize，再拼回剩余组件，确保符号链接 / Windows 目录联接
-  /// 不能把路径导向沙箱外（详见 [`Self::resolve_canonical`]）。
+  /// 不能把路径导向沙箱外（详见 `Self::resolve_canonical`）。
   ///
   /// **`scheme://` 前缀**：`dataset://a/b.jpg` 取 scheme
   /// `dataset` 查具名域根，剩余相对部分按该域的 规则解析；无前缀路径

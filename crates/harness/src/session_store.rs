@@ -100,20 +100,36 @@ pub struct SessionSnapshot {
 /// [`MessageNode`]，因为投影还需要 `ts` 与 `run_end` 行号。
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProjectionRecord {
+  /// 记录所在 JSONL 行号（1-based，续投 / 排序唯一键）。
   pub line: usize,
+  /// 记录归属的回合 id。
   pub run_id: String,
+  /// 记录载荷。
   pub body: ProjectionBody,
 }
 
-/// 投影器关心的记录载荷（与 [`WriteBody`] 字段一一对应）。
+/// 投影器关心的记录载荷（与 `WriteBody` 字段一一对应）。
 #[derive(Debug, Clone, PartialEq)]
 pub enum ProjectionBody {
   /// 权威消息；`ts` 为 Unix 毫秒（`created_at` 回填时转秒）。
-  Message { ts: i64, message: Box<Message> },
+  Message {
+    /// 消息时间戳（Unix 毫秒）。
+    ts: i64,
+    /// 消息本体。
+    message: Box<Message>,
+  },
   /// 软阈值兜底快照：仅在该 run 无任何 `message` 时才参与投影。
-  Partial { ts: i64, messages: Vec<Message> },
+  Partial {
+    /// 快照时间戳（Unix 毫秒）。
+    ts: i64,
+    /// 快照内的消息列表。
+    messages: Vec<Message>,
+  },
   /// 回合闭合标记；`ts` 只作诊断，不参与续投排序。
-  RunEnd { ts: i64 },
+  RunEnd {
+    /// 闭合时间戳（Unix 毫秒）。
+    ts: i64,
+  },
 }
 
 /// `load` 逐行解析的中间产物（不对外暴露）。
@@ -1402,7 +1418,7 @@ fn collect_projection(key: &str, content: &str) -> Vec<ProjectionRecord> {
 /// 规则：
 /// 1. 只保留 `[A-Za-z0-9._-]`，其余字节按 `%XX`（大写十六进制）编码；
 /// 2. 拒绝空键；编码结果天然不含 `/`、`\`（防目录穿越）；
-/// 3. 超过 [`MAX_ENCODED_LEN`] 时截断并追加 64 位摘要后缀。
+/// 3. 超过 `MAX_ENCODED_LEN` 时截断并追加 64 位摘要后缀。
 pub struct SessionKeyCodec;
 
 impl SessionKeyCodec {

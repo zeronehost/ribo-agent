@@ -28,7 +28,7 @@ pub struct Skill {
 /// 带来源域标签的扫描根。
 ///
 /// `roots` 顺序即优先级：同名技能**首个 roots 胜出**。装配层按
-/// Project → Global → Plugin[*]（声明序）排列，实现设计的优先级。
+/// Project → Global → `Plugin[*]`（声明序）排列，实现设计的优先级。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SkillRoot {
   /// 扫描根路径。

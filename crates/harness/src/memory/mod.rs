@@ -11,10 +11,12 @@
 //! - 注入只进系统提示 custom 段，不进 `ctx.messages`。
 
 mod extractor;
+mod llm_extractor;
 mod projection;
 
 pub use self::extractor::RuleExtractor;
 pub(crate) use self::extractor::user_text;
+pub use self::llm_extractor::LlmExtractor;
 pub use self::projection::project_run;
 
 use std::{collections::HashMap, path::PathBuf, sync::RwLock};
@@ -123,6 +125,7 @@ pub struct MemoryRecord {
   pub id: String,
   /// `message_index * 1000 + record_index`；落盘保留，供 `created_at` 回填与诊断。
   pub ordinal: usize,
+  /// 记忆类型（情节 / 语义）。
   pub kind: MemoryKind,
   /// 来源会话；`MemoryScope::Only` 按此过滤。
   pub session_key: String,
@@ -155,21 +158,27 @@ pub struct MemoryQuery<'a> {
   pub text: &'a str,
   /// 类型过滤；空切片表示不过滤。
   pub kinds: &'a [MemoryKind],
+  /// 会话作用域（单会话 / 全局）。
   pub session_scope: MemoryScope<'a>,
+  /// 返回条数上限。
   pub limit: usize,
+  /// 打分阈值，低于该值的命中被丢弃。
   pub min_score: f32,
 }
 
 /// 命中项 = 记录 + 打分明细。
 #[derive(Debug, Clone, PartialEq)]
 pub struct MemoryHit {
+  /// 命中的记忆记录。
   pub record: MemoryRecord,
+  /// 打分（0..1，越高越相关）。
   pub score: f32,
 }
 
 /// 投影水位：`run_id` 是幂等身份，`line` 是唯一的续投排序键。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MemoryCursor {
+  /// 已投影到的回合 id（幂等身份）。
   pub run_id: String,
   /// `run_end` 记录的 1-based JSONL 行号；旧格式缺省 0 表示从头扫。
   #[serde(default)]
@@ -179,9 +188,13 @@ pub struct MemoryCursor {
 /// 配置。`enabled` 默认关闭——注入改变模型输入，属高影响行为。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MemoryConfig {
+  /// 是否启用记忆注入（改变模型输入，默认关闭）。
   pub enabled: bool,
+  /// 注入条数上限。
   pub max_items: usize,
+  /// 注入文本总字符上限。
   pub max_chars: usize,
+  /// 注入打分阈值（低于丢弃）。
   pub min_score: f32,
 }
 
@@ -241,6 +254,12 @@ pub fn memory_record_id(
 /// `created_at` 填 0 占位，由投影器统一回填。
 #[async_trait]
 pub trait MemoryExtractor: Send + Sync {
+  /// 从本回合用户消息中提取记忆记录；失败由调用方降级处理。
+  ///
+  /// # Errors
+  ///
+  /// 提取流程内部错误（如模型调用失败）时返回错误；调用方
+  /// 保留水位、下次重试，不阻断用户回合。
   async fn extract(
     &self,
     session_key: &str,

@@ -61,6 +61,68 @@ impl Default for ServerSchema {
   }
 }
 
+/// `[webhooks]` 层：终态事件 Webhook 投递配置（默认空列表 = 不投递）。
+///
+/// 独立成段而非挂 `[server]`：Webhook 不只在 serve 模式用，CLI 单次
+/// 运行同样投递。URL / token 的 `$ENV` 展开与地址范围校验在装配期完成
+///（`config.invalid_webhook` fail-fast），本层只收原始值。
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct WebhooksSchema {
+  /// 投递端点列表。
+  pub endpoints: Vec<WebhookEndpointSchema>,
+  /// 投递并发上限（进程级，所有端点共享）；0 视为 1。
+  pub max_concurrency: usize,
+  /// 是否允许内网 / 回环 / 链路本地目标，默认 `false`（公网部署保持
+  /// `false` 防 SSRF；本地与内网 CI 显式开启）。开启后装配期与投递前
+  /// 的地址复验均跳过。
+  pub allow_private_hosts: bool,
+}
+
+impl Default for WebhooksSchema {
+  fn default() -> Self {
+    Self {
+      endpoints: Vec::new(),
+      max_concurrency: 4,
+      allow_private_hosts: false,
+    }
+  }
+}
+
+/// `[[webhooks.endpoints]]` 单条目。
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct WebhookEndpointSchema {
+  /// 目标 URL；支持 `$ENV_NAME` 占位（装配期展开，未设置即启动报错）。
+  pub url: String,
+  /// 触发投递的事件标签；第一版只支持 `agent_end`，其他值忽略并记
+  /// debug。空列表视为默认 `["agent_end"]`。
+  pub events: Vec<String>,
+  /// Bearer token；支持 `$ENV_NAME` 引用，投递时作为
+  /// `Authorization: Bearer <token>` 发出，不落日志。第一版只做静态
+  /// bearer，不做 HMAC 签名（跨信任域投递需求另排）。
+  pub auth_token: Option<String>,
+  /// 单次请求超时秒数。
+  pub timeout_secs: u64,
+  /// 最大重试次数（不含首次）；仅网络错误与 5xx 重试，4xx 不重试。
+  pub max_retries: u32,
+  /// 重试基础退避毫秒（指数退避 + 抖动，封顶 30s）。
+  pub retry_backoff_ms: u64,
+}
+
+impl Default for WebhookEndpointSchema {
+  fn default() -> Self {
+    Self {
+      url: String::new(),
+      events: vec!["agent_end".to_string()],
+      auth_token: None,
+      timeout_secs: 10,
+      max_retries: 3,
+      retry_backoff_ms: 500,
+    }
+  }
+}
+
 /// global 层：全局域开关与目录。
 ///
 /// `enabled` 默认 `true`，但全局目录不存在时自动禁用（非致命，不主动创建）。
@@ -156,6 +218,13 @@ pub struct CompatSchema {
   /// 结构化输出是否下发 strict 语义，默认 `true`。
   #[serde(default = "default_true")]
   pub supports_strict_mode: bool,
+  /// 请求侧 prompt caching 开关，默认 `false`。开启后 Anthropic
+  /// adapter 在 system content block 的 text block 上附 `cache_control`
+  ///（ephemeral，5 分钟档）；OpenAI 系 adapter 无对应能力，静默跳过。
+  /// 放 compat 段而非独立 `[providers.cache]` 的理由：缓存是 provider
+  /// 能力兼容项，与本段既有开关语义一致，不为此新建配置段。
+  #[serde(default)]
+  pub prompt_cache: bool,
 }
 
 impl Default for CompatSchema {
@@ -164,6 +233,7 @@ impl Default for CompatSchema {
       supports_usage_in_streaming: true,
       max_tokens_field: String::new(),
       supports_strict_mode: true,
+      prompt_cache: false,
     }
   }
 }
@@ -264,9 +334,17 @@ pub struct FallbackMatchSchema {
 #[serde(untagged)]
 pub enum FallbackTargetSchema {
   /// 显式二元组（跨命名体系精确降级）。
-  Model { provider: String, model: String },
+  Model {
+    /// 目标 provider id。
+    provider: String,
+    /// 目标模型名。
+    model: String,
+  },
   /// 仅指定通道（同名 → 目标默认）。
-  Provider { provider: String },
+  Provider {
+    /// 目标 provider id。
+    provider: String,
+  },
 }
 
 /// retry 层：仅暴露三个常用字段，`RetryPolicy` 其余字段取 Default。
@@ -312,7 +390,7 @@ pub struct CompressionSchema {
   pub cooldown_turns: u32,
   /// 是否启用增量压缩（默认 true）；关闭则每次全量摘要。
   pub enable_incremental: bool,
-  /// 每 N 次增量后强制全量重建（默认 8，范围 [1,32]；1 = 每次全量）。
+  /// 每 N 次增量后强制全量重建（默认 8，范围 `[1,32]`；1 = 每次全量）。
   pub incremental_rebuild_every: u32,
   /// 摘要输入 token 上限（默认 0 = 自动取模型窗口 70%）。
   pub max_summary_input_tokens: usize,
@@ -341,8 +419,6 @@ impl Default for CompressionSchema {
 pub struct SessionSchema {
   /// 初始会话键（`/sessions <名称>` 切换基准）。
   pub default_key: String,
-  /// 预留字段：`/history` 缺省条数当前固定为 10，暂不读取此配置。
-  pub history_lines: usize,
   /// 单回合最大迭代轮数（一轮 = 一次助手响应 + 其工具批）。
   /// 超限返回 `agent.max_iterations`；已产出消息保留在转录供续跑。
   /// 默认 150，与 `LoopConfig::DEFAULT_MAX_ITERATIONS` 对齐。
@@ -364,7 +440,6 @@ impl Default for SessionSchema {
   fn default() -> Self {
     Self {
       default_key: "default".to_string(),
-      history_lines: 10,
       max_iterations: ra_agent::types::LoopConfig::DEFAULT_MAX_ITERATIONS,
       checkpoint_max_bytes:
         ra_agent::types::CheckpointPolicy::DEFAULT_MAX_BYTES,
@@ -403,8 +478,11 @@ pub struct ToolOutputLimitsSchema {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct ToolOutputSchema {
+  /// 输出行数上限（0 = 不按行截断）。
   pub max_lines: usize,
+  /// 输出字节上限（0 = 不按字节截断）。
   pub max_bytes: usize,
+  /// 截断保留策略（`head` / `tail`）。
   pub strategy: String,
 }
 
@@ -449,6 +527,40 @@ pub struct FsMountsSchema {
   pub mounts: std::collections::HashMap<String, PathBuf>,
 }
 
+/// `[input_guard]`：输入侧防护——消息进模型上下文前的敏感字段脱敏
+/// 与注入模式检测。
+///
+/// 默认全开：脱敏只作用于上下文展示副本（不写回转录、不改工具参数
+/// 执行真值），注入命中只记日志（不拒绝、不追加系统提示文本——追加
+/// 会破坏 system 段 prompt caching）。关闭即回到无防护的旧行为。
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct InputGuardSchema {
+  /// 是否对结构化 JSON 展示值做敏感字段脱敏（按键名匹配）。
+  pub redaction: bool,
+  /// 是否做注入模式检测（命中标记 + 日志，不拒绝输入）。
+  pub injection: bool,
+}
+
+impl Default for InputGuardSchema {
+  fn default() -> Self {
+    Self {
+      redaction: true,
+      injection: true,
+    }
+  }
+}
+
+/// 记忆提取器类型：规则提取或模型提取。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MemoryExtractorSchema {
+  /// 规则提取器：只认显式偏好 / 身份句式，无模型调用。
+  Rule,
+  /// 模型提取器：调用主模型做结构化提取，产生额外 token 成本。
+  Llm,
+}
+
 /// memory 层：长期记忆。
 ///
 /// 默认全部关闭 / 与 `MemoryConfig::default()` 对齐——注入改变模型输入，
@@ -464,9 +576,8 @@ pub struct MemorySchema {
   pub max_chars: usize,
   /// 命中分数下限。
   pub min_score: f32,
-  /// 提取器：`rule` | `llm`。`llm` 保留为扩展点——当前一律走规则版，
-  /// 配置为 `llm` 时装配层告警并降级（不引入模型调用与成本）。
-  pub extractor: String,
+  /// 提取器类型。非法取值由配置解析层降级为 `rule` 并告警。
+  pub extractor: MemoryExtractorSchema,
 }
 
 impl Default for MemorySchema {
@@ -476,7 +587,7 @@ impl Default for MemorySchema {
       max_items: 5,
       max_chars: 1024,
       min_score: 0.3,
-      extractor: "rule".to_string(),
+      extractor: MemoryExtractorSchema::Rule,
     }
   }
 }
@@ -765,7 +876,7 @@ refs = "/opt/refs"
     assert_eq!(memory.max_items, 5);
     assert_eq!(memory.max_chars, 1024);
     assert!((memory.min_score - 0.3).abs() < f32::EPSILON);
-    assert_eq!(memory.extractor, "rule");
+    assert_eq!(memory.extractor, MemoryExtractorSchema::Rule);
 
     // 显式开启 + 自定义参数
     let table: toml::Table = toml::from_str(
@@ -775,7 +886,7 @@ enabled = true
 max_items = 8
 max_chars = 2048
 min_score = 0.5
-extractor = "rule"
+extractor = "llm"
 "#,
     )
     .expect("valid TOML");
@@ -787,7 +898,7 @@ extractor = "rule"
     assert_eq!(memory.max_items, 8);
     assert_eq!(memory.max_chars, 2048);
     assert!((memory.min_score - 0.5).abs() < f32::EPSILON);
-    assert_eq!(memory.extractor, "rule");
+    assert_eq!(memory.extractor, MemoryExtractorSchema::Llm);
   }
 
   /// 场景：`[approval]` 层解析与缺省空规则。
@@ -968,7 +1079,6 @@ id = "m"
     let session: SessionSchema = toml::from_str(
       r#"
 default_key = "default"
-history_lines = 10
 max_iterations = 150
 "#,
     )

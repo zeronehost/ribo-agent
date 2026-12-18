@@ -1,8 +1,8 @@
 //! 插件工具适配器：`Plugin` 工具 → `Arc<dyn AgentTool>` 的关键桥接。
 //!
-//! [`PluginToolAdapter`] 遍历一个 [`Plugin`](crate::traits::Plugin) 的
+//! [`PluginToolAdapter`] 遍历一个 [`Plugin`] 的
 //! [`ToolManifest`](crate::traits::ToolManifest)，为每个工具生成实现
-//! [`AgentTool`](ra_tools::traits::AgentTool) 的 [`PluginAgentTool`]，
+//! [`AgentTool`] 的 `PluginAgentTool`，
 //! 注入 `ToolManager` 后自动被 `ToolManagerAdapter` 暴露给主循环——
 //! 这是保持 `AgentTool` / `ToolManager` / agent 主循环**零改动**的核心。
 //!

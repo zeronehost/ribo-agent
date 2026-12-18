@@ -102,6 +102,19 @@ impl BaseAgent {
     self
   }
 
+  /// 注入 webhook egress 出口（builder 风格，消费并返回自身）。
+  ///
+  /// 由装配层从 `[webhooks]` 配置构造（端点为空时传 `None`——零开销）。
+  /// 出口挂在会话事件中心上，`AgentStart` / `AgentEnd` 经旁路队列
+  /// 异步投递，CLI 与 serve 两条运行路径都生效。
+  pub fn with_webhook_egress(
+    mut self,
+    egress: Option<crate::webhook::WebhookEgress>,
+  ) -> Self {
+    self.session_events.set_webhook_egress(egress);
+    self
+  }
+
   /// 订阅指定会话的事件流（broadcast 扇出，多订阅方各自持副本）。
   ///
   /// 与全局 [`subscribe`](Self::subscribe) 的区别：只投递该会话键的事件，

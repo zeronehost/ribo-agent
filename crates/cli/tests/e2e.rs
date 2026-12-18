@@ -77,7 +77,7 @@ impl Renderer for SharedRenderer {
           record.errors.push(reason.to_string());
         }
       }
-      AgentEvent::AgentEnd { messages } => {
+      AgentEvent::AgentEnd { messages, .. } => {
         record.agent_ends += 1;
         if let Some(reason) = messages.last().and_then(error_message_of) {
           record.errors.push(reason.to_string());

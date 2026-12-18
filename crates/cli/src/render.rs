@@ -154,7 +154,7 @@ impl Renderer for TerminalRenderer {
           println!("\x1b[31m回合失败：{reason}\x1b[0m");
         }
       }
-      AgentEvent::AgentEnd { messages } => {
+      AgentEvent::AgentEnd { messages, .. } => {
         if let Some(reason) = messages.last().and_then(error_message_of) {
           println!("\x1b[31m回合失败：{reason}\x1b[0m");
         }

@@ -20,10 +20,10 @@ pub use origin::{ConfigOrigin, ConfigOrigins};
 use schema::ProviderWithOrigin;
 pub use schema::{
   ApprovalSchema, BudgetSchema, CompressionSchema, FsMountsSchema,
-  GlobalSchema, HarnessLayerSchema, MemorySchema, PluginAclSchema,
-  PluginEntrySchema, PluginVerifySchema, PluginsSchema, ProviderEntry,
-  ProviderSchema, RetrySchema, RoutingSchema, ServerSchema, SessionSchema,
-  ToolsSchema,
+  GlobalSchema, HarnessLayerSchema, InputGuardSchema, MemorySchema,
+  PluginAclSchema, PluginEntrySchema, PluginVerifySchema, PluginsSchema,
+  ProviderEntry, ProviderSchema, RetrySchema, RoutingSchema, ServerSchema,
+  SessionSchema, ToolsSchema, WebhookEndpointSchema, WebhooksSchema,
 };
 
 use self::credentials::AuthConfig;
@@ -144,21 +144,32 @@ pub enum ConfigMode {
 /// 装配输入：六层 schema + 模式与降级原因。
 #[derive(Debug, Clone)]
 pub struct LoadOutcome {
+  /// provider 层：模型路由与 compat 开关。
   pub provider: ProviderSchema,
+  /// retry 层：请求重试与降级规则。
   pub retry: RetrySchema,
+  /// compression 层：上下文压缩参数。
   pub compression: CompressionSchema,
+  /// session 层：会话与 checkpoint 策略。
   pub session: SessionSchema,
   /// budget 层：预算限额与熔断（默认全 0 = 不限额）。
   pub budget: BudgetSchema,
+  /// tools 层：内置工具开关与输出截断配置。
   pub tools: ToolsSchema,
+  /// plugins 层：wasm 插件开关与加载选项。
   pub plugins: PluginsSchema,
+  /// harness 层：工作区根与指令加载配置。
   pub harness: HarnessLayerSchema,
   /// memory 层：长期记忆（默认关闭）。
   pub memory: MemorySchema,
   /// approval 层：人工审批（HITL）风险策略规则（缺省无规则 = 不干预）。
   pub approval: ApprovalSchema,
+  /// input_guard 层：输入侧脱敏与注入检测开关（默认全开）。
+  pub input_guard: InputGuardSchema,
   /// server 层：HTTP 服务模式的绑定地址与 token 映射。
   pub server: ServerSchema,
+  /// webhooks 层：终态事件 Webhook 投递端点（默认空 = 不投递）。
+  pub webhooks: WebhooksSchema,
   /// 运行模式。
   pub mode: ConfigMode,
   /// 局部降级与回退原因（启动横幅逐条展示）。
@@ -691,8 +702,12 @@ impl LoadOutcome {
       load_layer(table.as_ref(), "memory", &mut warnings);
     let approval: ApprovalSchema =
       load_layer(table.as_ref(), "approval", &mut warnings);
+    let input_guard: InputGuardSchema =
+      load_layer(table.as_ref(), "input_guard", &mut warnings);
     let server: ServerSchema =
       load_layer(table.as_ref(), "server", &mut warnings);
+    let webhooks: WebhooksSchema =
+      load_layer(table.as_ref(), "webhooks", &mut warnings);
     if let Some(dir) = cli_root {
       harness.root = dir.to_path_buf(); // CLI 参数覆盖
       origins.set("harness.root", ConfigOrigin::Cli);
@@ -721,7 +736,9 @@ impl LoadOutcome {
       harness,
       memory,
       approval,
+      input_guard,
       server,
+      webhooks,
       mode: ConfigMode::Real,
       warnings,
       origins,
@@ -911,7 +928,7 @@ mod tests {
     let proj = dir.path().join("proj");
     std::fs::create_dir_all(&proj).expect("mkdir proj");
     let cfg = proj.join("ribo.toml");
-    std::fs::write(&cfg, "[session]\nhistory_lines = 3\n").expect("write");
+    std::fs::write(&cfg, "[session]\ndefault_key = \"proj\"\n").expect("write");
     let outcome = LoadOutcome::load(Some(&cfg), None);
     assert_eq!(outcome.harness.root, proj.as_path());
     assert_eq!(outcome.origins.get("harness.root"), ConfigOrigin::Project);
@@ -1014,7 +1031,7 @@ include_environment = false
 fs_root = "tool-space"
 
 [session]
-history_lines = 5
+default_key = "custom"
 max_iterations = 200
 "#,
     )
@@ -1024,7 +1041,7 @@ max_iterations = 200
     assert_eq!(outcome.harness.root, Path::new("custom-data"));
     assert!(!outcome.harness.include_environment);
     assert!(outcome.fs_mounts.mounts.is_empty());
-    assert_eq!(outcome.session.history_lines, 5);
+    assert_eq!(outcome.session.default_key, "custom");
     assert_eq!(outcome.session.max_iterations, 200, "配置覆盖默认轮次");
     assert_eq!(outcome.provider.providers.len(), 1);
     assert_eq!(outcome.provider.providers[0].models[0].context_window, 8192); // 缺省

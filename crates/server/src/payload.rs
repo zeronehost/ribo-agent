@@ -6,6 +6,7 @@ use utoipa::ToSchema;
 /// 会话键查询参数（`?stream=1`）。
 #[derive(Debug, Deserialize)]
 pub struct MessageQuery {
+  /// `1` = 以 SSE 流式返回本回合事件；缺省或 `0` 为非流式。
   pub stream: Option<u8>,
 }
 

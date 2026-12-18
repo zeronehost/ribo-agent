@@ -35,7 +35,9 @@ pub struct FallbackMatch {
 pub enum FallbackTarget {
   /// 直接用该 `(provider, model)`。
   Model {
+    /// 目标提供方。
     provider: ProviderId,
+    /// 目标模型。
     model: ModelId,
   },
   /// 按「同名 → 目标默认」两级解析。
@@ -136,7 +138,7 @@ impl RouteMap {
   ///    滤除（`min = 0` 不过滤；调用方传「估算 × 1.1」）；
   /// 5. 零候选时按序判定 reason（互斥，见 `DegradeReason`）。
   ///
-  /// 重复与自我映射的候选会被剔除（[`push_candidate`]）。
+  /// 重复与自我映射的候选会被剔除（`push_candidate`）。
   pub fn candidates(
     &self,
     primary: &Model,

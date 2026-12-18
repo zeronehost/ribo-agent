@@ -13,6 +13,7 @@
 - **session 层**：REPL 会话状态
 - **tools 层**：内置工具开关
 - **approval 层**：人工审批（HITL）风险策略
+- **input_guard 层**：输入侧脱敏与注入检测
 - **harness 层**：运行环境（工作空间根）
 - **global 层**：全局域（跨项目目录）
 
@@ -86,7 +87,9 @@ API 端点。
 - 类型：`u32`
 - 默认值：`8192`
 
-模型上下文窗口（token）。
+模型上下文窗口（token）。状态行 ctx 占比的分母与压缩触发预算共用此值。
+
+默认值 8192 对多数现代模型偏小，会让占比虚高、压缩过早触发。每个模型都应显式填写供应商公布的窗口值；配置模板用的是 131072。缺省该字段不会报错，但行为通常不是你想要的。
 
 ### providers.compat
 
@@ -107,6 +110,7 @@ api_key     = "$GW_KEY"
 supports_usage_in_streaming = false   # 默认 true；网关不认 stream_options 直接 400 时关闭
 max_tokens_field = "none"             # auto | max_tokens | max_completion_tokens | max_output_tokens | none
 supports_strict_mode = false          # 默认 true；网关不支持 strict 时关闭（schema 约束仍下发，靠本地校验兜底）
+# prompt_cache = true                  # 默认 false；请求侧 prompt caching（见下）
 
 [[providers.models]]
 id = "your-model-name"
@@ -126,6 +130,14 @@ id = "your-model-name"
 - `supports_strict_mode`：`false` 时 `response_format`（chat）与
   `text.format`（responses）仍下发 schema 约束，但省略 `strict`
   键，强校验靠本地修复重试兜底。anthropic 本就是软约束，无操作。
+- `prompt_cache`：`true` 时请求侧 prompt caching 开启（当前仅
+  `anthropic` adapter 消费）：system prompt 的 content block 上附
+  `cache_control`（ephemeral，5 分钟档），同一会话 system prompt
+  未变化时第二轮命中缓存，降低重复输入成本。命中效果看
+  `Usage.cache_read` 非零，不能只看请求成功。`openai-chat` /
+  `openai-responses` 无对应能力，开启时静默跳过（debug 日志）。
+  长跑会话成本敏感时建议对 anthropic 通道开启；缓存失效语义由
+  服务端管理（system prompt 内容变化即前缀失效），无需本地维护。
 
 排查建议：网关返回 400 且报文提到 `stream_options` / `strict` /
 `max_completion_tokens` 等不认识的字段时，按上面三项逐个关闭。
@@ -203,6 +215,8 @@ targets = [{ provider = "anthropic-backup" }]
 
 ## compression 层
 
+`enabled = false` 时，本层其余参数全部不生效——它们只在压缩开启后才被读取。`summarizer_model` 缺省时压缩退化为纯滑窗，不调用 LLM，`max_summary_input_tokens` 也不参与计算。
+
 ### compression.enabled
 
 - 类型：`bool`
@@ -215,7 +229,7 @@ targets = [{ provider = "anthropic-backup" }]
 - 类型：`f64`
 - 默认值：`0.75`
 
-估算 token 超过 `context_window × trigger_ratio` 时触发压缩。
+估算 token 超过 `context_window × trigger_ratio` 时触发压缩。允许取值 0–1；填 0 表示任何非空上下文都触发，通常不实用。
 
 ### compression.keep_recent_turns
 
@@ -264,7 +278,7 @@ targets = [{ provider = "anthropic-backup" }]
 - 类型：`u32`
 - 默认值：`8`（范围 1–32）
 
-每 N 次增量压缩强制一次全量重建（`1` = 每次全量）。
+每 N 次增量压缩强制一次全量重建（`1` = 每次全量）。仅在 `enable_incremental = true` 时生效；如果想每次全量，把 `enable_incremental` 设为 `false` 即可，不必再动这个字段。
 
 ### compression.max_summary_input_tokens
 
@@ -290,13 +304,6 @@ targets = [{ provider = "anthropic-backup" }]
 - 默认值：`"default"`
 
 REPL 启动时的会话键；`/sessions <名称>` 可切换或新建会话。
-
-### session.history_lines
-
-- 类型：`usize`
-- 默认值：`10`
-
-预留字段：`/history` 缺省条数当前固定为 10，暂不读取此配置（TUI 无 /history 命令，对话区即完整历史）。
 
 ### session.max_iterations
 
@@ -328,9 +335,50 @@ checkpoint 兜底写盘的轮次阈值，按本回合自上次快照以来经过
 
 开启后**每个回合都会多一次 LLM 调用**——适合多步骤长任务；简单问答场景不建议开启。规划消耗计入 `[budget]` 预算：预算任一 token 维度剩余低于预留阈值（1000 token）时跳过规划，规划把预算烧穿时循环会在轮首立即熔断（计划消息保留在转录），这是预算语义的直接结果。
 
+## memory 层
+
+长期记忆：从会话历史中提取记忆条目，注入系统提示。默认关闭——注入会改变模型输入，属于高影响行为，需要显式开启。
+
+### memory.enabled
+
+- 类型：`bool`
+- 默认值：`false`
+
+是否启用长期记忆（投影 + 系统提示注入）。
+
+### memory.max_items
+
+- 类型：`usize`
+- 默认值：`5`
+
+每次注入的最大记忆条数。
+
+### memory.max_chars
+
+- 类型：`usize`
+- 默认值：`1024`
+
+注入段的最大字符数。
+
+### memory.min_score
+
+- 类型：`f32`
+- 默认值：`0.3`
+
+命中分数下限，低于该值的记忆不注入。
+
+### memory.extractor
+
+- 类型：`"rule"` | `"llm"`
+- 默认值：`"rule"`
+
+提取器类型。`rule` 只从用户消息中提取显式偏好 / 身份句式，不产生模型调用；`llm` 用主模型对回合闭合时的用户消息做一次结构化提取，能覆盖未落入显式句式的偏好与事实，代价是每次投影多一次模型调用和额外 token 成本。两种提取器共用同一 Store 和水位，投影失败（含模型调用失败）都保留水位、下次启动重试，不影响用户回合。非法取值由配置解析层降级为 `rule` 并告警。存储初始化失败时记忆功能关闭并记告警，不影响主流程。
+
 ## budget 层
 
 按会话累计用量设置限额，触限即在下一轮开始前熔断，避免长跑任务无限消耗。账本是内存态：同一会话跨回合累计，进程重启后清零；不做账单级持久化。
+
+三个限额取 `0` 表示不限。负值没有对应语义，费用限额填 `nan` 也一样——这两种写法会在装配期报 `config.invalid_budget` 并拒绝启动，不会静默当作不限额。
 
 ### budget.session_max_tokens
 
@@ -409,6 +457,37 @@ note = "编辑操作一律拒绝"
 
 > `tool` 为工具注册名的精确匹配。内置工具注册为裸名（`write` / `edit` / `mkdir` / `rm` / `move` / `copy` / `ls` / `glob` / `grep` / `read` / `echo` / `calculator` / `current_time` / `skill_read`；其中 `echo` 仅在开发构建注册，发布构建没有该工具，对其配规则不会命中），没有 `fs.` 前缀；`tool` 写成不存在的名字不会报错，规则只是永不命中（调用静默放行）。内置工具中会修改文件系统的是 `write`（新建/覆盖写入）、`edit`（编辑）、`mkdir`（建目录）、`rm`（删除）、`move`（移动/重命名）与 `copy`（复制）——若要对全部文件修改强制人工确认，这六个名字都要配规则。
 
+## input_guard 层
+
+输入侧防护：消息进入模型上下文之前做敏感字段脱敏与注入模式检测。两项都默认开启，关闭即回到无防护的旧行为。
+
+边界约定（第一版写死）：
+
+- **脱敏只改上下文展示副本**：会话转录、工具参数执行真值都不受影响——`ra-tools` 的 schema 校验针对未脱敏的原对象，因此脱敏不会破坏参数校验；
+- **按键名脱敏，不扫描正文**：只有结构化 JSON 展示值（当前是工具结果的 `details` 字段）按敏感键名替换为 `<redacted>`，纯文本正文不扫描、不脱敏；值里裸写的敏感内容（没有敏感键名包裹）抓不到；
+- **注入检测只做标记与记录**：纯规则（指令覆盖 / 伪装系统角色 / 密钥外传三类最小短语集），命中只记 warn 日志（记规则 ID 不记正文），不拒绝输入、不向系统提示追加任何文本——追加会随命中结果逐轮变化，破坏 system 段 prompt caching；
+- **助手消息不处理**：模型自己生成的内容不做脱敏与检测。
+
+### input_guard.redaction
+
+- 类型：`bool`
+- 默认值：`true`
+
+是否对结构化 JSON 展示值做敏感字段脱敏。键名判定与审计摘要（见[审计与授权](./audit-grants.md#脱敏)）共用同一口径：键名含 `password` / `token` / `secret` / `api_key` / `credential`（大小写不敏感、连字符归一为下划线）即命中。
+
+### input_guard.injection
+
+- 类型：`bool`
+- 默认值：`true`
+
+是否做注入模式检测。覆盖 user 输入文本与工具结果文本（工具回显的外部内容是间接注入的经典向量）；误报（合法文本含短语）与漏判都存在，处置是标记 + 日志、不拒绝，误判代价可控。
+
+```toml
+[input_guard]
+redaction = true
+injection = true
+```
+
 ## server 层
 
 HTTP 服务模式的绑定地址与 token 映射。只在 `ribo serve` 下生效，REPL 与其他子命令不读取这一段。
@@ -453,6 +532,55 @@ SSE 客户端断开时是否取消进行中的回合（仅 `?stream=1` 的单次
 - 默认值：不限
 
 并发 SSE 连接上限（覆盖 `?stream=1` 单次运行流与 `/events` 会话级订阅）。占满后新连接返回 429 与 `server.sse_limit`；连接结束或断开后名额即时归还。公网部署建议设置。见[HTTP 服务模式](./server.md)的「公网部署防护」。
+
+## webhooks 层
+
+终态事件 Webhook 投递：把回合结束事件（`agent_end`）推给外部 CI / 告警端点。CLI 单次运行与 serve 模式都生效；不配置端点时零开销。
+
+投递语义（第一版边界）：
+
+- **只投递终态**：仅 `agent_end` 一个标签；`events` 里填其他标签会被忽略（记 debug 日志，不报错）。细粒度事件流请走 serve 模式的 SSE。
+- **payload 固定白名单**：`event`（固定 `agent_end`）、`session_key`、`timestamp`、`status`（`completed` / `aborted` / `failed`）、`stats`（`message_count` / `tool_call_count` / `duration_ms`）。不携带消息正文、工具参数、模型名与 URL。
+- **失败不阻塞主流程**：投递走后台任务，端点挂掉不影响回合。网络错误与 5xx 按配置重试（指数退避 + 抖动，封顶 30s），4xx 不重试；重试耗尽记 warn 日志（session key、host、错误类型），不做离线补发。
+- **鉴权只做静态 bearer**：`auth_token` 展开后作为 `Authorization: Bearer <token>` 发出。**不做 HMAC 签名与防重放**，跨信任域投递需求另行评估。
+- **多租户边界**：端点配置是进程级的，serve 模式下所有会话都往同一组端点投递（payload 里以 `session_key` 区分）。
+
+### webhooks.endpoints
+
+- 类型：`[[webhooks.endpoints]]` 数组
+- 默认值：空数组（不投递）
+
+每个条目为一个投递端点：
+
+```toml
+[webhooks]
+allow_private_hosts = false      # 公网部署保持 false
+max_concurrency = 4              # 投递并发上限（进程级）
+
+[[webhooks.endpoints]]
+url = "$CI_WEBHOOK_URL"          # 支持 $ENV 展开；未设置即启动报错
+events = ["agent_end"]           # 第一版只支持 agent_end
+auth_token = "$CI_WEBHOOK_TOKEN" # 支持 $ENV 展开；不落日志
+timeout_secs = 10                # 单次请求超时
+max_retries = 3                  # 重试次数（不含首次），仅网络错误与 5xx
+retry_backoff_ms = 500           # 退避基数（指数退避，封顶 30s）
+```
+
+URL 装配期校验：只接受 `http` / `https`；scheme 缺失、主机名空、解析失败一律启动报错（`config.invalid_webhook`）。
+
+### webhooks.allow_private_hosts
+
+- 类型：`bool`
+- 默认值：`false`
+
+是否允许内网 / 回环 / 链路本地目标地址。`false` 时装配期校验 host 解析结果，且**每次投递前重新解析并复验 IP**（防 DNS rebinding），命中私网地址即拒绝启动或丢弃投递。本地与内网 CI 需显式置 `true`（并自行承担内网端点的信任边界）。公网部署保持 `false`。
+
+### webhooks.max_concurrency
+
+- 类型：`usize`
+- 默认值：`4`
+
+投递并发上限（进程级，所有端点共享），防止端点较多时打满连接。
 
 ## tools 层
 

@@ -2,6 +2,7 @@
 
 use std::{
   collections::HashSet,
+  net::ToSocketAddrs,
   path::{Path, PathBuf},
   sync::Arc,
   time::{Duration, Instant},
@@ -16,14 +17,15 @@ use ra_agent::{
   usage::BudgetConfig,
 };
 use ra_core::{
-  error::RiboResult,
+  error::{RiboError, RiboResult},
   path::{is_lexically_safe, is_within},
 };
 use ra_harness::{
   CompactionConfig, Compactor, ContextConfig, FileMemoryStore, Harness,
-  HarnessContext, InstructionRoot, JsonlSessionStore, MemoryConfig,
-  MemoryStore, PersistentSessionProvider, RuleExtractor, SkillRoot,
-  SkillsLoader, SystemPromptBuilder, load_instructions,
+  HarnessContext, InstructionRoot, JsonlSessionStore, LlmExtractor,
+  MemoryConfig, MemoryExtractor, MemoryStore, PersistentSessionProvider,
+  RuleExtractor, SkillRoot, SkillsLoader, SystemPromptBuilder,
+  load_instructions,
 };
 
 use crate::audit::{AuditKind, AuditLogger, AuditRecord};
@@ -56,7 +58,9 @@ use ra_provider::{
 use ra_tools::manager::ToolManager;
 
 use super::{ConfigMode, LoadOutcome, PluginAclSchema};
-use crate::config::schema::{FallbackTargetSchema, ProviderEntry};
+use crate::config::schema::{
+  FallbackTargetSchema, MemoryExtractorSchema, ProviderEntry,
+};
 
 use ra_tools::builtin::FsRoot;
 
@@ -74,13 +78,21 @@ const MOCK_MODEL: &str = "mock-model";
 /// ra-plugins 的错误域产生，不经此处）。
 const CONFIG_DOMAIN: &str = "config";
 
+/// 宿主原生扩展装配错误的领域与错误码。
+const EXTENSION_DOMAIN: &str = "sdk";
+const EXTENSION_FAILED_CODE: &str = "extension_failed";
+
 /// REPL 唯一运行时句柄（命名避开 `ra_agent::session::Session`）。
 /// `harness` 为 `Arc<Harness>`：`prompt(&self)` 需跨 spawn 任务共享
 ///（Harness 全 Arc 字段，包装零成本）。
 pub struct CliSession {
+  /// 运行时句柄：会话驱动、历史与上下文装配都经它调用。
   pub harness: Arc<Harness>,
+  /// 全局事件广播接收端（REPL / TUI 渲染消费）。
   pub events: tokio::sync::broadcast::Receiver<ra_agent::events::AgentEvent>,
+  /// 配置模式（mock / real，启动横幅展示）。
   pub mode: ConfigMode,
+  /// 装配期诊断（代码信任降级等；交互形态进启动横幅）。
   pub warnings: Vec<String>,
   /// 审批桥（REPL / TUI 交互形态装配；print / json 为默认值——通道
   /// 未注入，`Ask` 维持 fail-closed 拒绝）。
@@ -99,8 +111,6 @@ pub struct CliSession {
   pub model_name: String,
   /// 主模型上下文窗口（状态行 ctx 占比的分母；0 = 未知）。
   pub context_window: u32,
-  /// `/history` 默认条数等 REPL 行为参数。
-  pub history_lines: usize,
   /// 初始会话键（session 层 `default_key`；`/sessions <名称>` 切换基准）。
   pub default_key: String,
   /// 装配期加载的技能名（`/skills` 输出）。
@@ -386,7 +396,7 @@ fn validate_compression(outcome: &LoadOutcome) -> RiboResult<()> {
     || !(0.0..=1.0).contains(&compression.trigger_ratio)
   {
     return Err(invalid(format!(
-      "trigger_ratio must be in (0, 1], got {}",
+      "trigger_ratio must be in [0, 1], got {}",
       compression.trigger_ratio
     )));
   }
@@ -427,6 +437,154 @@ fn validate_compression(outcome: &LoadOutcome) -> RiboResult<()> {
     }
   }
   Ok(())
+}
+
+/// 校验 `[budget]` 三个限额非负；错误码 `config.invalid_budget`。
+///
+/// 限额的 0 语义是「不限」，负值与 NaN 没有对应语义——静默当作不限会让
+/// 填错的用户误以为设了限额，因此装配期直接拒绝。
+///
+/// # Errors
+///
+/// 任一限额为负或费用限额为 NaN → `config.invalid_budget` fail-fast。
+fn validate_budget(outcome: &LoadOutcome) -> RiboResult<()> {
+  const CODE: &str = "invalid_budget";
+  fn invalid(
+    field: &str,
+    value: impl std::fmt::Display,
+  ) -> ra_core::error::RiboError {
+    ra_core::error::RiboError::new(
+      CONFIG_DOMAIN,
+      CODE,
+      format!("{field} must not be negative, got {value}"),
+    )
+  }
+  let budget = &outcome.budget;
+  if budget.session_max_tokens < 0 {
+    return Err(invalid(
+      "budget.session_max_tokens",
+      budget.session_max_tokens,
+    ));
+  }
+  if budget.session_max_cost.is_nan() || budget.session_max_cost < 0.0 {
+    return Err(invalid("budget.session_max_cost", budget.session_max_cost));
+  }
+  if budget.model_max_tokens < 0 {
+    return Err(invalid("budget.model_max_tokens", budget.model_max_tokens));
+  }
+  Ok(())
+}
+
+/// `[webhooks]` 装配期校验与端点转换（校验 + `$ENV` 展开 + 地址复验）。
+///
+/// 规则（对应 `todo/v2/63` 设计决策六 / 七 / 九）：
+///
+/// - `url` / `auth_token` 支持 `$ENV_NAME` 展开；URL 环境变量未设置或
+///   展开为空 → `config.invalid_webhook` fail-fast（端点没有 URL 无
+///   语义，不同于 provider api_key 的跳过降级）；token 环境变量未设置
+///   → `None`（无鉴权投递）；
+/// - URL 只接受 `http` / `https`；scheme 缺失、主机名空、解析失败一律
+///   启动报错；
+/// - `allow_private_hosts = false` 时解析 host 并复验 IP，命中私网 /
+///   回环 / 链路本地 → fail-fast（与投递前复验共用
+///   [`ra_agent::webhook::is_restricted_addr`] 同一口径）；
+/// - `events` 只支持 `agent_end`：不含该标签的端点整体跳过（记 debug，
+///   不报错）；列表中其他标签忽略；
+/// - 端点列表为空 → 返回空 `Vec`（不构造 egress，零开销）。
+///
+/// # Errors
+///
+/// 任一端点 URL / 地址非法 → `config.invalid_webhook` fail-fast。
+fn validate_webhooks(
+  outcome: &LoadOutcome,
+) -> RiboResult<Vec<ra_agent::webhook::WebhookEndpointConfig>> {
+  const CODE: &str = "invalid_webhook";
+  fn invalid(detail: String) -> ra_core::error::RiboError {
+    ra_core::error::RiboError::new(CONFIG_DOMAIN, CODE, detail)
+  }
+  fn expand_env(raw: &str, field: &str) -> RiboResult<String> {
+    let Some(name) = raw.strip_prefix('$') else {
+      return Ok(raw.to_string());
+    };
+    match std::env::var(name) {
+      Ok(value) if !value.trim().is_empty() => Ok(value),
+      _ => Err(invalid(format!("{field} env `{name}` is not set or empty"))),
+    }
+  }
+
+  let mut resolved = Vec::new();
+  for (index, raw) in outcome.webhooks.endpoints.iter().enumerate() {
+    // events 过滤：只支持 agent_end，其他标签忽略（决策二）
+    if !raw.events.iter().any(|tag| tag == "agent_end") {
+      tracing::debug!(
+        endpoint_index = index,
+        "webhook endpoint skipped: no supported event tags (only agent_end)"
+      );
+      continue;
+    }
+    let url =
+      expand_env(&raw.url, &format!("webhooks.endpoints[{index}].url"))?;
+    // reqwest 重导出 url::Url，不新增 crate 依赖
+    let parsed = reqwest::Url::parse(&url).map_err(|err| {
+      invalid(format!("webhooks.endpoints[{index}].url: {err}"))
+    })?;
+    if parsed.scheme() != "http" && parsed.scheme() != "https" {
+      return Err(invalid(format!(
+        "webhooks.endpoints[{index}].url: scheme must be http or https, got `{}`",
+        parsed.scheme()
+      )));
+    }
+    let Some(host) = parsed.host_str().filter(|h| !h.is_empty()) else {
+      return Err(invalid(format!(
+        "webhooks.endpoints[{index}].url: host is empty"
+      )));
+    };
+    let allow_private = outcome.webhooks.allow_private_hosts;
+    if !allow_private {
+      let port = parsed.port_or_known_default().unwrap_or(0);
+      let addrs = (host, port)
+        .to_socket_addrs()
+        .map_err(|err| {
+          invalid(format!(
+            "webhooks.endpoints[{index}].url: resolve `{host}` failed: {err}"
+          ))
+        })?
+        .collect::<Vec<_>>();
+      if addrs.is_empty() {
+        return Err(invalid(format!(
+          "webhooks.endpoints[{index}].url: resolve `{host}` returned no addresses"
+        )));
+      }
+      for addr in addrs {
+        if ra_agent::webhook::is_restricted_addr(addr.ip()) {
+          return Err(invalid(format!(
+            "webhooks.endpoints[{index}].url: `{host}` resolves to restricted address {} (set allow_private_hosts = true for intranet CI)",
+            addr.ip()
+          )));
+        }
+      }
+    }
+    let auth_header = match &raw.auth_token {
+      Some(token) => {
+        let token = expand_env(
+          token,
+          &format!("webhooks.endpoints[{index}].auth_token"),
+        )?;
+        Some(format!("Bearer {token}"))
+      }
+      None => None,
+    };
+    resolved.push(ra_agent::webhook::WebhookEndpointConfig {
+      url: url.clone(),
+      host: host.to_string(),
+      auth_header,
+      timeout: Duration::from_secs(raw.timeout_secs),
+      max_retries: raw.max_retries,
+      backoff: Duration::from_millis(raw.retry_backoff_ms),
+      allow_private_hosts: allow_private,
+    });
+  }
+  Ok(resolved)
 }
 
 /// 装配期 routing 引用校验：
@@ -657,6 +815,7 @@ fn compat_config_for(entry: &ProviderEntry) -> RiboResult<CompatConfig> {
     supports_usage_in_streaming: schema.supports_usage_in_streaming,
     max_tokens_field: field,
     supports_strict_mode: schema.supports_strict_mode,
+    prompt_cache: schema.prompt_cache,
   })
 }
 
@@ -1455,7 +1614,7 @@ pub fn assemble_with_options(
   steps: Vec<MockStep>,
   options: AssembleOptions,
 ) -> RiboResult<CliSession> {
-  assemble_impl(outcome, steps, options, Vec::new())
+  assemble_impl(outcome, steps, options, Vec::new(), Vec::new())
 }
 
 /// E2E 专用装配入口：mock 网关注入脚本步骤（步骤按 `stream` 调用
@@ -1468,10 +1627,16 @@ pub fn assemble_with_steps(
   outcome: &LoadOutcome,
   steps: Vec<MockStep>,
 ) -> RiboResult<CliSession> {
-  assemble_impl(outcome, steps, AssembleOptions::default(), Vec::new())
+  assemble_impl(
+    outcome,
+    steps,
+    AssembleOptions::default(),
+    Vec::new(),
+    Vec::new(),
+  )
 }
 
-/// SDK 扩展装配入口：注册自定义 API provider。
+/// SDK 扩展装配入口：注册自定义 API provider 与宿主原生扩展。
 ///
 /// `custom_providers` 在装配层注册进 Gateway——宿主实现
 /// [`ra_provider::traits::Provider`] 后把实例传入本入口。注册纪律：
@@ -1482,32 +1647,112 @@ pub fn assemble_with_steps(
 /// 因此 `/model`（[`Harness::set_session_model`]）可以切到自定义
 /// provider 的模型。
 ///
-/// 形态说明：这里取「传入实例
-/// 列表」而非 `&mut Gateway` 回调——注册/校验路径与内置适配器完全
-/// 一致，且可达模型集无需宿主手工申报。
+/// `host_extensions` 为宿主侧原生扩展（[`ra_sdk::Extension`]）：
+/// 装配期逐个执行注册，扩展提供的工具与钩子接进 `ToolManager`。
+/// 任一扩展注册失败 → 启动致命，错误带扩展 id 归因。
+///
+/// 形态说明：这里取「传入实例列表」而非回调或可变引用——注册/校验
+/// 路径与内置适配器完全一致，且可达模型集无需宿主手工申报。
 ///
 /// # Errors
 ///
-/// 同 [`assemble`]；任一 provider 注册校验失败 → 启动致命。
+/// 同 [`assemble`]；任一 provider 注册校验失败或任一扩展注册
+/// 失败 → 启动致命。
 pub fn assemble_with_extensions(
   outcome: &LoadOutcome,
   steps: Vec<MockStep>,
   options: AssembleOptions,
   custom_providers: Vec<Arc<dyn ra_provider::traits::Provider>>,
+  host_extensions: Vec<Arc<dyn ra_sdk::Extension>>,
 ) -> RiboResult<CliSession> {
-  assemble_impl(outcome, steps, options, custom_providers)
+  assemble_impl(outcome, steps, options, custom_providers, host_extensions)
+}
+
+/// 宿主原生扩展装配：逐个执行扩展注册，工具与钩子接进工具管理器。
+///
+/// 每个扩展独立构建子注册表并在取走后立即接线：跨扩展的工具冲突由
+/// `ToolManager` 的同名检查拦截，错误可归因到当前扩展；注册顺序即
+/// 扩展列表顺序，钩子按同一顺序追加到链尾。工具 id 即
+/// `schema().name`，钩子无 id、不去重（同实例多次注册执行多次）。
+///
+/// # Errors
+///
+/// 任一扩展 `register` 返回错误，或其登记的工具与既有工具同名 →
+/// 返回 `sdk.extension_failed`，错误文本含扩展 id 与失败步骤，
+/// 原始错误经 source 链保留。
+fn register_host_extensions(
+  manager: &ToolManager,
+  extensions: &[Arc<dyn ra_sdk::Extension>],
+) -> RiboResult<()> {
+  // ===== 逐扩展注册阶段 =====
+  for extension in extensions {
+    let mut registry = ra_sdk::ExtensionRegistry::default();
+    extension.register(&mut registry).map_err(|err| {
+      tracing::warn!(
+        extension = extension.id(),
+        error = %err.message(),
+        "host extension registration failed"
+      );
+      RiboError::new(
+        EXTENSION_DOMAIN,
+        EXTENSION_FAILED_CODE,
+        format!(
+          "extension \"{}\" registration failed: {}",
+          extension.id(),
+          err.message()
+        ),
+      )
+      .with_source(err)
+    })?;
+    // ===== 工具与钩子接线阶段 =====
+    let (tools, hooks) = registry.into_parts();
+    for tool in tools {
+      let name = tool.schema().name.clone();
+      manager.register(tool).map_err(|err| {
+        tracing::warn!(
+          extension = extension.id(),
+          tool = %name,
+          error = %err.message(),
+          "extension tool registration failed"
+        );
+        RiboError::new(
+          EXTENSION_DOMAIN,
+          EXTENSION_FAILED_CODE,
+          format!(
+            "extension \"{}\" tool registration failed (tool \"{name}\"): {}",
+            extension.id(),
+            err.message()
+          ),
+        )
+        .with_source(err)
+      })?;
+      tracing::info!(extension = extension.id(), tool = %name, "extension tool registered");
+    }
+    for hook in &hooks {
+      manager.register_hook(Arc::clone(hook));
+    }
+    if !hooks.is_empty() {
+      tracing::info!(
+        extension = extension.id(),
+        hooks = hooks.len(),
+        "extension hooks registered"
+      );
+    }
+  }
+  Ok(())
 }
 
 /// 装配实现体（四入口共用的唯一实现）。
 ///
 /// # Errors
 ///
-/// 网关 / 域校验 / 插件装配任一失败 → 启动致命。
+/// 网关 / 域校验 / 插件装配 / 扩展注册任一失败 → 启动致命。
 fn assemble_impl(
   outcome: &LoadOutcome,
   steps: Vec<MockStep>,
   options: AssembleOptions,
   custom_providers: Vec<Arc<dyn ra_provider::traits::Provider>>,
+  host_extensions: Vec<Arc<dyn ra_sdk::Extension>>,
 ) -> RiboResult<CliSession> {
   // 用户配置模型 ID 合法性校验（手误 → 结构化错误而非装配期 panic）
   validate_model_ids(outcome)?;
@@ -1518,6 +1763,20 @@ fn assemble_impl(
   }
   // compression 数值范围校验（摘要模型注册校验按模式在函数内判定）
   validate_compression(outcome)?;
+  // budget 限额非负校验（0 = 不限，负值无语义）
+  validate_budget(outcome)?;
+  // webhooks 端点校验与 `$ENV` 展开（非法 URL / 受限地址 fail-fast）
+  let webhook_endpoints = validate_webhooks(outcome)?;
+  let webhook_egress = ra_agent::webhook::WebhookEgress::spawn(
+    webhook_endpoints,
+    outcome.webhooks.max_concurrency,
+  );
+  if let Some(egress) = &webhook_egress {
+    tracing::info!(
+      endpoints = egress.endpoint_hosts().len(),
+      "webhook egress configured"
+    );
+  }
   // 网关
   let (mut gateway, model) = match outcome.mode {
     ConfigMode::Real => build_real_gateway(outcome)?,
@@ -1634,16 +1893,7 @@ fn assemble_impl(
   };
   let memory_store: Option<Arc<dyn MemoryStore>> = if memory_config.enabled {
     match FileMemoryStore::new(outcome.harness.root.join("memory")) {
-      Ok(store) => {
-        if outcome.memory.extractor != "rule" {
-          tracing::warn!(
-            extractor = %outcome.memory.extractor,
-            "memory.extractor value is reserved for future LLM extraction; \
-             falling back to rule extractor"
-          );
-        }
-        Some(Arc::new(store) as Arc<dyn MemoryStore>)
-      }
+      Ok(store) => Some(Arc::new(store) as Arc<dyn MemoryStore>),
       Err(err) => {
         tracing::warn!(
           error = %err,
@@ -1666,7 +1916,12 @@ fn assemble_impl(
     Some(compactor.clone()),
     skills,
     ctx_cfg,
-  );
+  )
+  // 输入侧防护开关：`[input_guard]` 层唯一真值（默认全开）
+  .with_input_guard(ra_harness::input_check::InputGuardConfig {
+    redaction: outcome.input_guard.redaction,
+    injection: outcome.input_guard.injection,
+  });
   if let Some(memory) = &memory_store {
     context = context.with_memory(memory.clone(), memory_config.clone());
   }
@@ -1695,6 +1950,9 @@ fn assemble_impl(
     );
     manager.set_risk_policy(policy);
   }
+  // 宿主原生扩展：装配期一次性注册，扩展提供的工具与钩子接进
+  // manager；任一扩展失败 → 启动致命（错误带扩展 id 归因）。
+  register_host_extensions(&manager, &host_extensions)?;
   // 审计与授权基座：Global 域启用时生效，目录来源与
   // 日志根目录一致。审计写入不走 tracing，写失败不中断。
   let audit_logger: Option<Arc<AuditLogger>> = outcome
@@ -1865,7 +2123,8 @@ fn assemble_impl(
   let mut agent = BaseAgent::new(deps, provider.clone())
     .with_max_iterations(outcome.session.max_iterations)
     .with_budget(budget)
-    .with_planning(outcome.session.planning);
+    .with_planning(outcome.session.planning)
+    .with_webhook_egress(webhook_egress);
   // 审批通道：交互形态（REPL / TUI）装配桥、serve 模式装配 HTTP 路由，
   // 两者互斥；其余非交互形态不注入——Ask 维持 fail-closed 拒绝。
   let (approval_bridge, approval_rx) = if options.interactive_approval {
@@ -1937,13 +2196,17 @@ fn assemble_impl(
       handle.remove_session_grants(key);
     }));
   }
-  // 写后投影与注入共享同一 Store；extractor 当前固定规则版。
+  // 写后投影与注入共享同一 Store；提取器按 [memory].extractor 选择。
+  // LLM 版复用主模型标识，不额外引入配置项。
   if let Some(memory) = &memory_store {
-    harness = harness.with_memory_projection(
-      memory.clone(),
-      Arc::new(RuleExtractor),
-      memory_config,
-    );
+    let extractor: Arc<dyn MemoryExtractor> = match outcome.memory.extractor {
+      MemoryExtractorSchema::Rule => Arc::new(RuleExtractor),
+      MemoryExtractorSchema::Llm => {
+        Arc::new(LlmExtractor::new(gateway.clone(), model.id.clone()))
+      }
+    };
+    harness =
+      harness.with_memory_projection(memory.clone(), extractor, memory_config);
   }
   // 回滚分支摘要与上下文压缩共享同一 Compactor（仅消费渲染文本）。
   harness = harness.with_compactor(compactor, branch_summary_model);
@@ -2036,7 +2299,6 @@ fn assemble_impl(
     context_window,
     provider_id,
     model_name,
-    history_lines: outcome.session.history_lines,
     default_key: outcome.session.default_key.clone(),
     skills: skill_names,
     skill_origins,
@@ -2123,6 +2385,40 @@ enabled = true
     );
     let err = validate_compression(&outcome).expect_err("must reject");
     assert_eq!(err.code(), "compression_invalid");
+  }
+
+  #[test]
+  fn negative_budget_limits_rejected() {
+    // 场景：三个限额分别填负值，均无对应语义。
+    // 预期：装配期 fail-fast，错误码 config.invalid_budget。
+    for text in [
+      "[budget]\nsession_max_tokens = -1\n",
+      "[budget]\nsession_max_cost = -0.5\n",
+      "[budget]\nmodel_max_tokens = -1\n",
+    ] {
+      let outcome = load_outcome(text);
+      let err = validate_budget(&outcome).expect_err("must reject");
+      assert_eq!(err.code(), "invalid_budget");
+    }
+  }
+
+  #[test]
+  fn nan_cost_limit_rejected() {
+    // 场景：费用限额为 NaN（TOML 合法字面量）。
+    // 预期：与负值同样拒绝，避免静默当作不限。
+    let outcome = load_outcome("[budget]\nsession_max_cost = nan\n");
+    let err = validate_budget(&outcome).expect_err("must reject");
+    assert_eq!(err.code(), "invalid_budget");
+  }
+
+  #[test]
+  fn zero_and_positive_budget_limits_accepted() {
+    // 场景：0（不限）与正数两种合法取值。
+    // 预期：校验通过，不误伤现有配置。
+    let outcome = load_outcome(
+      "[budget]\nsession_max_tokens = 0\nsession_max_cost = 10.5\nmodel_max_tokens = 500\n",
+    );
+    validate_budget(&outcome).expect("valid budget");
   }
 
   #[test]
@@ -2540,6 +2836,7 @@ mod compat_config_tests {
       supports_usage_in_streaming: false,
       max_tokens_field: "max_completion_tokens".into(),
       supports_strict_mode: false,
+      ..Default::default()
     };
     let config = compat_config_for(&entry("openai-chat", Some(schema)))
       .expect("chat accepts all variants");
@@ -2557,6 +2854,7 @@ mod compat_config_tests {
         supports_usage_in_streaming: true,
         max_tokens_field: value.into(),
         supports_strict_mode: true,
+        ..Default::default()
       };
       let err = compat_config_for(&entry("anthropic", Some(schema)))
         .expect_err("anthropic must reject incompatible field names");
@@ -2568,6 +2866,7 @@ mod compat_config_tests {
         supports_usage_in_streaming: true,
         max_tokens_field: value.into(),
         supports_strict_mode: true,
+        ..Default::default()
       };
       assert!(
         compat_config_for(&entry("anthropic", Some(schema))).is_ok(),
@@ -2583,11 +2882,259 @@ mod compat_config_tests {
       supports_usage_in_streaming: true,
       max_tokens_field: "bogus".into(),
       supports_strict_mode: true,
+      ..Default::default()
     };
     let err =
       compat_config_for(&entry("openai-chat", Some(schema))).unwrap_err();
     assert_eq!(err.code(), "config.invalid_compat");
     assert!(err.to_string().contains("bogus"));
+  }
+}
+
+/// 场景：宿主原生扩展装配（[`register_host_extensions`]）。
+///
+/// 覆盖四件事：扩展工具可被 manager 检索、钩子能收到审计事件、
+/// 跨扩展同名工具注册报错且错误归因到扩展、扩展自身 register
+/// 失败的错误带扩展 id。
+#[cfg(test)]
+mod host_extension_tests {
+  use std::sync::{Arc, Mutex};
+
+  use async_trait::async_trait;
+  use ra_core::message::{ToolCall, ToolSchema};
+  use ra_sdk::ExtensionRegistry;
+  use ra_tools::context::ToolContext;
+  use ra_tools::hook::{AfterDecision, BeforeDecision, ToolHook};
+  use ra_tools::manager::ToolManager;
+  use ra_tools::traits::AgentTool;
+  use ra_tools::types::{ToolExecutionResult, ToolOutput};
+
+  use super::*;
+
+  /// 测试桩工具：执行回显入参 text 字段。
+  struct EchoTool {
+    schema: ToolSchema,
+  }
+
+  impl EchoTool {
+    fn new(name: &'static str) -> Arc<Self> {
+      Arc::new(Self {
+        schema: ToolSchema {
+          name: name.to_string(),
+          description: "echo test tool".to_string(),
+          input_schema: ra_core::message::Schema(serde_json::json!({
+            "type": "object"
+          })),
+          constrained_sampling: None,
+        },
+      })
+    }
+  }
+
+  #[async_trait]
+  impl AgentTool for EchoTool {
+    fn schema(&self) -> &ToolSchema {
+      &self.schema
+    }
+
+    fn label(&self) -> &str {
+      "Echo"
+    }
+
+    async fn execute(
+      &self,
+      _tool_call_id: &str,
+      args: serde_json::Value,
+      _ctx: &ToolContext,
+    ) -> RiboResult<ToolExecutionResult> {
+      Ok(ToolExecutionResult {
+        content: vec![ToolOutput::Text(ra_core::message::TextContent {
+          content: args["text"].as_str().unwrap_or_default().to_string(),
+          signature: None,
+        })],
+        details: None,
+        usage: None,
+        added_tool_names: Vec::new(),
+        terminate: false,
+      })
+    }
+  }
+
+  /// 测试桩钩子：before 相位把工具名追加进共享记录，其余放行。
+  struct RecordingHook {
+    seen: Arc<Mutex<Vec<String>>>,
+  }
+
+  #[async_trait]
+  impl ToolHook for RecordingHook {
+    async fn before_tool_call(
+      &self,
+      call: &ToolCall,
+      _ctx: &ToolContext,
+    ) -> BeforeDecision {
+      self
+        .seen
+        .lock()
+        .expect("lock poisoned")
+        .push(call.name.clone());
+      BeforeDecision::Allow { args: None }
+    }
+
+    async fn after_tool_call(
+      &self,
+      _call: &ToolCall,
+      _result: &ToolExecutionResult,
+      _ctx: &ToolContext,
+    ) -> AfterDecision {
+      AfterDecision::Passthrough
+    }
+  }
+
+  /// 测试桩扩展：登记给定工具集与一个记录钩子。
+  struct StubExtension {
+    id: &'static str,
+    tools: Vec<Arc<EchoTool>>,
+    fail: bool,
+  }
+
+  impl StubExtension {
+    fn with_tools(id: &'static str, tools: Vec<Arc<EchoTool>>) -> Arc<Self> {
+      Arc::new(Self {
+        id,
+        tools,
+        fail: false,
+      })
+    }
+
+    fn failing(id: &'static str) -> Arc<Self> {
+      Arc::new(Self {
+        id,
+        tools: Vec::new(),
+        fail: true,
+      })
+    }
+  }
+
+  impl ra_sdk::Extension for StubExtension {
+    fn id(&self) -> &'static str {
+      self.id
+    }
+
+    fn register(&self, registry: &mut ExtensionRegistry) -> RiboResult<()> {
+      // fail = true 时模拟扩展自身初始化失败（如配置缺失）
+      if self.fail {
+        return Err(ra_core::error::RiboError::new(
+          "sdk",
+          "missing_dependency",
+          format!("extension {} needs its config file", self.id),
+        ));
+      }
+      for tool in &self.tools {
+        registry.add_tool(Arc::clone(tool) as Arc<dyn AgentTool>)?;
+      }
+      registry.add_hook(Arc::new(RecordingHook {
+        seen: Arc::new(Mutex::new(Vec::new())),
+      }))?;
+      Ok(())
+    }
+  }
+
+  /// 场景：扩展注册的工具能被 manager 检索并执行，钩子收到审计事件。
+  #[tokio::test]
+  async fn extension_tool_is_registered_and_hook_receives_audit() {
+    let manager = ToolManager::new();
+    let ext =
+      StubExtension::with_tools("ext-a", vec![EchoTool::new("demo.echo")]);
+    register_host_extensions(&manager, &[ext]).expect("register");
+
+    // 工具可检索：与既有检索口径一致（schema().name）
+    assert!(manager.get("demo.echo").is_some());
+
+    // 执行扩展工具：钩子先记录调用，再走审计事件通道
+    let mut audit_rx = manager.take_audit_events().expect("audit rx");
+    let call = ToolCall {
+      id: "call-1".to_string(),
+      name: "demo.echo".to_string(),
+      arguments: serde_json::json!({ "text": "hi" }),
+      signature: None,
+      namespace: None,
+    };
+    let result = manager
+      .execute(&call, &ToolContext::detached())
+      .await
+      .expect("execute");
+    let ra_tools::types::ToolOutput::Text(text) = &result.content[0] else {
+      panic!("echo tool should return a text output");
+    };
+    assert_eq!(text.content, "hi");
+
+    // 钩子决策进审计通道：工具名对得上即视为钩子已挂接
+    let event = audit_rx
+      .recv()
+      .await
+      .expect("hook audit event should arrive");
+    assert_eq!(event.tool, "demo.echo");
+    assert_eq!(event.phase, ra_tools::hook::HookPhase::Before);
+  }
+
+  // 场景：两个扩展先后注册同名工具。
+  // 预期：第二个扩展注册报错，错误码 sdk.extension_failed，
+  // 错误文本同时含扩展 id 与工具名（归因明确）。
+  #[test]
+  fn duplicate_tool_across_extensions_is_attributed() {
+    let manager = ToolManager::new();
+    let first =
+      StubExtension::with_tools("ext-1", vec![EchoTool::new("demo.same")]);
+    let second =
+      StubExtension::with_tools("ext-2", vec![EchoTool::new("demo.same")]);
+    let err = register_host_extensions(&manager, &[first, second])
+      .expect_err("duplicate tool must fail");
+    assert_eq!(err.code(), "extension_failed");
+    assert!(
+      err.message().contains("ext-2"),
+      "error text: {}",
+      err.message()
+    );
+    assert!(err.message().contains("demo.same"));
+  }
+
+  // 场景：扩展 register 自身返回错误。
+  // 预期：装配错误文本含扩展 id（归因），原始错误经 source 保留。
+  #[test]
+  fn failing_extension_register_is_attributed() {
+    let manager = ToolManager::new();
+    let err =
+      register_host_extensions(&manager, &[StubExtension::failing("bad-ext")])
+        .expect_err("failing extension must fail");
+    assert_eq!(err.code(), "extension_failed");
+    assert!(
+      err.message().contains("bad-ext"),
+      "error text: {}",
+      err.message()
+    );
+    assert!(
+      err
+        .source()
+        .map(|s| s.to_string().contains("bad-ext needs its config file"))
+        .unwrap_or(false),
+      "original error should be chained as source"
+    );
+  }
+
+  // 场景：同一批扩展按注册顺序接线，多次装配结果一致。
+  // 预期：每次都注册成功且两个扩展的工具均可检索（顺序稳定）。
+  #[test]
+  fn extension_registration_order_is_stable() {
+    for _ in 0..3 {
+      let manager = ToolManager::new();
+      let exts: Vec<Arc<dyn ra_sdk::Extension>> = vec![
+        StubExtension::with_tools("ext-1", vec![EchoTool::new("demo.one")]),
+        StubExtension::with_tools("ext-2", vec![EchoTool::new("demo.two")]),
+      ];
+      register_host_extensions(&manager, &exts).expect("register");
+      assert!(manager.get("demo.one").is_some());
+      assert!(manager.get("demo.two").is_some());
+    }
   }
 }
 
@@ -2646,6 +3193,7 @@ mod custom_provider_extension_tests {
       Vec::new(),
       AssembleOptions::default(),
       vec![custom()],
+      Vec::new(),
     )
     .expect("装配应成功");
 
@@ -2671,6 +3219,7 @@ mod custom_provider_extension_tests {
       Vec::new(),
       AssembleOptions::default(),
       vec![custom(), custom()],
+      Vec::new(),
     ) else {
       panic!("重复 provider ID 注册应启动致命");
     };
@@ -2743,5 +3292,131 @@ mod validate_model_id_tests {
       err.to_string().contains("models.id"),
       "错误消息应指向 providers.models 字段: {err}"
     );
+  }
+}
+
+/// 场景：`[webhooks]` 装配期校验。
+///
+/// 覆盖 URL scheme / host / `$ENV` 展开 / 受限地址 / events 过滤 /
+/// 端点转换六条路径；错误码 `config.invalid_webhook`（裸码断言）。
+#[cfg(test)]
+mod webhook_validation_tests {
+  use super::*;
+  use crate::config::LoadOutcome;
+
+  /// 写临时 TOML 并加载 outcome（单文件 Project 层）。
+  fn load_outcome(toml_text: &str) -> LoadOutcome {
+    let dir = tempfile::tempdir().expect("temp");
+    let path = dir.path().join("ribo.toml");
+    std::fs::write(&path, toml_text).expect("write config");
+    LoadOutcome::load(Some(&path), None)
+  }
+
+  #[test]
+  fn non_http_scheme_rejected() {
+    let outcome = load_outcome(
+      "[[webhooks.endpoints]]\nurl = \"ftp://example.com/hook\"\n",
+    );
+    let err = validate_webhooks(&outcome).expect_err("must reject");
+    assert_eq!(err.code(), "invalid_webhook");
+    assert!(err.to_string().contains("scheme"), "{err}");
+  }
+
+  #[test]
+  fn malformed_url_rejected() {
+    let outcome =
+      load_outcome("[[webhooks.endpoints]]\nurl = \"ht tp://bad\"\n");
+    let err = validate_webhooks(&outcome).expect_err("must reject");
+    assert_eq!(err.code(), "invalid_webhook");
+  }
+
+  #[test]
+  fn missing_url_env_is_fatal() {
+    // $WEBHOOK_URL 环境变量不存在（CI 环境不预设该名字）
+    let outcome =
+      load_outcome("[[webhooks.endpoints]]\nurl = \"$RIBO_NO_SUCH_ENV_URL\"\n");
+    let err = validate_webhooks(&outcome).expect_err("must reject");
+    assert_eq!(err.code(), "invalid_webhook");
+    assert!(
+      err.to_string().contains("RIBO_NO_SUCH_ENV_URL"),
+      "错误消息应指向缺失的环境变量: {err}"
+    );
+  }
+
+  #[test]
+  fn loopback_host_rejected_without_allow_private() {
+    let outcome = load_outcome(
+      "[[webhooks.endpoints]]\nurl = \"http://127.0.0.1:9000/hook\"\n",
+    );
+    let err = validate_webhooks(&outcome).expect_err("must reject");
+    assert_eq!(err.code(), "invalid_webhook");
+    assert!(err.to_string().contains("restricted"), "{err}");
+  }
+
+  #[test]
+  fn loopback_host_allowed_with_allow_private() {
+    let outcome = load_outcome(
+      "[webhooks]\nallow_private_hosts = true\n[[webhooks.endpoints]]\nurl = \"http://127.0.0.1:9000/hook\"\ntimeout_secs = 5\nmax_retries = 1\nretry_backoff_ms = 100\n",
+    );
+    let endpoints = validate_webhooks(&outcome).expect("allow_private 放行");
+    assert_eq!(endpoints.len(), 1);
+    assert_eq!(endpoints[0].host, "127.0.0.1");
+    assert!(endpoints[0].allow_private_hosts);
+    assert_eq!(endpoints[0].timeout, Duration::from_secs(5));
+    assert_eq!(endpoints[0].max_retries, 1);
+    assert_eq!(endpoints[0].backoff, Duration::from_millis(100));
+    assert!(endpoints[0].auth_header.is_none());
+  }
+
+  #[test]
+  fn env_expanded_url_and_token() {
+    // SAFETY：测试进程串行运行该用例（cargo test 默认多线程，
+    // 环境变量用唯一名字避免与其他用例互扰）
+    unsafe {
+      std::env::set_var("RIBO_TEST_HOOK_URL", "http://example.com/hook")
+    };
+    unsafe { std::env::set_var("RIBO_TEST_HOOK_TOKEN", "tk-1") };
+    let outcome = load_outcome(
+      "[[webhooks.endpoints]]\nurl = \"$RIBO_TEST_HOOK_URL\"\nauth_token = \"$RIBO_TEST_HOOK_TOKEN\"\n",
+    );
+    let endpoints = validate_webhooks(&outcome).expect("expand ok");
+    assert_eq!(endpoints.len(), 1);
+    assert_eq!(endpoints[0].url, "http://example.com/hook");
+    assert_eq!(endpoints[0].host, "example.com");
+    assert_eq!(endpoints[0].auth_header.as_deref(), Some("Bearer tk-1"));
+    unsafe { std::env::remove_var("RIBO_TEST_HOOK_URL") };
+    unsafe { std::env::remove_var("RIBO_TEST_HOOK_TOKEN") };
+  }
+
+  #[test]
+  fn endpoint_without_agent_end_tag_is_skipped() {
+    let outcome = load_outcome(
+      "[[webhooks.endpoints]]\nurl = \"http://127.0.0.1:9000/hook\"\nevents = [\"turn_end\"]\n",
+    );
+    // 无 agent_end 标签：整体跳过（不报错），解析出的端点为空
+    let endpoints = validate_webhooks(&outcome).expect("skip not fatal");
+    assert!(endpoints.is_empty());
+  }
+
+  #[test]
+  fn defaults_map_to_agent_side_config() {
+    // 缺省端点：events 默认含 agent_end、超时 10s、重试 3 次、退避 500ms
+    let outcome = load_outcome(
+      "[webhooks]\nallow_private_hosts = true\n[[webhooks.endpoints]]\nurl = \"http://127.0.0.1:9000/hook\"\n",
+    );
+    let endpoints = validate_webhooks(&outcome).expect("defaults ok");
+    assert_eq!(endpoints.len(), 1);
+    assert_eq!(endpoints[0].timeout, Duration::from_secs(10));
+    assert_eq!(endpoints[0].max_retries, 3);
+    assert_eq!(endpoints[0].backoff, Duration::from_millis(500));
+  }
+
+  #[test]
+  fn empty_endpoints_yields_empty_vec() {
+    let outcome = load_outcome("[webhooks]\nmax_concurrency = 2\n");
+    let endpoints = validate_webhooks(&outcome).expect("empty ok");
+    assert!(endpoints.is_empty());
+    assert_eq!(outcome.webhooks.max_concurrency, 2);
+    assert!(!outcome.webhooks.allow_private_hosts);
   }
 }

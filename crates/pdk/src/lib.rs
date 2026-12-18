@@ -49,7 +49,7 @@
 //!
 //! guest 只应编译到 `wasm32-unknown-unknown`；在宿主 target 上编译时
 //! 仅纯逻辑（信封解析 / 限长检查 / manifest 构建）可用，组件绑定与
-//! IO 封装（[`storage`] / `http_get` / `log`）需要 wasm host import。
+//! IO 封装（`storage` / `http_get` / `log`）需要 wasm host import。
 
 pub use ra_plug_pdk_macro::{ribo_plugin, ribo_tool};
 pub use serde_json::{Value, json};
@@ -67,7 +67,7 @@ pub mod io;
 ///
 /// - [`ribo::config`]：读取当前调用上下文的插件配置（纯逻辑，宿主
 ///   target 也可用——供单测）；
-/// - [`ribo::storage`] / [`ribo::http_get`] / [`ribo::log`]：host
+/// - `ribo::storage` / `ribo::http_get` / `ribo::log`：host
 ///   import 封装（仅 wasm32）。
 pub mod ribo {
   /// 读取当前调用上下文的插件配置（转发 crate 根实现）。

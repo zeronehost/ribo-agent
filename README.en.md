@@ -111,7 +111,9 @@ Configuration uses a **multi-layer schema**; each layer is independent with zero
 | `provider` / `routing` | `[[providers]]` (adapter / base_url / api_key / `[[providers.models]]`), `[routing].default`, `[[routing.fallback]]` | default = mock/mock-model, no providers, no rules |
 | `retry` | `max_retries`, `initial_backoff_ms`, `jitter_ratio` | 3 / 500ms / 0.25 |
 | `compression` | `enabled`, `trigger_ratio`, `keep_recent_turns`, `summarizer_model`, `max_summary_chars`, `hysteresis_ratio`, `cooldown_turns`, `enable_incremental`, `incremental_rebuild_every`, `max_summary_input_tokens` | off / 0.75 / 4 / None / 2048 / 1.10 / 2 / true / 8 / 0 |
-| `session` | `default_key`, `history_lines` | `"default"` / 10 |
+| `session` | `default_key` | `"default"` |
+| `memory` | `enabled`, `max_items`, `max_chars`, `min_score`, `extractor` | off / 5 / 1024 / 0.3 / `rule` |
+| `budget` | `session_max_tokens`, `session_max_cost`, `model_max_tokens` | 0 / 0.0 / 0 (all unlimited) |
 | `tools` | `builtin_enabled` | true / sandbox is always harness.root (no `fs_root` setting) |
 | `harness` | `root`, `include_environment` | `"."` / true (skills fixed at `.ribo/skills/`) |
 
@@ -137,7 +139,7 @@ api_key     = "$OPENAI_API_KEY"
 
 [[providers.models]]
 id             = "your-model-name"
-context_window = 131072       # optional, default 8192
+context_window = 131072       # set from model docs; default 8192 is too small
 
 [[providers.models]]          # same-provider fallback model
 id             = "your-model-lite"

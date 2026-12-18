@@ -36,6 +36,8 @@ impl ToolHook for MyHook {
 manager.register_hook(Arc::new(MyHook));
 ```
 
+以上是宿主内部视角的注册方式。外部 crate 不经手内部模块，通过 `ra-sdk` 的 `Extension` 在装配期声明式注册工具与钩子，见[原生扩展](./sdk-extensions.md)。
+
 ## 执行时机
 
 before 链插在 schema 校验之后、实际执行之前——钩子拿到的是校验过的参数。after 链插在执行成功之后、输出截断层之前——钩子看到完整原始结果（脱敏需要），Patch 后的内容仍会过截断兜底，钩子无法借改写绕过截断。执行失败（错误返回）不走 after 链。

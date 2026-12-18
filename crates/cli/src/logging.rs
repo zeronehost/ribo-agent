@@ -8,7 +8,7 @@ use std::path::Path;
 
 /// 初始化全局文件日志订阅器（生产入口）。
 ///
-/// 非阻塞写入（`non_blocking`）：调用方必须持有返回的 [`WorkerGuard`]
+/// 非阻塞写入（`non_blocking`）：调用方必须持有返回的 `WorkerGuard`
 /// 至进程结束（写入线程随 guard drop 而停止，提前 drop 会丢尾部日志）。
 ///
 /// # Errors

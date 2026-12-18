@@ -3,11 +3,11 @@
 //! [`PluginRegistry`] 以 [`DashMap`] 维护 `plugin_id → Arc<dyn Plugin>`
 //! （与 `ToolRegistry` 同款并发容器，无锁中毒、读多写少），并把插件的
 //! 工具经 [`PluginToolAdapter`] 以**原子批量**方式注入
-//! [`ToolManager`](ra_tools::manager::ToolManager)——任意工具校验失败时
+//! [`ToolManager`]——任意工具校验失败时
 //! 整个插件拒绝注册（不部分成功，「不信任插件」原则的落地）。
 //!
 //! 生命周期：注册表与进程一致，首版不支持运行时卸载 / 热重载
-//! （[`PluginRegistry::unregister`] 仅为测试占位）。
+//! （`PluginRegistry::unregister` 仅为测试占位）。
 
 use std::sync::Arc;
 
