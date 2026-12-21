@@ -1,0 +1,24 @@
+info:
+  name: 给会话当前末尾节点打命名快照
+  type: http
+  seq: 8
+
+http:
+  method: POST
+  url: "{{base_url}}/sessions/{{session_key}}/snapshot"
+  body:
+    type: json
+    data: |-
+      {
+        "name": "checkpoint-1"
+      }
+  auth:
+    type: bearer
+    token: "{{token}}"
+
+settings:
+  encodeUrl: true
+  timeout: 0
+  followRedirects: true
+  maxRedirects: 5
+  forwardAuthorizationHeader: false

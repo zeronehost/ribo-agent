@@ -1,0 +1,24 @@
+info:
+  name: 向挂起运行注入一条消息
+  type: http
+  seq: 12
+
+http:
+  method: POST
+  url: "{{base_url}}/sessions/{{session_key}}/steer"
+  body:
+    type: json
+    data: |-
+      {
+        "text": "顺便查看一下当前目录的文件列表"
+      }
+  auth:
+    type: bearer
+    token: "{{token}}"
+
+settings:
+  encodeUrl: true
+  timeout: 0
+  followRedirects: true
+  maxRedirects: 5
+  forwardAuthorizationHeader: false

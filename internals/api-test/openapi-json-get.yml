@@ -1,0 +1,15 @@
+info:
+  name: 获取 OpenAPI 3.1 规格
+  type: http
+  seq: 14
+
+http:
+  method: GET
+  url: "{{server_url}}/api-docs/openapi.json"
+
+settings:
+  encodeUrl: true
+  timeout: 0
+  followRedirects: true
+  maxRedirects: 5
+  forwardAuthorizationHeader: false
