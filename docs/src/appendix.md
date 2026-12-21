@@ -264,7 +264,7 @@ note = "reviewed by reading plugins/*.wasm"
 
 | 产物 | 位置 | 说明 |
 | :--- | :--- | :--- |
-| 会话存储 | `<root>/.ribo/sessions/*.jsonl` | JSONL 会话流，程序自动读写 |
+| 会话存储 | `<root>/.ribo/sessions/{hash前2}/{hash}.jsonl` | JSONL 会话流，程序自动读写；文件名取会话键的 blake3 哈希，原始键在首行 meta |
 | 日志 | `<root>/.ribo/logs/cli.log.<日期>`（或全局域 logs/） | 按日滚动，非阻塞写入线程持有 |
 
 ## 相关章节

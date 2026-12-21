@@ -17,6 +17,8 @@ pub(crate) const DOMAIN: &str = "agent";
 pub const SESSION_NOT_FOUND: &str = "agent.session_not_found";
 /// 会话创建失败。
 pub const SESSION_CREATE_FAILED: &str = "agent.session_create_failed";
+/// 文件名 hash 碰撞：不同会话键映射到同一路径。
+pub const SESSION_HASH_COLLISION: &str = "agent.session_hash_collision";
 /// 会话已有活动运行（重入拒绝）。
 pub const SESSION_BUSY: &str = "agent.session_busy";
 /// 模型不存在：运行时切模型的目标不在可达模型集内。
@@ -66,6 +68,18 @@ pub fn session_create_failed(
   .with_severity(Severity::Error)
   .with_context("session_key", key)
   .with_context("reason", reason)
+}
+
+/// 构造「会话 hash 碰撞」错误（Error：不同键落到同一文件，不可自动恢复）。
+pub fn session_hash_collision(key: impl Into<String>) -> RiboError {
+  let key = key.into();
+  RiboError::new(
+    DOMAIN,
+    SESSION_HASH_COLLISION,
+    format!("session hash collision: {key}"),
+  )
+  .with_severity(Severity::Error)
+  .with_context("session_key", key)
 }
 
 /// 构造「会话忙」错误（Debug：正常重入拒绝，属预期流量形态）。
@@ -214,6 +228,20 @@ mod tests {
     let context = err.context().expect("应携带 context");
     assert_eq!(context.get("provider").map(String::as_str), Some("mock"));
     assert_eq!(context.get("model").map(String::as_str), Some("m2"));
+  }
+
+  // 场景：session_hash_collision 构造——不同键落到同一文件路径。
+  // 预期：域为 agent、码为 agent.session_hash_collision、严重程度 Error、
+  // context 携带 session_key。
+  #[test]
+  fn session_hash_collision_sets_code_severity_and_context() {
+    let err = session_hash_collision("s1");
+
+    assert_eq!(err.domain(), DOMAIN);
+    assert_eq!(err.code(), SESSION_HASH_COLLISION);
+    assert_eq!(err.severity(), &Severity::Error);
+    let context = err.context().expect("应携带 context");
+    assert_eq!(context.get("session_key").map(String::as_str), Some("s1"));
   }
 
   // 场景：session_busy 构造——重入拒绝。

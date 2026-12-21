@@ -1,15 +1,17 @@
-//! JSONL 会话存储：追加写、回放、键编码与逐键写锁。
+//! JSONL 会话存储：追加写、回放、hash 路径与逐键写锁。
 
 use std::{
-  collections::{HashMap, HashSet, hash_map::DefaultHasher},
-  hash::{Hash, Hasher},
+  collections::{HashMap, HashSet},
   path::PathBuf,
   sync::Arc,
   sync::atomic::{AtomicU64, Ordering},
 };
 
 use dashmap::DashMap;
-use ra_agent::error::{context_build_error, session_create_failed};
+use ra_agent::{
+  error::{context_build_error, session_create_failed, session_hash_collision},
+  session_meta::{SessionKind, SessionMeta},
+};
 use ra_core::{error::RiboResult, message::Message, utils::time::now_ms};
 use serde::{Deserialize, Serialize};
 
@@ -36,15 +38,23 @@ fn next_record_id(ts: i64) -> String {
 /// 回放 / 投影按 `type` 过滤，该值不参与任何回合语义。
 const SNAPSHOT_RUN_ID: &str = "snapshot";
 
-/// 编码后文件名的最大字符数（超过则截断并追加摘要后缀）。
-const MAX_ENCODED_LEN: usize = 120;
-
 /// JSONL 会话存储。
 pub struct JsonlSessionStore {
   /// 会话文件目录（`data_dir/sessions`）。
   root: PathBuf,
   /// 逐键写锁：同键 append / delete 串行化。
   locks: DashMap<String, Arc<Mutex<()>>>,
+}
+
+/// 列举到的会话文件及其首行元数据。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionFile {
+  /// 文件路径。
+  pub path: PathBuf,
+  /// 首行 meta 里的原始键，与 `meta.key` 恒相等。
+  pub key: String,
+  /// 首行元数据。
+  pub meta: SessionMeta,
 }
 
 /// 一次回放的结果。
@@ -191,6 +201,33 @@ impl JsonlSessionStore {
     }
   }
 
+  /// 会话键的 hash：blake3 输出的 64 位小写十六进制串。
+  ///
+  /// # Errors
+  ///
+  /// 空键返回 `agent.session_create_failed`。
+  fn session_hash(key: &str) -> RiboResult<String> {
+    if key.is_empty() {
+      return Err(session_create_failed("", "empty session key"));
+    }
+    Ok(blake3::hash(key.as_bytes()).to_hex().to_string())
+  }
+
+  /// 会话 JSONL 路径：hash 前两位做目录，hash 全文做文件名。
+  ///
+  /// # Errors
+  ///
+  /// 空键返回 `agent.session_create_failed`。
+  fn session_path(&self, key: &str) -> RiboResult<PathBuf> {
+    let hash = Self::session_hash(key)?;
+    Ok(self.session_path_from_hash(&hash))
+  }
+
+  /// 由已算出的 hash 组装会话文件路径。
+  fn session_path_from_hash(&self, hash: &str) -> PathBuf {
+    self.root.join(&hash[..2]).join(format!("{hash}.jsonl"))
+  }
+
   /// 追加一批消息（回合级原子写），每条记录携带本回合 `run_id`。
   ///
   /// 线性追加：`parent_id` 均为 `null`，回放时
@@ -234,21 +271,17 @@ impl JsonlSessionStore {
       return Ok(());
     }
 
-    // 键编码与路径解析
-    let encoded = SessionKeyCodec::encode(key)?;
-    let path = self.root.join(format!("{encoded}.jsonl"));
-
-    // 逐键写锁（同键写入绝不并发）
-    let lock = self.write_lock(&encoded);
+    // hash 路径与逐键写锁（同键写入绝不并发）
+    let hash = Self::session_hash(key)?;
+    let path = self.session_path_from_hash(&hash);
+    let lock = self.write_lock(&hash);
     let _guard = lock.lock().await;
 
-    // 一次组装、一次追加
-    fs::create_dir_all(&self.root).await.map_err(|err| {
-      session_create_failed(key, format!("create sessions dir: {err}"))
-    })?;
+    // 首次写入前建立文件与首行 meta；当前已持写锁，create_session 内部不再拿锁
+    self
+      .create_session(key, &SessionMeta::user(key.to_string(), now_ms()))
+      .await?;
 
-    // 先打开再判断是否需要 meta 首行：以「文件当前长度」为准，
-    // 不用 `try_exists` 预判（预判与写入之间存在竞态窗口）。
     let mut file = OpenOptions::new()
       .create(true)
       .append(true)
@@ -257,19 +290,11 @@ impl JsonlSessionStore {
       .map_err(|err| {
         session_create_failed(key, format!("open session file: {err}"))
       })?;
-    let created = file
-      .metadata()
-      .await
-      .map(|meta| meta.len() == 0)
-      .unwrap_or(false);
 
     // 单次 write_all 尽量压低「写入一半」的窗口，但不承诺单系统调用
     // （write_all 内部可能多次 write）；并发 load 读到跨批次半行时由
     // load 的 CorruptLine 诊断兜底，重新 load 可自愈。
     let mut buffer = String::new();
-    if created {
-      buffer.push_str(&self.render_meta(key)?);
-    }
     let ts = now_ms();
     let mut current_parent = parent_id.map(str::to_string);
     for message in messages {
@@ -308,7 +333,6 @@ impl JsonlSessionStore {
       run_id = %run_id,
       parent_id = ?parent_id,
       messages = messages.len(),
-      created,
       "session transcript appended"
     );
     Ok(())
@@ -328,14 +352,14 @@ impl JsonlSessionStore {
     cache: &CompactionCache,
     kept_message_ids: Option<&[String]>,
   ) -> RiboResult<()> {
-    let encoded = SessionKeyCodec::encode(key)?;
-    let path = self.root.join(format!("{encoded}.jsonl"));
-    let lock = self.write_lock(&encoded);
+    let hash = Self::session_hash(key)?;
+    let path = self.session_path_from_hash(&hash);
+    let lock = self.write_lock(&hash);
     let _guard = lock.lock().await;
 
-    fs::create_dir_all(&self.root).await.map_err(|err| {
-      session_create_failed(key, format!("create sessions dir: {err}"))
-    })?;
+    self
+      .create_session(key, &SessionMeta::user(key.to_string(), now_ms()))
+      .await?;
 
     let record = WriteRecord {
       v: RECORD_VERSION,
@@ -352,9 +376,6 @@ impl JsonlSessionStore {
       session_create_failed(key, format!("serialize compaction record: {err}"))
     })?;
 
-    // 先打开再判断是否需要 meta 首行：以「文件当前长度」为准，
-    // 不用 `try_exists` 预判（预判与写入之间存在竞态，且新建空文件
-    // 与已存在文件都可能误判）。
     let mut file = OpenOptions::new()
       .create(true)
       .append(true)
@@ -363,16 +384,8 @@ impl JsonlSessionStore {
       .map_err(|err| {
         session_create_failed(key, format!("open session file: {err}"))
       })?;
-    let needs_meta = file
-      .metadata()
-      .await
-      .map(|meta| meta.len() == 0)
-      .unwrap_or(true);
 
     let mut buffer = String::new();
-    if needs_meta {
-      buffer.push_str(&self.render_meta(key)?);
-    }
     buffer.push_str(&line);
     buffer.push('\n');
 
@@ -411,11 +424,11 @@ impl JsonlSessionStore {
       return Ok(());
     }
 
-    let encoded = SessionKeyCodec::encode(key)?;
-    let lock = self.write_lock(&encoded);
+    let hash = Self::session_hash(key)?;
+    let lock = self.write_lock(&hash);
     let _guard = lock.lock().await;
 
-    let (mut file, needs_meta) = self.open_for_append(key, &encoded).await?;
+    let mut file = self.open_for_append(key, &hash).await?;
 
     let record = WriteRecord {
       v: RECORD_VERSION,
@@ -430,9 +443,6 @@ impl JsonlSessionStore {
     })?;
 
     let mut buffer = String::new();
-    if needs_meta {
-      buffer.push_str(&self.render_meta(key)?);
-    }
     buffer.push_str(&line);
     buffer.push('\n');
 
@@ -467,11 +477,11 @@ impl JsonlSessionStore {
     key: &str,
     run_id: &str,
   ) -> RiboResult<()> {
-    let encoded = SessionKeyCodec::encode(key)?;
-    let lock = self.write_lock(&encoded);
+    let hash = Self::session_hash(key)?;
+    let lock = self.write_lock(&hash);
     let _guard = lock.lock().await;
 
-    let (mut file, needs_meta) = self.open_for_append(key, &encoded).await?;
+    let mut file = self.open_for_append(key, &hash).await?;
 
     let record = WriteRecord {
       v: RECORD_VERSION,
@@ -485,9 +495,6 @@ impl JsonlSessionStore {
     })?;
 
     let mut buffer = String::new();
-    if needs_meta {
-      buffer.push_str(&self.render_meta(key)?);
-    }
     buffer.push_str(&line);
     buffer.push('\n');
 
@@ -522,11 +529,11 @@ impl JsonlSessionStore {
     name: &str,
     node_id: &str,
   ) -> RiboResult<()> {
-    let encoded = SessionKeyCodec::encode(key)?;
-    let lock = self.write_lock(&encoded);
+    let hash = Self::session_hash(key)?;
+    let lock = self.write_lock(&hash);
     let _guard = lock.lock().await;
 
-    let (mut file, needs_meta) = self.open_for_append(key, &encoded).await?;
+    let mut file = self.open_for_append(key, &hash).await?;
 
     let record = WriteRecord {
       v: RECORD_VERSION,
@@ -542,9 +549,6 @@ impl JsonlSessionStore {
     })?;
 
     let mut buffer = String::new();
-    if needs_meta {
-      buffer.push_str(&self.render_meta(key)?);
-    }
     buffer.push_str(&line);
     buffer.push('\n');
 
@@ -576,8 +580,7 @@ impl JsonlSessionStore {
     &self,
     key: &str,
   ) -> RiboResult<Vec<SessionSnapshot>> {
-    let encoded = SessionKeyCodec::encode(key)?;
-    let path = self.root.join(format!("{encoded}.jsonl"));
+    let path = self.session_path(key)?;
     if !fs::try_exists(&path).await.unwrap_or(false) {
       return Ok(Vec::new());
     }
@@ -587,33 +590,26 @@ impl JsonlSessionStore {
     Ok(Self::collect_replay(key, &content).snapshots)
   }
 
-  /// 打开会话文件并判断是否需要补 meta 首行（逐键锁由调用方持有）。
+  /// 打开会话文件追加写（逐键锁由调用方持有）。
   ///
-  /// 以「文件当前长度」为准判断首行，不用 `try_exists` 预判（预判与
-  /// 写入之间存在竞态窗口）；目录不存在时先创建。
+  /// 首次写入前创建文件并写首行 meta；调用方已持写锁，内部不再拿锁。
   async fn open_for_append(
     &self,
     key: &str,
-    encoded: &str,
-  ) -> RiboResult<(tokio::fs::File, bool)> {
-    fs::create_dir_all(&self.root).await.map_err(|err| {
-      session_create_failed(key, format!("create sessions dir: {err}"))
-    })?;
-    let path = self.root.join(format!("{encoded}.jsonl"));
-    let file = OpenOptions::new()
+    hash: &str,
+  ) -> RiboResult<tokio::fs::File> {
+    self
+      .create_session(key, &SessionMeta::user(key.to_string(), now_ms()))
+      .await?;
+    let path = self.session_path_from_hash(hash);
+    OpenOptions::new()
       .create(true)
       .append(true)
       .open(&path)
       .await
       .map_err(|err| {
         session_create_failed(key, format!("open session file: {err}"))
-      })?;
-    let needs_meta = file
-      .metadata()
-      .await
-      .map(|meta| meta.len() == 0)
-      .unwrap_or(true);
-    Ok((file, needs_meta))
+      })
   }
 
   /// 读取最后一条有效的摘要旁路记录。
@@ -628,8 +624,7 @@ impl JsonlSessionStore {
     &self,
     key: &str,
   ) -> RiboResult<Option<CompactionCache>> {
-    let encoded = SessionKeyCodec::encode(key)?;
-    let path = self.root.join(format!("{encoded}.jsonl"));
+    let path = self.session_path(key)?;
     if !fs::try_exists(&path).await.unwrap_or(false) {
       return Ok(None);
     }
@@ -719,8 +714,7 @@ impl JsonlSessionStore {
   ///
   /// 文件读取失败 → `agent.context_build_error`。
   pub async fn list_nodes(&self, key: &str) -> RiboResult<Vec<MessageNode>> {
-    let encoded = SessionKeyCodec::encode(key)?;
-    let path = self.root.join(format!("{encoded}.jsonl"));
+    let path = self.session_path(key)?;
     if !fs::try_exists(&path).await.unwrap_or(false) {
       return Ok(Vec::new());
     }
@@ -755,8 +749,8 @@ impl JsonlSessionStore {
     key: &str,
     leaf_id: Option<&str>,
   ) -> RiboResult<SessionReplay> {
-    let encoded = SessionKeyCodec::encode(key)?;
-    let path = self.root.join(format!("{encoded}.jsonl"));
+    let hash = Self::session_hash(key)?;
+    let path = self.session_path_from_hash(&hash);
 
     // 文件不存在 = 空历史（首次会话的正常路径，不报错）；
     // 但显式指定叶节点时不存在即错误，避免静默返回空转录。
@@ -862,9 +856,7 @@ impl JsonlSessionStore {
     // TornTail 物理截断自愈：坏行永久留在文件里会让
     // 每次回放都重复报诊断，且后续 append 会在半行之后继续追加。
     if collected.torn_tail {
-      self
-        .truncate_torn_tail(key, &encoded, &path, &content)
-        .await;
+      self.truncate_torn_tail(key, &hash, &path, &content).await;
     }
 
     if !replay.diagnostics.is_empty() {
@@ -884,22 +876,21 @@ impl JsonlSessionStore {
     Ok(replay)
   }
 
-  /// 会话文件的磁盘路径（crates 内诊断模块使用；回放按行解析）。
+  /// 会话文件的磁盘路径（诊断与测试使用；回放按行解析）。
   ///
   /// # Errors
   ///
-  /// 键编码失败 → `agent.session_create_failed`。
-  pub(crate) fn session_file_path(&self, key: &str) -> RiboResult<PathBuf> {
-    let encoded = SessionKeyCodec::encode(key)?;
-    Ok(self.root.join(format!("{encoded}.jsonl")))
+  /// 空键返回 `agent.session_create_failed`。
+  pub fn session_file_path(&self, key: &str) -> RiboResult<PathBuf> {
+    self.session_path(key)
   }
 
   /// 会话文件是否存在（IO 错误按不存在处理并告警）。
   pub async fn exists(&self, key: &str) -> bool {
-    let Ok(encoded) = SessionKeyCodec::encode(key) else {
+    let Ok(hash) = Self::session_hash(key) else {
       return false;
     };
-    let path = self.root.join(format!("{encoded}.jsonl"));
+    let path = self.session_path_from_hash(&hash);
     match fs::try_exists(&path).await {
       Ok(exists) => exists,
       Err(err) => {
@@ -913,10 +904,10 @@ impl JsonlSessionStore {
   ///
   /// 与 `append` 使用同一把逐键写锁，避免「写入进行中删除」产生幽灵文件。
   pub async fn delete(&self, key: &str) -> RiboResult<()> {
-    let encoded = SessionKeyCodec::encode(key)?;
-    let path = self.root.join(format!("{encoded}.jsonl"));
+    let hash = Self::session_hash(key)?;
+    let path = self.session_path_from_hash(&hash);
 
-    let lock = self.write_lock(&encoded);
+    let lock = self.write_lock(&hash);
     let _guard = lock.lock().await;
 
     match fs::remove_file(&path).await {
@@ -934,62 +925,262 @@ impl JsonlSessionStore {
 
   /// 列出全部会话键（无稳定顺序，调用方排序）。
   ///
-  /// 目录不存在 → 空列表；单个文件读取失败只告警并跳过。
+  /// 只扫 hash 分片目录，根目录旧文件不再返回。
   pub async fn list_keys(&self) -> RiboResult<Vec<String>> {
+    Ok(
+      self
+        .list_session_files()
+        .await?
+        .into_iter()
+        .map(|file| file.key)
+        .collect(),
+    )
+  }
+
+  /// 列举新格式会话文件及其首行元数据。
+  ///
+  /// 只认两位小写 hex 子目录下的 64 位小写 hex 文件名。命名不合规的条目
+  /// 忽略并记 debug（用户可能放置杂文件）；命名合规但 meta 缺失或损坏的
+  /// 跳过并记 warn。
+  ///
+  /// # Errors
+  ///
+  /// 读取 sessions 目录失败 → `agent.session_create_failed`。
+  pub async fn list_session_files(&self) -> RiboResult<Vec<SessionFile>> {
+    let mut files = Vec::new();
     if !fs::try_exists(&self.root).await.unwrap_or(false) {
-      return Ok(Vec::new());
+      return Ok(files);
     }
 
-    let mut keys = Vec::new();
-    let mut entries = fs::read_dir(&self.root).await.map_err(|err| {
+    let mut dirs = fs::read_dir(&self.root).await.map_err(|err| {
       session_create_failed("", format!("list sessions dir: {err}"))
     })?;
-
-    while let Some(entry) = entries.next_entry().await.map_err(|err| {
+    while let Some(entry) = dirs.next_entry().await.map_err(|err| {
       session_create_failed("", format!("read sessions dir entry: {err}"))
     })? {
-      let path = entry.path();
-      let is_jsonl = path
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("jsonl"));
-      if !is_jsonl {
+      if !entry.file_type().await.is_ok_and(|kind| kind.is_dir()) {
+        continue;
+      }
+      let name = entry.file_name();
+      let Some(dir_name) = name.to_str() else {
+        continue;
+      };
+      if !is_lower_hex(dir_name, 2) {
+        tracing::debug!(
+          dir = %entry.path().display(),
+          "skip non-hex session subdirectory"
+        );
         continue;
       }
 
-      let stem = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or_default();
-
-      // 优先读首行 meta.key；缺失或损坏时回退文件名解码
-      match Self::read_meta_key(&path).await {
-        Some(key) => keys.push(key),
-        None => {
-          if let Some(key) = SessionKeyCodec::decode(stem) {
-            keys.push(key);
-          } else {
-            tracing::warn!(file = %path.display(), "skip session file with undecodable name and missing meta");
-          }
+      let mut entries = match fs::read_dir(entry.path()).await {
+        Ok(entries) => entries,
+        Err(err) => {
+          tracing::warn!(
+            dir = %entry.path().display(),
+            error = %err,
+            "read session subdirectory failed"
+          );
+          continue;
+        }
+      };
+      while let Some(file) = entries.next_entry().await.map_err(|err| {
+        session_create_failed("", format!("read sessions dir entry: {err}"))
+      })? {
+        let path = file.path();
+        let name = file.file_name();
+        let Some(file_name) = name.to_str() else {
+          continue;
+        };
+        let Some(stem) = file_name.strip_suffix(".jsonl") else {
+          tracing::debug!(file = %path.display(), "skip non-session file");
+          continue;
+        };
+        if !is_lower_hex(stem, 64) {
+          tracing::debug!(file = %path.display(), "skip non-session file");
+          continue;
+        }
+        match Self::read_meta(&path).await {
+          Ok(Some(meta)) => files.push(SessionFile {
+            path,
+            key: meta.key.clone(),
+            meta,
+          }),
+          Ok(None) => tracing::warn!(
+            file = %path.display(),
+            "skip session file without meta"
+          ),
+          Err(err) => tracing::warn!(
+            file = %path.display(),
+            error = %err,
+            "skip session file with corrupt meta"
+          ),
         }
       }
     }
-
-    Ok(keys)
+    Ok(files)
   }
 
-  /// 从首行 `meta` 记录中取出原始会话键。
-  async fn read_meta_key(path: &std::path::Path) -> Option<String> {
-    let content = fs::read_to_string(path).await.ok()?;
-    let first = content.lines().next()?;
-    let value: serde_json::Value = serde_json::from_str(first).ok()?;
+  /// 读取会话文件首行 meta。
+  ///
+  /// `Ok(None)` 表示文件不存在或首行不是 meta；`Err` 表示首行是 meta
+  /// 但 JSON 损坏、字段类型非法或读文件失败。缺字段按 User / None / 0 默认。
+  ///
+  /// # Errors
+  ///
+  /// 首行 meta 解析失败 → `agent.session_create_failed`。
+  pub async fn read_meta(
+    path: &std::path::Path,
+  ) -> RiboResult<Option<SessionMeta>> {
+    let content = match fs::read_to_string(path).await {
+      Ok(content) => content,
+      Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+        return Ok(None);
+      }
+      Err(err) => {
+        return Err(session_create_failed(
+          path.display().to_string(),
+          format!("read session file: {err}"),
+        ));
+      }
+    };
+    let Some(first) = content.lines().next() else {
+      return Ok(None);
+    };
+    let value: serde_json::Value =
+      serde_json::from_str(first.trim()).map_err(|err| {
+        session_create_failed(
+          path.display().to_string(),
+          format!("parse meta record: {err}"),
+        )
+      })?;
     if value.get("type").and_then(serde_json::Value::as_str) != Some("meta") {
-      return None;
+      return Ok(None);
     }
-    value
+    let key = value
       .get("key")
       .and_then(serde_json::Value::as_str)
-      .map(|s| s.to_string())
+      .ok_or_else(|| {
+        session_create_failed(
+          path.display().to_string(),
+          "meta record missing key",
+        )
+      })?;
+    let kind = match value.get("kind").and_then(serde_json::Value::as_str) {
+      Some("subagent") => SessionKind::Subagent,
+      Some("user") | None => SessionKind::User,
+      Some(other) => {
+        return Err(session_create_failed(
+          path.display().to_string(),
+          format!("invalid session kind: {other}"),
+        ));
+      }
+    };
+    let parent_session_key = match value.get("parent_session_key") {
+      None | Some(serde_json::Value::Null) => None,
+      Some(serde_json::Value::String(parent)) => Some(parent.clone()),
+      Some(_) => {
+        return Err(session_create_failed(
+          path.display().to_string(),
+          "invalid parent_session_key",
+        ));
+      }
+    };
+    let created_at = match value.get("created_at") {
+      None => 0,
+      Some(value) => value.as_i64().ok_or_else(|| {
+        session_create_failed(path.display().to_string(), "invalid created_at")
+      })?,
+    };
+    Ok(Some(SessionMeta {
+      key: key.to_string(),
+      kind,
+      parent_session_key,
+      created_at,
+    }))
+  }
+
+  /// 创建会话文件并写首行 meta。
+  ///
+  /// 内部不拿锁：调用方须先持有 `write_lock(hash)`，避免重入死锁。
+  /// 目标已存在时按首行 meta 区分幂等成功、hash 碰撞与 meta 损坏。
+  ///
+  /// # Errors
+  ///
+  /// 键不一致、hash 碰撞、meta 损坏或写盘失败 → `agent.session_create_failed`
+  /// 或 `agent.session_hash_collision`。
+  async fn create_session(
+    &self,
+    key: &str,
+    meta: &SessionMeta,
+  ) -> RiboResult<()> {
+    if meta.key != key {
+      return Err(session_create_failed(
+        key,
+        format!("meta key mismatch: {}", meta.key),
+      ));
+    }
+    let hash = Self::session_hash(key)?;
+    let path = self.session_path_from_hash(&hash);
+    fs::create_dir_all(path.parent().unwrap_or(&self.root))
+      .await
+      .map_err(|err| {
+        session_create_failed(key, format!("create sessions dir: {err}"))
+      })?;
+
+    if fs::try_exists(&path).await.unwrap_or(false) {
+      let len = fs::metadata(&path)
+        .await
+        .map_err(|err| {
+          session_create_failed(key, format!("stat session file: {err}"))
+        })?
+        .len();
+      if len > 0 {
+        return match Self::read_meta(&path).await {
+          Ok(Some(existing)) if existing.key == key => Ok(()),
+          Ok(Some(_)) => Err(session_hash_collision(key)),
+          Ok(None) => Err(session_create_failed(
+            key,
+            format!("existing session file has no meta: {}", path.display()),
+          )),
+          Err(err) => Err(session_create_failed(
+            key,
+            format!("existing session file has corrupt meta: {err}"),
+          )),
+        };
+      }
+      // 0 字节文件是 torn tail 截断后的中间态，按未初始化处理
+      fs::remove_file(&path).await.map_err(|err| {
+        session_create_failed(key, format!("remove empty session file: {err}"))
+      })?;
+    }
+
+    let tmp = self.root.join(&hash[..2]).join(format!(
+      ".{hash}.tmp.{}.{}",
+      std::process::id(),
+      RECORD_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut file = OpenOptions::new()
+      .create_new(true)
+      .write(true)
+      .open(&tmp)
+      .await
+      .map_err(|err| {
+        session_create_failed(key, format!("create temp session file: {err}"))
+      })?;
+    let line = self.render_meta(meta)?;
+    file.write_all(line.as_bytes()).await.map_err(|err| {
+      session_create_failed(key, format!("write meta record: {err}"))
+    })?;
+    file.sync_all().await.map_err(|err| {
+      session_create_failed(key, format!("sync meta record: {err}"))
+    })?;
+    drop(file);
+    fs::rename(&tmp, &path).await.map_err(|err| {
+      session_create_failed(key, format!("rename temp session file: {err}"))
+    })?;
+    tracing::info!(session_key = %key, "session file created");
+    Ok(())
   }
 
   /// TornTail 物理截断自愈：把文件截回最后一个合法 `\n` 处。
@@ -1000,7 +1191,7 @@ impl JsonlSessionStore {
   async fn truncate_torn_tail(
     &self,
     key: &str,
-    encoded: &str,
+    hash: &str,
     path: &std::path::Path,
     content: &str,
   ) {
@@ -1008,7 +1199,7 @@ impl JsonlSessionStore {
     // 文件只有半行（甚至 meta 都没写完），截断到 0。
     let valid_len = content.rfind('\n').map_or(0, |i| i + 1) as u64;
 
-    let lock = self.write_lock(encoded);
+    let lock = self.write_lock(hash);
     let _guard = lock.lock().await;
     let opened = OpenOptions::new().write(true).open(path).await;
     let file = match opened {
@@ -1052,11 +1243,11 @@ impl JsonlSessionStore {
     );
   }
 
-  /// 取（必要时创建）某键的写锁，返回克隆的 `Arc` 以便跨 await 使用。
-  fn write_lock(&self, encoded: &str) -> Arc<Mutex<()>> {
+  /// 取（必要时创建）某 hash 的写锁，返回克隆的 `Arc` 以便跨 await 使用。
+  fn write_lock(&self, hash: &str) -> Arc<Mutex<()>> {
     self
       .locks
-      .entry(encoded.to_string())
+      .entry(hash.to_string())
       .or_insert_with(|| Arc::new(Mutex::new(())))
       .clone()
   }
@@ -1289,16 +1480,21 @@ impl JsonlSessionStore {
   }
 
   /// 渲染首行 `meta` 记录。
-  fn render_meta(&self, key: &str) -> RiboResult<String> {
+  fn render_meta(&self, meta: &SessionMeta) -> RiboResult<String> {
     let record = WriteRecord {
       v: RECORD_VERSION,
       body: WriteBody::Meta {
-        key,
-        created_at: now_ms(),
+        key: &meta.key,
+        kind: meta.kind,
+        parent_session_key: meta.parent_session_key.as_deref(),
+        created_at: meta.created_at,
       },
     };
     let line = serde_json::to_string(&record).map_err(|err| {
-      session_create_failed(key, format!("serialize meta record: {err}"))
+      session_create_failed(
+        meta.key.as_str(),
+        format!("serialize meta record: {err}"),
+      )
     })?;
     Ok(format!("{line}\n"))
   }
@@ -1317,8 +1513,7 @@ impl JsonlSessionStore {
     &self,
     key: &str,
   ) -> RiboResult<Vec<ProjectionRecord>> {
-    let encoded = SessionKeyCodec::encode(key)?;
-    let path = self.root.join(format!("{encoded}.jsonl"));
+    let path = self.session_path(key)?;
     if !fs::try_exists(&path).await.unwrap_or(false) {
       return Ok(Vec::new());
     }
@@ -1413,85 +1608,12 @@ fn collect_projection(key: &str, content: &str) -> Vec<ProjectionRecord> {
   out
 }
 
-/// 会话键 ↔ 文件名的双向编解码。
-///
-/// 规则：
-/// 1. 只保留 `[A-Za-z0-9._-]`，其余字节按 `%XX`（大写十六进制）编码；
-/// 2. 拒绝空键；编码结果天然不含 `/`、`\`（防目录穿越）；
-/// 3. 超过 `MAX_ENCODED_LEN` 时截断并追加 64 位摘要后缀。
-pub struct SessionKeyCodec;
-
-impl SessionKeyCodec {
-  /// 编码会话键为文件名主干。
-  ///
-  /// # Errors
-  ///
-  /// 空键返回 `agent.session_create_failed`（reason = `empty session key`）。
-  pub fn encode(key: &str) -> RiboResult<String> {
-    if key.is_empty() {
-      return Err(session_create_failed("", "empty session key"));
-    }
-
-    let mut encoded = String::with_capacity(key.len());
-    for byte in key.bytes() {
-      match byte {
-        b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'.' | b'-' | b'_' => {
-          encoded.push(byte as char);
-        }
-        other => {
-          encoded.push_str(&format!("%{other:02X}"));
-        }
-      }
-    }
-
-    // 截断并追加摘要后缀，保证文件名长度可控且可追溯
-    if encoded.chars().count() <= MAX_ENCODED_LEN {
-      return Ok(encoded);
-    }
-
-    let mut prefix: String = encoded.chars().take(96).collect();
-    // 回退到完整转义边界：若末尾是 '%' 或 '%X'，再向前回退，避免切断转义序列
-    while prefix.ends_with('%')
-      || (prefix.len() >= 2
-        && prefix.as_bytes()[prefix.len() - 2] == b'%'
-        && prefix.as_bytes()[prefix.len() - 1].is_ascii_hexdigit())
-    {
-      prefix.pop();
-    }
-
-    let mut hasher = DefaultHasher::new();
-    encoded.hash(&mut hasher);
-    let suffix = hasher.finish();
-    Ok(format!("{prefix}-{suffix:016x}"))
-  }
-
-  /// 由文件名主干反解会话键。
-  ///
-  /// 仅对未截断的键成立（截断键以文件首行 `meta.key` 为准）；
-  /// 百分号转义非法时返回 `None`。
-  pub fn decode(stem: &str) -> Option<String> {
-    let bytes = stem.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-      match bytes[i] {
-        b'%' => {
-          if i + 2 >= bytes.len() {
-            return None;
-          }
-          let hi = (bytes[i + 1] as char).to_digit(16)?;
-          let lo = (bytes[i + 2] as char).to_digit(16)?;
-          out.push(((hi << 4) | lo) as u8);
-          i += 3;
-        }
-        other => {
-          out.push(other);
-          i += 1;
-        }
-      }
-    }
-    String::from_utf8(out).ok()
-  }
+/// 判断字符串是否为指定长度的小写十六进制串。
+fn is_lower_hex(text: &str, len: usize) -> bool {
+  text.len() == len
+    && text
+      .bytes()
+      .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 /// 写侧记录：版本在前，载荷经 `flatten` 平铺。
@@ -1508,6 +1630,8 @@ struct WriteRecord<'a> {
 enum WriteBody<'a> {
   Meta {
     key: &'a str,
+    kind: SessionKind,
+    parent_session_key: Option<&'a str>,
     created_at: i64,
   },
   Message {
@@ -1534,10 +1658,7 @@ enum WriteBody<'a> {
   },
   /// 回合闭合标记：出现即表示该 `run_id` 的落盘
   /// 已结束（成功全量落盘或失败补写完成），其 `partial` 记录可安全忽略。
-  RunEnd {
-    run_id: &'a str,
-    created_at: i64,
-  },
+  RunEnd { run_id: &'a str, created_at: i64 },
   /// 摘要旁路记录：纯缓存，不截断 / 不删除任何 message，
   /// 也不决定模型读取起点。`v` 保持 1（硬切换不靠版本号区分）。
   Compaction {
@@ -1614,6 +1735,7 @@ struct SnapshotRecord {
 #[cfg(test)]
 mod tests {
   use super::*;
+  use ra_agent::error::{SESSION_CREATE_FAILED, SESSION_HASH_COLLISION};
   use ra_core::message::{
     AssistantMessage, Content, Message, TextContent, UserContent,
   };
@@ -1637,6 +1759,16 @@ mod tests {
     Message::Assistant(msg)
   }
 
+  /// 测试辅助：按 key 取会话文件路径，并按需创建父目录。
+  fn session_file(dir: &std::path::Path, key: &str) -> std::path::PathBuf {
+    let store = JsonlSessionStore::new(dir);
+    let path = store.session_file_path(key).expect("session path");
+    if let Some(parent) = path.parent() {
+      std::fs::create_dir_all(parent).expect("create session dir");
+    }
+    path
+  }
+
   /// append 后 load 能完整回放，不重复、首行为 meta。
   #[tokio::test]
   async fn append_then_load_roundtrips_messages() {
@@ -1652,7 +1784,7 @@ mod tests {
     assert!(replay.diagnostics.is_empty());
 
     // 首行必须是 meta
-    let file = dir.join("s1.jsonl");
+    let file = session_file(&dir, "s1");
     let content = std::fs::read_to_string(file).unwrap();
     let first_line = content.lines().next().unwrap();
     assert!(first_line.contains("\"type\":\"meta\""));
@@ -1675,6 +1807,8 @@ mod tests {
         v: RECORD_VERSION,
         body: WriteBody::Meta {
           key: "s1",
+          kind: SessionKind::User,
+          parent_session_key: None,
           created_at: 1,
         },
       })
@@ -1698,7 +1832,7 @@ mod tests {
     content.push_str("{\"v\":1,\"type\":\"weird\",\"data\":{}}\n");
     content.push_str("{\"v\":1,\"type\":\"message\",\"ts\":1,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"x\"}");
 
-    let file = dir.join("s1.jsonl");
+    let file = session_file(&dir, "s1");
     std::fs::write(&file, content).unwrap();
 
     let replay = store.load("s1").await.unwrap();
@@ -1711,31 +1845,30 @@ mod tests {
     assert!(codes.contains(&ReplayDiagnosticCode::TornTail));
   }
 
-  /// 键编码不含分隔符、短键可往返、长键被截断且稳定。
+  /// hash 文件名：固定 64 位小写 hex、前两位目录、同键稳定、不同键不同。
   #[test]
-  fn key_codec_roundtrip_and_length_cap() {
-    // 短键：纯 ASCII 可往返
-    assert_eq!(
-      SessionKeyCodec::decode(&SessionKeyCodec::encode("abc-123").unwrap())
-        .unwrap(),
-      "abc-123"
-    );
+  fn session_path_uses_stable_hash_layout() {
+    let dir =
+      crate::test_util::test_dir("session_path_uses_stable_hash_layout");
+    let store = JsonlSessionStore::new(dir);
 
-    // 含路径分隔符与空格：编码后不出现 '/' '\\'
-    let encoded = SessionKeyCodec::encode("a/b c").unwrap();
-    assert!(!encoded.contains('/'));
-    assert!(!encoded.contains('\\'));
-    assert!(!encoded.contains(' '));
+    let path = store.session_file_path("s1").expect("s1 path");
+    let name = path.file_name().unwrap().to_str().unwrap();
+    let stem = name.strip_suffix(".jsonl").expect("jsonl 后缀");
+    assert_eq!(stem.len(), 64);
+    assert!(is_lower_hex(stem, 64));
+    let prefix = path
+      .parent()
+      .unwrap()
+      .file_name()
+      .unwrap()
+      .to_str()
+      .unwrap();
+    assert_eq!(prefix, &stem[..2]);
 
-    // 超长键：截断后长度 ≤ MAX_ENCODED_LEN，且多次编码稳定
-    let long = "a".repeat(500);
-    let enc1 = SessionKeyCodec::encode(&long).unwrap();
-    let enc2 = SessionKeyCodec::encode(&long).unwrap();
-    assert_eq!(enc1, enc2);
-    assert!(enc1.chars().count() <= MAX_ENCODED_LEN);
-
-    // 空键报错
-    assert!(SessionKeyCodec::encode("").is_err());
+    assert_eq!(path, store.session_file_path("s1").expect("稳定路径"));
+    assert_ne!(path, store.session_file_path("s2").expect("不同键路径"));
+    assert!(store.session_file_path("").is_err());
   }
 
   /// list_keys 列出键、delete 幂等。
@@ -1813,7 +1946,7 @@ mod tests {
     store.append_compaction("s1", &cache, None).await.unwrap();
 
     // 记录在原消息之后
-    let file = dir.join("s1.jsonl");
+    let file = session_file(&dir, "s1");
     let content = std::fs::read_to_string(file).unwrap();
     assert!(content.contains("\"type\":\"compaction\""));
     assert!(content.contains("\"checkpoint\":\"12345\""));
@@ -1843,7 +1976,7 @@ mod tests {
     };
     store.append_compaction("solo", &cache, None).await.unwrap();
 
-    let content = std::fs::read_to_string(dir.join("solo.jsonl")).unwrap();
+    let content = std::fs::read_to_string(session_file(&dir, "solo")).unwrap();
     let meta_count = content
       .lines()
       .filter(|l| l.contains("\"type\":\"meta\""))
@@ -1863,7 +1996,7 @@ mod tests {
     );
     content.push_str("{\"v\":1,\"type\":\"compaction\",\"summary\":\"s\",\"checkpoint\":\"not-a-number\",\"model\":\"m\",\"ts\":2}\n");
     content.push_str("{\"v\":1,\"type\":\"message\",\"ts\":3,\"message\":{\"role\":\"user\",\"content\":\"hi\",\"timestamp\":0}}\n");
-    std::fs::write(dir.join("s1.jsonl"), content).unwrap();
+    std::fs::write(session_file(&dir, "s1"), content).unwrap();
 
     let replay = store.load("s1").await.unwrap();
     assert_eq!(replay.messages.len(), 1);
@@ -1887,7 +2020,7 @@ mod tests {
       .await
       .unwrap();
 
-    let file = dir.join("s1.jsonl");
+    let file = session_file(&dir, "s1");
     let content = std::fs::read_to_string(file).unwrap();
     let meta_count = content
       .lines()
@@ -1914,7 +2047,7 @@ mod tests {
       .await
       .unwrap();
 
-    let content = std::fs::read_to_string(dir.join("s1.jsonl")).unwrap();
+    let content = std::fs::read_to_string(session_file(&dir, "s1")).unwrap();
     let mut ids = Vec::new();
     let mut run_ids = Vec::new();
     for line in content.lines() {
@@ -1967,6 +2100,8 @@ mod tests {
         v: RECORD_VERSION,
         body: WriteBody::Meta {
           key: "s1",
+          kind: SessionKind::User,
+          parent_session_key: None,
           created_at: 1,
         },
       })
@@ -1989,7 +2124,7 @@ mod tests {
     content.push('\n');
     // 半行：无换行结尾
     content.push_str("{\"v\":1,\"type\":\"message\",\"ts\":3,\"mess");
-    std::fs::write(dir.join("s1.jsonl"), &content).unwrap();
+    std::fs::write(session_file(&dir, "s1"), &content).unwrap();
 
     let replay = store.load("s1").await.unwrap();
     assert_eq!(replay.messages, vec![valid.clone()]);
@@ -2001,7 +2136,7 @@ mod tests {
     );
 
     // 文件已截断：半行（ts=3，合法记录为 ts=2，以此区分）不再存在，且以换行结尾
-    let truncated = std::fs::read_to_string(dir.join("s1.jsonl")).unwrap();
+    let truncated = std::fs::read_to_string(session_file(&dir, "s1")).unwrap();
     assert!(!truncated.contains("\"ts\":3"));
     assert!(truncated.ends_with('\n'));
     assert!(truncated.len() < content.len());
@@ -2024,7 +2159,7 @@ mod tests {
       crate::test_util::test_dir("torn_tail_only_line_truncates_to_empty");
     let store = JsonlSessionStore::new(dir.clone());
     std::fs::write(
-      dir.join("solo.jsonl"),
+      session_file(&dir, "solo"),
       "{\"v\":1,\"type\":\"meta\",\"key\":\"sol",
     )
     .unwrap();
@@ -2037,7 +2172,10 @@ mod tests {
         .iter()
         .any(|d| d.code == ReplayDiagnosticCode::TornTail)
     );
-    assert_eq!(std::fs::metadata(dir.join("solo.jsonl")).unwrap().len(), 0);
+    assert_eq!(
+      std::fs::metadata(session_file(&dir, "solo")).unwrap().len(),
+      0
+    );
 
     // 清空后的文件可正常重建
     store
@@ -2063,6 +2201,8 @@ mod tests {
         v: RECORD_VERSION,
         body: WriteBody::Meta {
           key: "s1",
+          kind: SessionKind::User,
+          parent_session_key: None,
           created_at: 1,
         },
       })
@@ -2084,7 +2224,7 @@ mod tests {
       .unwrap(),
     );
     content.push('\n');
-    std::fs::write(dir.join("s1.jsonl"), &content).unwrap();
+    std::fs::write(session_file(&dir, "s1"), &content).unwrap();
 
     let replay = store.load("s1").await.unwrap();
     assert_eq!(replay.messages, vec![valid]);
@@ -2095,7 +2235,7 @@ mod tests {
         .any(|d| d.code == ReplayDiagnosticCode::CorruptLine)
     );
     assert_eq!(
-      std::fs::read_to_string(dir.join("s1.jsonl")).unwrap(),
+      std::fs::read_to_string(session_file(&dir, "s1")).unwrap(),
       content,
       "CorruptLine 不应改动文件"
     );
@@ -2189,7 +2329,7 @@ mod tests {
     let store = JsonlSessionStore::new(dir.clone());
     store.append_run_end("solo", "r1").await.unwrap();
 
-    let content = std::fs::read_to_string(dir.join("solo.jsonl")).unwrap();
+    let content = std::fs::read_to_string(session_file(&dir, "solo")).unwrap();
     let meta_count = content
       .lines()
       .filter(|l| l.contains("\"type\":\"meta\""))
@@ -2342,6 +2482,8 @@ mod tests {
       v: RECORD_VERSION,
       body: WriteBody::Meta {
         key: "s1",
+        kind: SessionKind::User,
+        parent_session_key: None,
         created_at: 1,
       },
     })
@@ -2358,7 +2500,7 @@ mod tests {
       content.push_str(&record.to_string());
       content.push('\n');
     }
-    std::fs::write(dir.join("s1.jsonl"), content).unwrap();
+    std::fs::write(session_file(&dir, "s1"), content).unwrap();
 
     let replay = store.load("s1").await.unwrap();
     assert_eq!(replay.messages, vec![user_msg("a"), user_msg("b")]);
@@ -2423,5 +2565,201 @@ mod tests {
     let snapshots = store.list_snapshots("s1").await.unwrap();
     assert_eq!(snapshots.len(), 2);
     assert_eq!(snapshots[0].line + 1, snapshots[1].line);
+  }
+
+  /// 测试辅助：按 key 写一行原始文本到会话文件。
+  fn write_raw_session(dir: &std::path::Path, key: &str, content: &str) {
+    std::fs::write(session_file(dir, key), content)
+      .expect("write raw session file");
+  }
+
+  /// 测试辅助：渲染一行 meta 文本。
+  fn meta_line(key: &str, created_at: i64) -> String {
+    serde_json::to_string(&WriteRecord {
+      v: RECORD_VERSION,
+      body: WriteBody::Meta {
+        key,
+        kind: SessionKind::User,
+        parent_session_key: None,
+        created_at,
+      },
+    })
+    .expect("serialize meta")
+  }
+
+  // 场景：read_meta 区分「无 meta」与「meta 损坏」，缺字段按默认解析。
+  // 预期：文件不存在 / 首行非 meta → Ok(None)；首行是 meta 但 JSON 损坏 → Err；
+  // 旧 meta 缺 kind / parent / created_at → User / None / 0。
+  #[tokio::test]
+  async fn read_meta_distinguishes_missing_and_corrupt() {
+    let dir =
+      crate::test_util::test_dir("read_meta_distinguishes_missing_and_corrupt");
+
+    let missing = session_file(&dir, "missing");
+    assert!(
+      JsonlSessionStore::read_meta(&missing)
+        .await
+        .unwrap()
+        .is_none()
+    );
+
+    write_raw_session(&dir, "not-meta", "{\"v\":1,\"type\":\"message\"}\n");
+    let not_meta = session_file(&dir, "not-meta");
+    assert!(
+      JsonlSessionStore::read_meta(&not_meta)
+        .await
+        .unwrap()
+        .is_none()
+    );
+
+    write_raw_session(
+      &dir,
+      "corrupt",
+      "{\"v\":1,\"type\":\"meta\",\"key\":\"corrupt\",\n",
+    );
+    let corrupt = session_file(&dir, "corrupt");
+    assert!(JsonlSessionStore::read_meta(&corrupt).await.is_err());
+
+    write_raw_session(
+      &dir,
+      "legacy",
+      "{\"v\":1,\"type\":\"meta\",\"key\":\"legacy\"}\n",
+    );
+    let legacy = session_file(&dir, "legacy");
+    let meta = JsonlSessionStore::read_meta(&legacy)
+      .await
+      .unwrap()
+      .expect("legacy meta");
+    assert_eq!(meta.key, "legacy");
+    assert_eq!(meta.kind, SessionKind::User);
+    assert_eq!(meta.parent_session_key, None);
+    assert_eq!(meta.created_at, 0);
+  }
+
+  // 场景：read_meta 读取完整 meta（含 kind / parent / created_at），忽略 v。
+  // 预期：三个字段原样还原。
+  #[tokio::test]
+  async fn read_meta_parses_all_fields_and_ignores_v() {
+    let dir =
+      crate::test_util::test_dir("read_meta_parses_all_fields_and_ignores_v");
+    let line = r#"{"v":1,"type":"meta","key":"s1","kind":"subagent","parent_session_key":"parent","created_at":1234}"#;
+    write_raw_session(&dir, "s1", &format!("{line}\n"));
+
+    let path = session_file(&dir, "s1");
+    let meta = JsonlSessionStore::read_meta(&path)
+      .await
+      .unwrap()
+      .expect("meta");
+    assert_eq!(meta.key, "s1");
+    assert_eq!(meta.kind, SessionKind::Subagent);
+    assert_eq!(meta.parent_session_key.as_deref(), Some("parent"));
+    assert_eq!(meta.created_at, 1234);
+  }
+
+  // 场景：create_session 目标已存在的三分支。
+  // 预期：key 一致幂等；key 不一致报创建失败；首行 key 不符报 hash 碰撞；
+  // meta 损坏报创建失败且不误报碰撞。
+  #[tokio::test]
+  async fn create_session_existing_file_branches() {
+    let dir =
+      crate::test_util::test_dir("create_session_existing_file_branches");
+    let store = JsonlSessionStore::new(dir.clone());
+
+    store.append("s1", "r1", &[user_msg("hi")]).await.unwrap();
+    store
+      .create_session("s1", &SessionMeta::user("s1".to_string(), 999))
+      .await
+      .expect("key 一致应幂等成功");
+    let path = session_file(&dir, "s1");
+    let content = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(content.lines().count(), 2, "幂等不应重写文件");
+
+    let err = store
+      .create_session("s1", &SessionMeta::user("other".to_string(), 1))
+      .await
+      .expect_err("key 不一致应失败");
+    assert_eq!(err.code(), SESSION_CREATE_FAILED);
+
+    // 目标文件首行 meta 的 key 不是请求 key：真 hash 碰撞
+    write_raw_session(&dir, "s1", &format!("{}\n", meta_line("s2", 1)));
+    let err = store
+      .create_session("s1", &SessionMeta::user("s1".to_string(), 2))
+      .await
+      .expect_err("hash 碰撞应失败");
+    assert_eq!(err.code(), SESSION_HASH_COLLISION);
+
+    // 首行是 meta 但 JSON 不完整：meta 损坏
+    write_raw_session(
+      &dir,
+      "s1",
+      "{\"v\":1,\"type\":\"meta\",\"key\":\"s1\",\n",
+    );
+    let err = store
+      .create_session("s1", &SessionMeta::user("s1".to_string(), 2))
+      .await
+      .expect_err("meta 损坏应失败");
+    assert_eq!(err.code(), SESSION_CREATE_FAILED);
+    assert_ne!(err.code(), SESSION_HASH_COLLISION);
+  }
+
+  // 场景：列举只认 hash 分片目录的新格式。
+  // 预期：根目录旧 .jsonl、非两位 hex 子目录、非 64 hex 文件名、meta 损坏文件都不返回。
+  #[tokio::test]
+  async fn list_session_files_only_scans_new_layout() {
+    let dir =
+      crate::test_util::test_dir("list_session_files_only_scans_new_layout");
+    let store = JsonlSessionStore::new(dir.clone());
+    store.append("s1", "r1", &[user_msg("hi")]).await.unwrap();
+
+    std::fs::write(dir.join("old.jsonl"), format!("{}\n", meta_line("old", 1)))
+      .expect("write legacy root file");
+    let wrong_dir = dir.join("zz").join(format!("{}.jsonl", "a".repeat(64)));
+    std::fs::create_dir_all(wrong_dir.parent().unwrap()).unwrap();
+    std::fs::write(&wrong_dir, format!("{}\n", meta_line("wrong-dir", 1)))
+      .unwrap();
+    let bad_name = dir.join("ab").join("short.jsonl");
+    std::fs::create_dir_all(bad_name.parent().unwrap()).unwrap();
+    std::fs::write(&bad_name, format!("{}\n", meta_line("bad-name", 1)))
+      .unwrap();
+    write_raw_session(&dir, "corrupt", "{\"v\":1,\"type\":\"meta\",\n");
+
+    let files = store.list_session_files().await.unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].key, "s1");
+    assert_eq!(files[0].key, files[0].meta.key);
+    assert_eq!(store.list_keys().await.unwrap(), vec!["s1".to_string()]);
+  }
+
+  // 场景：所有写入方法都落在 hash 分片目录。
+  // 预期：append / compaction / partial / run_end / snapshot 共用同一路径，
+  // 各读取方法都能从该路径回放或列举。
+  #[tokio::test]
+  async fn all_write_paths_use_hash_layout() {
+    let dir = crate::test_util::test_dir("all_write_paths_use_hash_layout");
+    let store = JsonlSessionStore::new(dir);
+    let cache = CompactionCache {
+      last_summary: "summary".to_string(),
+      checkpoint_fingerprint: 1,
+      summarizer_model: "mock".to_string(),
+      generated_at: 2,
+      summary_json: None,
+    };
+
+    store.append("s1", "r1", &[user_msg("hi")]).await.unwrap();
+    store.append_compaction("s1", &cache, None).await.unwrap();
+    store
+      .append_partial("s1", "r1", &[user_msg("p")])
+      .await
+      .unwrap();
+    store.append_run_end("s1", "r1").await.unwrap();
+    store.append_snapshot("s1", "snap", "m1-0").await.unwrap();
+
+    assert!(store.session_file_path("s1").unwrap().exists());
+    assert!(store.load("s1").await.is_ok());
+    assert!(store.list_snapshots("s1").await.is_ok());
+    assert!(store.load_compaction("s1").await.is_ok());
+    assert!(store.load_projection("s1").await.is_ok());
+    assert!(store.list_nodes("s1").await.is_ok());
+    assert!(store.exists("s1").await);
   }
 }

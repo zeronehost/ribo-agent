@@ -38,7 +38,7 @@ use ra_tools::{
 
 use ra_harness::{
   Harness, JsonlSessionStore, PersistentSessionProvider, ReplayDiagnosticCode,
-  SessionKeyCodec, test_util::test_dir,
+  test_util::test_dir,
 };
 
 const HELPER: &str = env!("CARGO_BIN_EXE_chaos_helper");
@@ -119,12 +119,11 @@ fn kill_and_reap(helper: Helper) {
   );
 }
 
-/// 会话文件绝对路径（helper 与父进程用同一编码口径）。
+/// 会话文件绝对路径（helper 与父进程用同一 hash 路径口径）。
 fn session_file(root: &std::path::Path, key: &str) -> std::path::PathBuf {
-  root.join(format!(
-    "{}.jsonl",
-    SessionKeyCodec::encode(key).expect("encode key")
-  ))
+  JsonlSessionStore::new(root)
+    .session_file_path(key)
+    .expect("session path")
 }
 
 fn user_text(message: &Message) -> Option<&str> {

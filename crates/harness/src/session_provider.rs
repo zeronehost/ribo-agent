@@ -3,12 +3,17 @@
 //! 运行期读写全部命中内存（[`SessionManager`]）；仅 `get_or_create` 未命中时
 //! 做一次磁盘回放；删除 / 清理时联动删除 JSONL 文件与回放锁条目。
 
-use std::{collections::BTreeSet, sync::Arc, time::Duration};
+use std::{
+  collections::{BTreeMap, BTreeSet},
+  sync::Arc,
+  time::Duration,
+};
 
 use async_trait::async_trait;
 use dashmap::DashMap;
 use ra_agent::{
   session::{CompactionStats, Session, SessionManager},
+  session_meta::SessionMeta,
   traits::SessionProvider,
 };
 use ra_core::{error::RiboResult, message::Message};
@@ -172,14 +177,41 @@ impl SessionProvider for PersistentSessionProvider {
   }
 
   /// 列出现存会话键（内存 ∪ 磁盘，已排序）。
+  ///
+  /// 并集与元数据合成都在 [`list_with_meta`](Self::list_with_meta) 里做，
+  /// 这里只取 key，避免两套列举逻辑漂移。
   async fn list(&self) -> Vec<String> {
-    let mut keys: BTreeSet<String> =
-      self.inner.list().await.into_iter().collect();
-    match self.store.list_keys().await {
-      Ok(disk) => keys.extend(disk),
+    self
+      .list_with_meta()
+      .await
+      .into_iter()
+      .map(|(key, _)| key)
+      .collect()
+  }
+
+  /// 列出现存会话键及元数据，元组 key 与 `SessionMeta.key` 恒相等。
+  ///
+  /// 磁盘 key 读首行 meta；内存有、磁盘无的 key（刚创建尚未落盘）
+  /// 合成 `SessionMeta::user(key, 0)`，第一版 kind 恒为 User。
+  async fn list_with_meta(&self) -> Vec<(String, SessionMeta)> {
+    let mut entries: BTreeMap<String, SessionMeta> = BTreeMap::new();
+
+    match self.store.list_session_files().await {
+      Ok(files) => {
+        for file in files {
+          entries.insert(file.key.clone(), file.meta);
+        }
+      }
       Err(err) => tracing::warn!(error = %err, "list session files failed"),
     }
-    keys.into_iter().collect()
+
+    for key in self.inner.list().await {
+      entries
+        .entry(key.clone())
+        .or_insert_with(|| SessionMeta::user(key, 0));
+    }
+
+    entries.into_iter().collect()
   }
 
   /// 清理空闲超过 `idle_after` 的非活动会话，并联动删除磁盘文件。
@@ -199,6 +231,13 @@ impl SessionProvider for PersistentSessionProvider {
       let after: BTreeSet<String> =
         self.inner.list().await.into_iter().collect();
       for key in before.difference(&after) {
+        // 删除前在冷启动锁内复查内存：另一线程可能刚 get_or_create 重建了会话
+        let lock = self.init_lock(key);
+        let _guard = lock.lock().await;
+        if self.inner.get(key).await.is_some() {
+          tracing::info!(session_key = %key, "skip cleanup: session recreated");
+          continue;
+        }
         if let Err(err) = self.store.delete(key).await {
           tracing::warn!(
             session_key = %key,
@@ -217,7 +256,7 @@ impl SessionProvider for PersistentSessionProvider {
 mod tests {
   use std::{sync::Arc, time::Duration};
 
-  use ra_agent::traits::SessionProvider;
+  use ra_agent::{session_meta::SessionKind, traits::SessionProvider};
   use ra_core::message::{
     AssistantMessage, Content, Message, TextContent, UserContent,
   };
@@ -356,6 +395,73 @@ mod tests {
     assert!(!store.exists("mem-and-disk").await);
     // disk-only 是磁盘孤儿，不在内存，cleanup 不处理（由 list 暴露）
     assert!(store.exists("disk-only").await);
+  }
+
+  // 场景：list_with_meta 合并磁盘与内存，内存独有 key 合成占位 meta。
+  // 预期：磁盘 key 的 meta 来自首行，内存独有 key 为 user(key, 0)，
+  // 元组 key 与 meta.key 一致；list() 只取 key。
+  #[tokio::test]
+  async fn list_with_meta_merges_disk_and_memory_keys() {
+    let dir =
+      crate::test_util::test_dir("list_with_meta_merges_disk_and_memory_keys");
+    let store = Arc::new(JsonlSessionStore::new(dir));
+    store
+      .append("disk-only", "r-test", &[user_msg("d")])
+      .await
+      .unwrap();
+
+    let provider = PersistentSessionProvider::new(store);
+    provider.get_or_create("memory-only").await.unwrap();
+
+    let entries = provider.list_with_meta().await;
+    assert_eq!(entries.len(), 2);
+    let by_key: BTreeMap<String, SessionMeta> = entries.into_iter().collect();
+    assert_eq!(by_key["disk-only"].key, "disk-only");
+    assert_eq!(by_key["disk-only"].kind, SessionKind::User);
+    assert_eq!(
+      by_key["memory-only"],
+      SessionMeta::user("memory-only".to_string(), 0)
+    );
+    assert_eq!(
+      provider.list().await,
+      vec!["disk-only".to_string(), "memory-only".to_string()]
+    );
+  }
+
+  // 场景：cleanup 删除前复查内存，另一线程刚重建的会话不被删。
+  // 预期：清理进入差集删除时阻塞在 init_lock；锁内重建内存会话后，
+  // 清理复查发现会话已存在，跳过删除。
+  #[tokio::test]
+  async fn cleanup_does_not_delete_recreated_session() {
+    let dir =
+      crate::test_util::test_dir("cleanup_does_not_delete_recreated_session");
+    let store = Arc::new(JsonlSessionStore::new(dir));
+    store
+      .append("s1", "r-test", &[user_msg("hi")])
+      .await
+      .unwrap();
+
+    let provider = Arc::new(PersistentSessionProvider::new(store.clone()));
+    provider.get_or_create("s1").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(10)).await;
+
+    // 占住 s1 的冷启动锁，让清理在删除前的复查处阻塞
+    let lock = provider.init_lock("s1");
+    let guard = lock.lock().await;
+    let cleanup_provider = provider.clone();
+    let handle = tokio::spawn(async move {
+      cleanup_provider
+        .cleanup_expired(Duration::from_millis(1))
+        .await
+    });
+
+    // 等清理进入差集删除，再在锁外重建内存会话
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    provider.inner.get_or_create("s1").await.unwrap();
+    drop(guard);
+
+    assert_eq!(handle.await.unwrap(), 1);
+    assert!(store.exists("s1").await, "刚重建的会话文件不应被清理删除");
   }
 
   /// 补充：get 纯读语义，新 Provider 对磁盘已有文件返回 None。

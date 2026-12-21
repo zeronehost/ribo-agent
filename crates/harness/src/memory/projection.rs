@@ -154,12 +154,9 @@ pub async fn project_run(
 #[cfg(test)]
 mod tests {
   use super::*;
-  use crate::{
-    memory::{
-      FileMemoryStore, MemoryKind, MemoryQuery, MemoryRecord, MemoryScope,
-      RuleExtractor,
-    },
-    session_store::SessionKeyCodec,
+  use crate::memory::{
+    FileMemoryStore, MemoryKind, MemoryQuery, MemoryRecord, MemoryScope,
+    RuleExtractor,
   };
   use async_trait::async_trait;
   use ra_agent::traits::user_text_message;
@@ -279,8 +276,7 @@ mod tests {
       .append("s1", "r-2", &[user_text_message("记住带伞")])
       .await
       .expect("append");
-    let encoded = SessionKeyCodec::encode("s1").expect("encode");
-    let path = root.join("sessions").join(format!("{encoded}.jsonl"));
+    let path = session_store.session_file_path("s1").expect("session path");
     {
       let mut file = std::fs::OpenOptions::new()
         .append(true)

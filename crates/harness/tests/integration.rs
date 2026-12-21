@@ -302,7 +302,9 @@ async fn max_iterations_output_persists_and_can_continue() {
 
   // 错误路径补写记录携带统一 run_id：归集器
   // 补写与本回合绑定，日志、记录可互相关联
-  let file = config.sessions_dir().join("s1.jsonl");
+  let file = JsonlSessionStore::new(config.sessions_dir())
+    .session_file_path("s1")
+    .unwrap();
   let content = std::fs::read_to_string(file).unwrap();
   let run_ids: Vec<String> = content
     .lines()
@@ -431,7 +433,9 @@ async fn session_busy_error_path_does_not_persist_concurrent_output() {
   let replay = store.load("s1").await.unwrap();
   assert_eq!(replay.messages.len(), 4, "不应出现重复落盘");
   assert!(replay.diagnostics.is_empty());
-  let file = config.sessions_dir().join("s1.jsonl");
+  let file = JsonlSessionStore::new(config.sessions_dir())
+    .session_file_path("s1")
+    .unwrap();
   let content = std::fs::read_to_string(file).unwrap();
   assert!(!content.contains("second"), "B 的输入不应落盘");
   let message_records = content
@@ -470,7 +474,9 @@ async fn checkpoint_partial_written_and_closed_run_replays_clean() {
   );
 
   // 磁盘含 partial 快照与 run_end 闭合标记
-  let file = config.sessions_dir().join("s1.jsonl");
+  let file = JsonlSessionStore::new(config.sessions_dir())
+    .session_file_path("s1")
+    .unwrap();
   let content = std::fs::read_to_string(file).unwrap();
   assert!(content.contains("\"type\":\"partial\""), "应触发兜底快照");
   assert!(content.contains("\"type\":\"run_end\""), "应写回合闭合标记");
@@ -510,7 +516,9 @@ async fn interrupted_run_partial_recovers_on_restart() {
   // 模拟中断：仅保留 meta 与 partial 行（快照含截至当时的 3 条产出：
   // user + 助手(tool_use) + 工具结果；快照点之后的最终助手丢失，
   // 属 checkpoint 兜底的已知边界）
-  let file = config.sessions_dir().join("s1.jsonl");
+  let file = JsonlSessionStore::new(config.sessions_dir())
+    .session_file_path("s1")
+    .unwrap();
   let content = std::fs::read_to_string(&file).unwrap();
   let survived: String = content
     .lines()
@@ -858,7 +866,9 @@ async fn rollback_noop_skips_summary() {
     build_harness(store.clone(), vec![stop_step("first-answer")]);
   harness.prompt("s1", "u1").await.unwrap();
   let nodes = harness.session_nodes("s1").await.unwrap();
-  let file = config.sessions_dir().join("s1.jsonl");
+  let file = JsonlSessionStore::new(config.sessions_dir())
+    .session_file_path("s1")
+    .unwrap();
   let before = std::fs::read_to_string(&file).unwrap();
 
   // 回滚到祖先（u1 节点）：当前叶是其延伸，无被放弃的分支

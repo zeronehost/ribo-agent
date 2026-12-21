@@ -3,6 +3,17 @@
 > 本项目所有值得注意的变更都会记录在本文件中。
 > 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## \[0.0.14] — 2026-12-21
+
+### 变更（Changed）
+
+- **会话文件改用 hash 分片命名（破坏性变更）**：此前会话文件以编码后的会话键命名（`{sessions_root}/{encoded_key}.jsonl`），键含 `/` 或超长时要转义与截断，路径与键强耦合。现改为 `{sessions_root}/{hash前2}/{hash}.jsonl`，hash 取会话键的 blake3 值（64 位小写十六进制），原始键写入首行 `type=meta` 记录（新增 `kind` / `parent_session_key` 字段，第一版固定为 `user` / `null`）。消息记录格式与回放语义不变，写锁键从编码名改为 hash。公开类型 `SessionKeyCodec` 随之删除。**升级影响**：旧布局文件不再被读取、列举或迁移，新程序不会覆盖或删除它们，只是不再可见；升级前需用旧版本导出转录或自行备份。
+- **`SessionProvider` 新增两个方法（破坏性 trait 变更）**：新增 `get_or_create_with_usage(key, usage, kind, parent_session_key)` 与 `list_with_meta()`，前者用于子会话共享预算并标记会话类别，后者返回会话键及元数据。两个方法都带默认实现（回退到 `get_or_create` / 合成 `user(key, 0)`），现有实现无需立即改动，但生产实现应覆盖以启用对应能力。`ra-agent` 新增 `SessionKind` / `SessionMeta` 导出类型与错误码 `agent.session_hash_collision`。
+
+### 修复（Fixed）
+
+- **`cleanup_expired` 不再误删并发新建的会话**：清理按内存快照差集删文件时，另一个线程可能刚通过 `get_or_create` 重建同名会话。现删除前在冷启动锁内复查内存，会话已重建则跳过删除。
+
 ## \[0.0.13] — 2026-12-17
 
 ### 新增（Added）

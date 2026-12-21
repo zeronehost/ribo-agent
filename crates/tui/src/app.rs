@@ -1399,11 +1399,16 @@ mod tests {
   #[tokio::test]
   async fn load_session_history_rebuilds_bubbles() {
     let (mut app, dir) = test_app();
-    // 在会话目录预写一条历史（test key），模拟磁盘回放
+    // 在会话目录预写一条历史（test key），模拟磁盘回放；
+    // 路径经 store 的 hash 布局函数生成，与生产读取口径一致
     let sessions = dir.path().join(".ribo/sessions");
-    std::fs::create_dir_all(&sessions).expect("mkdir sessions");
+    let path = ra_harness::JsonlSessionStore::new(&sessions)
+      .session_file_path("test")
+      .expect("session path");
+    std::fs::create_dir_all(path.parent().expect("session dir"))
+      .expect("mkdir sessions");
     std::fs::write(
-      sessions.join("test.jsonl"),
+      path,
       "{\"v\":1,\"type\":\"meta\",\"key\":\"test\",\"created_at\":0}\n\
        {\"v\":1,\"type\":\"message\",\"ts\":0,\"message\":{\"role\":\"user\",\"content\":\"历史消息A\",\"timestamp\":0}}\n",
     )

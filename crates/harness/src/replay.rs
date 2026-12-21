@@ -825,7 +825,6 @@ pub fn truncate_chars(text: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
   use super::*;
-  use crate::session_store::SessionKeyCodec;
   use ra_core::message::{
     AssistantMessage, StopReason, TextContent, ToolCall, ToolResultMessage,
     UserMessage,
@@ -1160,8 +1159,7 @@ mod tests {
       .unwrap();
     store.append_run_end("s1", "r1").await.unwrap();
 
-    let path =
-      dir.join(format!("{}.jsonl", SessionKeyCodec::encode("s1").unwrap()));
+    let path = store.session_file_path("s1").expect("session path");
     let before = std::fs::read_to_string(&path).unwrap();
 
     let timeline = store.load_timeline("s1").unwrap();

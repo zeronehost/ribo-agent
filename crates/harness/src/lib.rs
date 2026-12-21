@@ -65,8 +65,7 @@ pub use self::replay::{
 pub use self::session_provider::PersistentSessionProvider;
 pub use self::session_store::{
   JsonlSessionStore, MessageNode, ProjectionBody, ProjectionRecord,
-  ReplayDiagnostic, ReplayDiagnosticCode, SessionKeyCodec, SessionReplay,
-  SessionSnapshot,
+  ReplayDiagnostic, ReplayDiagnosticCode, SessionReplay, SessionSnapshot,
 };
 pub use self::skills::{
   Skill, SkillDiagnostic, SkillDiagnosticCode, SkillRoot, SkillsLoader,

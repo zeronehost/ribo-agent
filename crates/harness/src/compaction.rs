@@ -2398,7 +2398,7 @@ mod tests {
   /// id）一律不写。
   #[tokio::test]
   async fn kept_message_ids_maps_leaf_path_tail() {
-    use crate::session_store::{JsonlSessionStore, SessionKeyCodec};
+    use crate::session_store::JsonlSessionStore;
 
     let (gateway, model) = make_gateway_and_model(vec![], 64);
     let dir =
@@ -2429,9 +2429,10 @@ mod tests {
     // 旧会话（message 记录无 id）→ None，不写出引用不存在 id 的字段
     let legacy_dir =
       crate::test_util::test_dir("kept_message_ids_legacy_skips");
-    let path = legacy_dir
-      .join(format!("{}.jsonl", SessionKeyCodec::encode("ls").unwrap()));
-    std::fs::create_dir_all(&legacy_dir).unwrap();
+    let path = JsonlSessionStore::new(legacy_dir.clone())
+      .session_file_path("ls")
+      .expect("session path");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(
       &path,
       concat!(
