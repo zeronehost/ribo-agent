@@ -1,0 +1,25 @@
+info:
+  name: 会话内运行时切换模型
+  type: http
+  seq: 7
+
+http:
+  method: POST
+  url: "{{base_url}}/sessions/{{session_key}}/model"
+  body:
+    type: json
+    data: |-
+      {
+        "provider": "openai",
+        "model": "gpt-4o-mini"
+      }
+  auth:
+    type: bearer
+    token: "{{token}}"
+
+settings:
+  encodeUrl: true
+  timeout: 0
+  followRedirects: true
+  maxRedirects: 5
+  forwardAuthorizationHeader: false

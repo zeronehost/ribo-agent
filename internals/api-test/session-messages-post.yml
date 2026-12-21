@@ -1,0 +1,30 @@
+info:
+  name: 驱动一次完整回合
+  type: http
+  seq: 2
+
+http:
+  method: POST
+  url: "{{base_url}}/sessions/{{session_key}}/messages"
+  params:
+    - name: stream
+      value: "1"
+      type: query
+      disabled: true
+  body:
+    type: json
+    data: |-
+      {
+        "text": "你好，请介绍一下你自己",
+        "parent_id": null
+      }
+  auth:
+    type: bearer
+    token: "{{token}}"
+
+settings:
+  encodeUrl: true
+  timeout: 0
+  followRedirects: true
+  maxRedirects: 5
+  forwardAuthorizationHeader: false

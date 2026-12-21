@@ -4,11 +4,12 @@ use std::sync::Arc;
 
 use ra_agent::{
   agent::BaseAgent,
+  session_meta::SessionKind,
   traits::{
     PassthroughContextProvider, SessionProvider, ToolProvider,
     user_text_message,
   },
-  types::{CheckpointPolicy, LoopDeps},
+  types::{CheckpointPolicy, LoopDeps, RunAttribution},
 };
 use ra_core::{
   error::RiboResult,
@@ -31,7 +32,7 @@ use ra_tools::{
 use ra_harness::{
   FileMemoryStore, Harness, HarnessConfig, JsonlSessionStore, MemoryConfig,
   MemoryQuery, MemoryScope, MemoryStore, PersistentSessionProvider,
-  ReplayDiagnosticCode, RuleExtractor, test_util::test_dir,
+  RuleExtractor, test_util::test_dir,
 };
 
 /// 最小工具边界：无工具、执行永不被调用（mock 直接 Stop）。
@@ -302,7 +303,9 @@ async fn max_iterations_output_persists_and_can_continue() {
 
   // 错误路径补写记录携带统一 run_id：归集器
   // 补写与本回合绑定，日志、记录可互相关联
-  let file = config.sessions_dir().join("s1.jsonl");
+  let file = JsonlSessionStore::new(config.sessions_dir())
+    .session_file_path("s1")
+    .unwrap();
   let content = std::fs::read_to_string(file).unwrap();
   let run_ids: Vec<String> = content
     .lines()
@@ -431,7 +434,9 @@ async fn session_busy_error_path_does_not_persist_concurrent_output() {
   let replay = store.load("s1").await.unwrap();
   assert_eq!(replay.messages.len(), 4, "不应出现重复落盘");
   assert!(replay.diagnostics.is_empty());
-  let file = config.sessions_dir().join("s1.jsonl");
+  let file = JsonlSessionStore::new(config.sessions_dir())
+    .session_file_path("s1")
+    .unwrap();
   let content = std::fs::read_to_string(file).unwrap();
   assert!(!content.contains("second"), "B 的输入不应落盘");
   let message_records = content
@@ -441,14 +446,14 @@ async fn session_busy_error_path_does_not_persist_concurrent_output() {
   assert_eq!(message_records, 4);
 }
 
-/// 软阈值 checkpoint：极小阈值触发 `partial` 快照，
-/// 回合正常闭合后回放忽略快照、无重复。
+/// 逐轮落盘：轮首把截至当时的产出增量写入转录，回合收尾补齐剩余增量。
 ///
 /// 场景：max_bytes=1 → 第二轮轮首触发 persist_partial（写「截至当时的
-/// 全部产出」）→ 回合成功 append + run_end → 重启回放恰好 4 条，无重复。
+/// 全部产出」）→ 回合收尾补写末轮增量 + run_end → 重启回放恰好 4 条，
+/// 无重复，且跨批次 parent 链连续（末轮记录续接逐轮批次最后一条）。
 #[tokio::test]
-async fn checkpoint_partial_written_and_closed_run_replays_clean() {
-  let dir = test_dir("checkpoint_partial_written_and_closed_run_replays_clean");
+async fn checkpoint_turn_persisted_and_closed_run_replays_clean() {
+  let dir = test_dir("checkpoint_turn_persisted_and_closed_run_replays_clean");
   let config = HarnessConfig::new(dir.clone());
   let store = Arc::new(JsonlSessionStore::new(config.sessions_dir()));
 
@@ -469,30 +474,56 @@ async fn checkpoint_partial_written_and_closed_run_replays_clean() {
     "user + 助手(tool_use) + 工具结果 + 助手(done)"
   );
 
-  // 磁盘含 partial 快照与 run_end 闭合标记
-  let file = config.sessions_dir().join("s1.jsonl");
+  // 磁盘无 partial 快照（逐轮落盘直接写 message 记录），有 run_end
+  let file = JsonlSessionStore::new(config.sessions_dir())
+    .session_file_path("s1")
+    .unwrap();
   let content = std::fs::read_to_string(file).unwrap();
-  assert!(content.contains("\"type\":\"partial\""), "应触发兜底快照");
+  assert!(
+    !content.contains("\"type\":\"partial\""),
+    "逐轮落盘不应产生 partial 快照"
+  );
   assert!(content.contains("\"type\":\"run_end\""), "应写回合闭合标记");
 
-  // 重启回放：闭合回合忽略快照，恰好 4 条无重复、无诊断
+  // message 记录恰好 4 条，且跨批次 parent 链连续：每条 parent 指向
+  // 上一条的 id（首轮批次与末轮增量两个物理写入段共用同一条链）
+  let records: Vec<serde_json::Value> = content
+    .lines()
+    .filter(|l| l.contains("\"type\":\"message\""))
+    .map(|l| serde_json::from_str(l).expect("message 记录应为合法 JSON"))
+    .collect();
+  assert_eq!(records.len(), 4);
+  assert!(
+    records[0]["parent_id"].is_null(),
+    "首批第一条挂根（无分支）"
+  );
+  for (prev, curr) in records.iter().zip(records.iter().skip(1)) {
+    assert_eq!(
+      curr["parent_id"].as_str(),
+      Some(prev["id"].as_str().expect("记录应有 id")),
+      "后续记录应续接上一条记录"
+    );
+  }
+
+  // 重启回放：恰好 4 条无重复、无诊断
   drop(harness);
   let replay = store.load("s1").await.unwrap();
-  assert_eq!(replay.messages.len(), 4, "闭合回合以 message 为权威");
+  assert_eq!(replay.messages.len(), 4);
   assert!(replay.diagnostics.is_empty());
   let (harness2, _p2) = build_harness(store.clone(), Vec::new());
   let replayed = harness2.session_messages("s1").await.unwrap();
   assert_eq!(replayed.len(), 4);
 }
 
-/// 中断恢复：回合内已写 partial、尚未落盘 message 即
-/// 「进程死亡」→ 重启以快照恢复，并记 `InterruptedRunRecovered` 诊断。
+/// 中断恢复：逐轮落盘的批次已在盘上、末轮增量与 run_end 未写即
+/// 「进程死亡」→ 重启回放恢复已落盘的前几轮产出。
 ///
-/// 场景：跑一回合触发 partial 后，手工删除文件中的 message 与 run_end
-/// 行（模拟进程在快照后、回合收尾前死亡）→ 重建回放恢复快照消息。
+/// 场景：跑一回合（第二轮轮首已逐轮落盘前 3 条产出）后，手工删除文件
+/// 中末轮 message 与 run_end 行（模拟进程在逐轮批次后、回合收尾前
+/// 死亡）→ 重建回放恢复逐轮批次的消息，无需 partial 快照。
 #[tokio::test]
-async fn interrupted_run_partial_recovers_on_restart() {
-  let dir = test_dir("interrupted_run_partial_recovers_on_restart");
+async fn interrupted_run_keeps_turn_persisted_messages() {
+  let dir = test_dir("interrupted_run_keeps_turn_persisted_messages");
   let config = HarnessConfig::new(dir.clone());
   let store = Arc::new(JsonlSessionStore::new(config.sessions_dir()));
 
@@ -507,15 +538,22 @@ async fn interrupted_run_partial_recovers_on_restart() {
   );
   harness.prompt("s1", "analyze").await.unwrap();
 
-  // 模拟中断：仅保留 meta 与 partial 行（快照含截至当时的 3 条产出：
-  // user + 助手(tool_use) + 工具结果；快照点之后的最终助手丢失，
-  // 属 checkpoint 兜底的已知边界）
-  let file = config.sessions_dir().join("s1.jsonl");
+  // 模拟中断：仅保留 meta 与前 3 条 message 行（逐轮批次的产出：
+  // user + 助手(tool_use) + 工具结果）；末轮助手与闭合标记被删，
+  // 对应「逐轮批次落盘后、收尾增量前崩溃」的窗口
+  let file = JsonlSessionStore::new(config.sessions_dir())
+    .session_file_path("s1")
+    .unwrap();
   let content = std::fs::read_to_string(&file).unwrap();
+  let message_lines: Vec<&str> = content
+    .lines()
+    .filter(|l| l.contains("\"type\":\"message\""))
+    .collect();
+  assert_eq!(message_lines.len(), 4);
   let survived: String = content
     .lines()
     .filter(|l| {
-      !l.contains("\"type\":\"message\"") && !l.contains("\"type\":\"run_end\"")
+      l.contains("\"type\":\"meta\"") || message_lines[..3].contains(l)
     })
     .map(|l| format!("{l}\n"))
     .collect();
@@ -524,14 +562,11 @@ async fn interrupted_run_partial_recovers_on_restart() {
   drop(harness);
   let (harness2, _p2) = build_harness(store.clone(), Vec::new());
   let replayed = harness2.session_messages("s1").await.unwrap();
-  assert_eq!(replayed.len(), 3, "中断回合应以兜底快照恢复快照点前的产出");
+  assert_eq!(replayed.len(), 3, "中断回合应保留逐轮落盘批次内的产出");
   let replay = store.load("s1").await.unwrap();
   assert!(
-    replay
-      .diagnostics
-      .iter()
-      .any(|d| d.code == ReplayDiagnosticCode::InterruptedRunRecovered),
-    "恢复应留痕诊断"
+    replay.diagnostics.is_empty(),
+    "message 记录为权威，无需恢复诊断"
   );
 }
 
@@ -858,7 +893,9 @@ async fn rollback_noop_skips_summary() {
     build_harness(store.clone(), vec![stop_step("first-answer")]);
   harness.prompt("s1", "u1").await.unwrap();
   let nodes = harness.session_nodes("s1").await.unwrap();
-  let file = config.sessions_dir().join("s1.jsonl");
+  let file = JsonlSessionStore::new(config.sessions_dir())
+    .session_file_path("s1")
+    .unwrap();
   let before = std::fs::read_to_string(&file).unwrap();
 
   // 回滚到祖先（u1 节点）：当前叶是其延伸，无被放弃的分支
@@ -1027,4 +1064,128 @@ async fn summary_message_becomes_active_leaf() {
       .contains("after-rollback"),
     "回合助手回复落在新视图上"
   );
+}
+
+/// 子代理会话：预算共享、meta 落盘与按 kind 过滤。
+///
+/// 场景：父会话建账本 → `get_or_create_with_usage` 派生子会话 →
+/// 子会话共享父账本实例、首行 meta 写 `kind=subagent` / `parent_session_key`
+/// → 冷启动回放恢复 kind → `list_sessions` 只返回用户会话（自定义含
+/// `/sub/` 的用户键不被隐藏，按 kind 过滤而非子串匹配）。
+#[tokio::test]
+async fn subagent_session_shares_budget_and_filters_by_kind() {
+  let dir = test_dir("subagent_session_shares_budget_and_filters_by_kind");
+  let store = Arc::new(JsonlSessionStore::new(dir));
+  let provider = Arc::new(PersistentSessionProvider::new(Arc::clone(&store)));
+
+  // 父会话（用户）与一个用户自定义含 /sub/ 的键：物化即写首行 meta
+  // （created_at 为会话创建时刻），磁盘文件因此存在
+  let parent = provider.get_or_create("parent").await.unwrap();
+  let custom = provider.get_or_create("user/sub/note").await.unwrap();
+  assert_eq!(custom.kind(), SessionKind::User);
+
+  // 派生子会话：注入父账本
+  let usage = parent.usage();
+  let child = provider
+    .get_or_create_with_usage(
+      "parent/sub/run_1/call_1",
+      Arc::clone(&usage),
+      SessionKind::Subagent,
+      Some("parent".to_string()),
+    )
+    .await
+    .unwrap();
+
+  // 预算共享与内存标记
+  assert!(Arc::ptr_eq(&child.usage(), &usage), "子会话应共享父账本");
+  assert_eq!(child.kind(), SessionKind::Subagent);
+  assert_eq!(child.parent_session_key().as_deref(), Some("parent"));
+
+  // meta 落盘（子会话尚未 append，ensure_meta 已写首行）
+  let meta = store
+    .session_meta("parent/sub/run_1/call_1")
+    .await
+    .unwrap()
+    .expect("ensure_meta 应已写首行");
+  assert_eq!(meta.kind, SessionKind::Subagent);
+  assert_eq!(meta.parent_session_key.as_deref(), Some("parent"));
+  assert_eq!(meta.key, "parent/sub/run_1/call_1");
+
+  // 冷启动回放恢复 kind（新 provider，内存为空）
+  drop(child);
+  drop(parent);
+  drop(custom);
+  let provider2 = PersistentSessionProvider::new(Arc::clone(&store));
+  let replayed = provider2
+    .get_or_create("parent/sub/run_1/call_1")
+    .await
+    .unwrap();
+  assert_eq!(replayed.kind(), SessionKind::Subagent);
+  assert_eq!(replayed.parent_session_key().as_deref(), Some("parent"));
+
+  // list_sessions 只返回用户会话：子会话被隐藏、自定义 /sub/ 键保留
+  let (harness, _p) = build_harness(Arc::clone(&store), Vec::new());
+  let mut keys = harness.list_sessions().await;
+  keys.sort();
+  assert_eq!(
+    keys,
+    vec!["parent".to_string(), "user/sub/note".to_string()],
+    "子会话不出现在用户会话列表，自定义 /sub/ 键保留"
+  );
+}
+
+/// `prompt_messages_with_attribution`：调用方归因进落盘记录。
+///
+/// 场景：子会话已物化（get_or_create_with_usage 先建会话与 subagent
+/// meta）→ 带 attribution 跑回合 → 落盘记录携带调用方 run_id，子会话
+/// meta 的 kind 不被覆盖成 User。
+#[tokio::test]
+async fn prompt_with_attribution_persists_under_caller_run_id() {
+  let dir = test_dir("prompt_with_attribution_persists_under_caller_run_id");
+  let store = Arc::new(JsonlSessionStore::new(dir));
+  let (harness, provider) =
+    build_harness(store.clone(), vec![stop_step("sub reply")]);
+
+  // 先物化子会话与 subagent meta（runner 前置条件）
+  let usage = Arc::new(ra_agent::usage::UsageLedger::new());
+  provider
+    .get_or_create_with_usage(
+      "p/sub/run_1/call_1",
+      usage,
+      SessionKind::Subagent,
+      Some("p".to_string()),
+    )
+    .await
+    .unwrap();
+
+  // 带归因跑子回合
+  let mut attribution = RunAttribution::new();
+  attribution.session_key = Some("p/sub/run_1/call_1".to_string());
+  let messages = harness
+    .prompt_messages_with_attribution(
+      "p/sub/run_1/call_1",
+      vec![user_text_message("task")],
+      attribution,
+    )
+    .await
+    .unwrap();
+  assert_eq!(messages.len(), 2, "task + 助手回复");
+
+  // subagent meta 未被落盘路径覆盖成 User
+  let meta = store
+    .session_meta("p/sub/run_1/call_1")
+    .await
+    .unwrap()
+    .expect("meta 应存在");
+  assert_eq!(meta.kind, SessionKind::Subagent);
+
+  // 回放无重复
+  drop(harness);
+  let provider2 = PersistentSessionProvider::new(store);
+  let replayed = provider2
+    .get_or_create("p/sub/run_1/call_1")
+    .await
+    .unwrap()
+    .snapshot();
+  assert_eq!(replayed.len(), 2, "回放应还原 2 条消息，无重复");
 }

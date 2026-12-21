@@ -4,7 +4,10 @@
 //! 循环体只依赖 trait，具体实现见 `agent.rs`（门面）、`adapter.rs`
 //! （工具）、`session.rs`（会话表）、`emit.rs`（事件出口）。
 
-use std::{sync::Arc, time::Duration};
+use std::{
+  sync::{Arc, Once},
+  time::Duration,
+};
 
 use ra_core::{
   error::RiboResult,
@@ -17,7 +20,13 @@ use ra_tools::{
 };
 use tokio::sync::broadcast;
 
-use crate::{events::AgentEvent, session::Session, types::AgentContext};
+use crate::{
+  events::AgentEvent,
+  session::Session,
+  session_meta::{SessionKind, SessionMeta},
+  types::AgentContext,
+  usage::UsageLedger,
+};
 
 /// Agent 门面契约：提交消息、取消、活动状态与事件订阅。
 ///
@@ -95,6 +104,32 @@ pub trait SessionProvider: Send + Sync {
   /// 创建失败返回 `agent.session_create_failed`。
   async fn get_or_create(&self, key: &str) -> RiboResult<Arc<Session>>;
 
+  /// 取会话并注入预算账本与会话类别。
+  ///
+  /// `usage` 是父会话的账本，`kind` 与 `parent_session_key` 标记子会话。
+  /// 默认实现回退到 [`get_or_create`](Self::get_or_create) 并忽略三个新参数，
+  /// 仅保证编译；生产实现必须覆盖，否则预算共享与会话分类失效。
+  /// 首次回退时记一条告警，避免日志重复刷屏。
+  ///
+  /// # Errors
+  ///
+  /// 创建失败返回 `agent.session_create_failed`。
+  async fn get_or_create_with_usage(
+    &self,
+    key: &str,
+    _usage: Arc<UsageLedger>,
+    _kind: SessionKind,
+    _parent_session_key: Option<String>,
+  ) -> RiboResult<Arc<Session>> {
+    static WARNED: Once = Once::new();
+    WARNED.call_once(|| {
+      tracing::warn!(
+        "provider did not override get_or_create_with_usage; usage and kind are ignored"
+      );
+    });
+    self.get_or_create(key).await
+  }
+
   /// 取会话（不存在返回 `None`，调用方转 `agent.session_not_found`）。
   async fn get(&self, key: &str) -> Option<Arc<Session>>;
 
@@ -103,6 +138,22 @@ pub trait SessionProvider: Send + Sync {
 
   /// 列出现存会话键。
   async fn list(&self) -> Vec<String>;
+
+  /// 列出现存会话键及其元数据，元组的 key 与 `SessionMeta.key` 恒相等。
+  ///
+  /// 默认实现按内存会话键构造用户会话元数据，时间戳传 0 占位；
+  /// 落盘实现应覆盖本方法，从首行 meta 读取真实字段。
+  async fn list_with_meta(&self) -> Vec<(String, SessionMeta)> {
+    self
+      .list()
+      .await
+      .into_iter()
+      .map(|key| {
+        let meta = SessionMeta::user(key.clone(), 0);
+        (key, meta)
+      })
+      .collect()
+  }
 
   /// 清理空闲超过 `idle_after` 的非活动会话，返回清理数。
   async fn cleanup_expired(&self, idle_after: Duration) -> usize;
@@ -119,17 +170,18 @@ pub trait AgentEmitter: Send + Sync {
   fn try_emit(&self, _event: AgentEvent) {}
 }
 
-/// 回合持久化边界：软阈值 checkpoint 的写盘出口。
+/// 回合逐轮落盘边界：轮次边界的写盘出口。
 ///
-/// 循环在轮次边界触发超阈值兜底快照（`type=partial`），但不感知存储形态；
-/// 生产实现为 `ra-harness` 的 `JsonlSessionStore` 适配层。`ra-agent`
-/// 只定义接口，保持「主循环对持久化无感知」的分层约束。
+/// 循环在轮次边界触发落盘（传入截至当前的**累计**回合产出），但不感知
+/// 存储形态与落盘进度；生产实现为 `ra-harness` 的 `JsonlSessionStore`
+/// 适配层，按运行链状态跳过已落盘前缀、只补增量并续接 parent 链。
+/// `ra-agent` 只定义接口，保持「主循环对持久化无感知」的分层约束。
 #[async_trait::async_trait]
 pub trait RunPersister: Send + Sync {
-  /// 写入截至当前回合产出的兜底快照（本回合全部 `new_messages`）。
+  /// 落盘截至当前回合的累计产出（实现方负责跳过已落盘前缀）。
   ///
-  /// 失败由循环侧告警并跳过（checkpoint 是尽力而为的兜底，回合收尾
-  /// 仍会全量落盘），实现方不应 panic。
+  /// 失败由循环侧告警并跳过（落盘是尽力而为的兜底，回合收尾仍会
+  /// 补齐剩余增量），实现方不应 panic。
   ///
   /// # Errors
   ///
@@ -209,7 +261,7 @@ mod tests {
   use ra_core::message::{Content, Message, TextContent, UserContent};
 
   use super::*;
-  use crate::session::Session;
+  use crate::session::{Session, SessionManager};
 
   /// 取 User 消息的文本载荷（断言辅助）。
   fn user_text(message: &Message) -> String {
@@ -287,6 +339,43 @@ mod tests {
 
     assert!(context.system_prompt.is_empty());
     assert!(context.messages.is_empty());
+  }
+
+  // 场景：SessionProvider 默认 list_with_meta 从内存会话合成元数据。
+  // 预期：元组 key 与 meta.key 一致，kind 为 User、created_at 为 0。
+  #[tokio::test]
+  async fn session_provider_default_list_with_meta_synthesizes_user_meta() {
+    let provider = SessionManager::new();
+    provider
+      .get_or_create("s1")
+      .await
+      .expect("内存会话创建不产生错误");
+
+    let entries = provider.list_with_meta().await;
+    assert_eq!(
+      entries,
+      vec![("s1".to_string(), SessionMeta::user("s1".to_string(), 0))]
+    );
+  }
+
+  // 场景：SessionProvider 默认 get_or_create_with_usage 回退到 get_or_create。
+  // 预期：返回目标会话，账本与会话类别参数被忽略，不产生错误。
+  #[tokio::test]
+  async fn session_provider_default_get_or_create_with_usage_falls_back() {
+    let provider = SessionManager::new();
+    let usage = Arc::new(UsageLedger::new());
+
+    let session = provider
+      .get_or_create_with_usage(
+        "s1",
+        usage,
+        SessionKind::Subagent,
+        Some("parent".to_string()),
+      )
+      .await
+      .expect("默认实现回退到内存创建");
+
+    assert_eq!(session.key, "s1");
   }
 
   // 场景：ContextProvider 的对象安全性（Arc<dyn _> 跨任务共享）。

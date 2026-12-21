@@ -1,0 +1,32 @@
+info:
+  name: 回传一次审批决策
+  type: http
+  seq: 13
+
+http:
+  method: POST
+  url: "{{base_url}}/sessions/{{session_key}}/approvals/{{request_id}}"
+  body:
+    type: json
+    data: |-
+      {
+        "action": "approve",
+        "note": "",
+        "args": null,
+        "grant": {
+          "kind": "oneshot",
+          "tool": "write",
+          "note": "仅本次允许",
+          "secs": null
+        }
+      }
+  auth:
+    type: bearer
+    token: "{{token}}"
+
+settings:
+  encodeUrl: true
+  timeout: 0
+  followRedirects: true
+  maxRedirects: 5
+  forwardAuthorizationHeader: false

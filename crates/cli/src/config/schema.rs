@@ -423,11 +423,12 @@ pub struct SessionSchema {
   /// 超限返回 `agent.max_iterations`；已产出消息保留在转录供续跑。
   /// 默认 150，与 `LoopConfig::DEFAULT_MAX_ITERATIONS` 对齐。
   pub max_iterations: usize,
-  /// checkpoint 兜底写盘的未落盘字节阈值；0 表示禁用该维度。
-  /// 默认与 `CheckpointPolicy::DEFAULT_MAX_BYTES` 对齐，避免两处常量漂移。
+  /// 逐轮落盘的未落盘字节阈值；0 表示禁用该维度。
+  /// 默认与 `CheckpointPolicy::DEFAULT_MAX_BYTES` 对齐（关闭字节触发），
+  /// 避免两处常量漂移。
   pub checkpoint_max_bytes: usize,
-  /// checkpoint 兜底写盘的轮次阈值；0 表示禁用该维度。
-  /// 默认与 `CheckpointPolicy::DEFAULT_MAX_TURNS` 对齐。
+  /// 逐轮落盘的轮次阈值；0 表示禁用该维度。
+  /// 默认与 `CheckpointPolicy::DEFAULT_MAX_TURNS` 对齐（每轮落盘）。
   pub checkpoint_max_turns: usize,
   /// 回合前的显式规划开关；默认 `false`。
   /// 开启后每个回合先按固定 schema 产出结构化计划再进工具循环，

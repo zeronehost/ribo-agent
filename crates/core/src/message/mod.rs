@@ -96,6 +96,18 @@ impl From<ToolResultMessage> for Message {
 }
 
 impl Message {
+  /// 返回本条消息自身的时间戳（Unix 毫秒）。
+  ///
+  /// 三类消息的时间戳字段位置不同，本方法统一取值，供持久化层
+  /// 在不匹配具体变体的情况下逐条取消息产生时刻。
+  pub fn timestamp(&self) -> i64 {
+    match self {
+      Message::User(user) => user.timestamp,
+      Message::Assistant(assistant) => assistant.timestamp,
+      Message::ToolResult(result) => result.timestamp,
+    }
+  }
+
   /// 返回本条的上下文可见性；`None` 表示缺省的「对模型可见」。
   ///
   /// 三类消息的可见性字段位置不同，本方法统一取值，供上下文装配层

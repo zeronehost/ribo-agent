@@ -115,6 +115,16 @@ impl BaseAgent {
     self
   }
 
+  /// 注入共享的会话事件中心（builder 风格，消费并返回自身）。
+  ///
+  /// 子代理门面与本门面共享同一 `SessionEventHub`：按会话 key 分频道，
+  /// 子会话事件进子 key 频道，订阅方用子 key 即可收到，父会话频道
+  /// 不受影响。未调用时门面自建独立中心（既有行为不变）。
+  pub fn with_session_event_hub(mut self, hub: SessionEventHub) -> Self {
+    self.session_events = hub;
+    self
+  }
+
   /// 订阅指定会话的事件流（broadcast 扇出，多订阅方各自持副本）。
   ///
   /// 与全局 [`subscribe`](Self::subscribe) 的区别：只投递该会话键的事件，

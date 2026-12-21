@@ -1,0 +1,24 @@
+info:
+  name: 回滚到节点 id 或命名快照
+  type: http
+  seq: 10
+
+http:
+  method: POST
+  url: "{{base_url}}/sessions/{{session_key}}/rollback"
+  body:
+    type: json
+    data: |-
+      {
+        "target": "checkpoint-1"
+      }
+  auth:
+    type: bearer
+    token: "{{token}}"
+
+settings:
+  encodeUrl: true
+  timeout: 0
+  followRedirects: true
+  maxRedirects: 5
+  forwardAuthorizationHeader: false

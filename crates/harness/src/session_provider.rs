@@ -3,12 +3,17 @@
 //! 运行期读写全部命中内存（[`SessionManager`]）；仅 `get_or_create` 未命中时
 //! 做一次磁盘回放；删除 / 清理时联动删除 JSONL 文件与回放锁条目。
 
-use std::{collections::BTreeSet, sync::Arc, time::Duration};
+use std::{
+  collections::{BTreeMap, BTreeSet},
+  sync::Arc,
+  time::Duration,
+};
 
 use async_trait::async_trait;
 use dashmap::DashMap;
 use ra_agent::{
   session::{CompactionStats, Session, SessionManager},
+  session_meta::{SessionKind, SessionMeta},
   traits::SessionProvider,
 };
 use ra_core::{error::RiboResult, message::Message};
@@ -112,6 +117,46 @@ impl SessionProvider for PersistentSessionProvider {
     let session = self.inner.get_or_create(key).await?;
     session.append_messages(&replay.messages);
 
+    // 物化即落首行 meta：`created_at` 取会话创建时刻，而非首次消息
+    // 落盘时刻（此前用户会话的 meta 随首次 append 写入，created_at
+    // 被推迟到落盘点）。已有 meta 的会话（冷启动回放、子代理路径先
+    // 写的 kind 标记）幂等跳过，既有标记不被覆盖；写失败只告警——
+    // 转录落盘路径仍有 create_session 兜底，不因 meta 写入失败阻断
+    // 会话可用性。
+    let meta = SessionMeta {
+      key: key.to_string(),
+      kind: SessionKind::User,
+      parent_session_key: None,
+      created_at: session.created_at,
+    };
+    if let Err(err) = self.store.ensure_meta(key, &meta).await {
+      tracing::warn!(
+        session_key = %key,
+        error = %err.message(),
+        "session meta ensure failed at materialization; append path will retry"
+      );
+    } else {
+      tracing::info!(
+        session_key = %key,
+        created_at = session.created_at,
+        "session meta ensured at materialization"
+      );
+    }
+
+    // 按首行 meta 恢复会话类别（子代理标记跨重启保持；meta 读取失败
+    // 只告警，回放容忍——类别缺失按 User，不影响消息回放）
+    match self.store.session_meta(key).await {
+      Ok(Some(meta)) => session.set_kind(meta.kind, meta.parent_session_key),
+      Ok(None) => {}
+      Err(err) => {
+        tracing::warn!(
+          session_key = %key,
+          error = %err.message(),
+          "session meta read failed during replay; kind falls back to user"
+        );
+      }
+    }
+
     // 冷启动统计：回放完成后按当前转录估算压缩三态（不压缩）并写回会话，
     // 使首次对话前显示端也有上下文数值（此前恒为「—」）。
     if let Some(estimator) = &self.stats_estimator {
@@ -148,6 +193,51 @@ impl SessionProvider for PersistentSessionProvider {
     self.inner.get(key).await
   }
 
+  /// 取/建会话并注入共享账本与会话类别（子代理派生入口）。
+  ///
+  /// 磁盘路径先确保首行 meta 为指定形态（子会话 `kind = subagent` /
+  /// `parent_session_key`），再走 [`Self::get_or_create`] 冷启动回放
+  /// （meta 已存在则跳过创建，标记不被覆盖）；随后把父账本与类别注入
+  /// 内存会话，使子任务消耗计入父预算。内存命中直接返回既有会话
+  /// （幂等，不覆盖既有 kind / usage）。
+  ///
+  /// # Errors
+  ///
+  /// meta 写入或回放失败原样上抛（`agent.session_create_failed` /
+  /// `agent.session_hash_collision` / `agent.context_build_error`）。
+  async fn get_or_create_with_usage(
+    &self,
+    key: &str,
+    usage: Arc<ra_agent::usage::UsageLedger>,
+    kind: SessionKind,
+    parent_session_key: Option<String>,
+  ) -> RiboResult<Arc<Session>> {
+    // 内存命中直接返回：不覆盖既有会话的账本与类别
+    if let Some(session) = self.inner.get(key).await {
+      return Ok(session);
+    }
+    // 先落首行 meta（子会话标记），再回放——落盘路径发现 meta 已存在
+    // 才不会用默认 User 补写，subagent 标记不被覆盖
+    let meta = SessionMeta {
+      key: key.to_string(),
+      kind,
+      parent_session_key: parent_session_key.clone(),
+      created_at: ra_core::utils::time::now_ms(),
+    };
+    self.store.ensure_meta(key, &meta).await?;
+    let session = self.get_or_create(key).await?;
+    // 注入共享账本与类别（仅新建路径到达此处；回放会话按 meta 恢复
+    // 类别，账本仍需注入父实例）
+    session.set_usage(usage);
+    session.set_kind(kind, parent_session_key);
+    tracing::info!(
+      session_key = %key,
+      kind = ?kind,
+      "session ready with usage and kind"
+    );
+    Ok(session)
+  }
+
   /// 移除会话：内存 + 磁盘 + 回放锁联动；返回是否确有删除。
   async fn remove(&self, key: &str) -> bool {
     // 内存移除
@@ -172,14 +262,50 @@ impl SessionProvider for PersistentSessionProvider {
   }
 
   /// 列出现存会话键（内存 ∪ 磁盘，已排序）。
+  ///
+  /// 并集与元数据合成都在 [`list_with_meta`](Self::list_with_meta) 里做，
+  /// 这里只取 key，避免两套列举逻辑漂移。
   async fn list(&self) -> Vec<String> {
-    let mut keys: BTreeSet<String> =
-      self.inner.list().await.into_iter().collect();
-    match self.store.list_keys().await {
-      Ok(disk) => keys.extend(disk),
+    self
+      .list_with_meta()
+      .await
+      .into_iter()
+      .map(|(key, _)| key)
+      .collect()
+  }
+
+  /// 列出现存会话键及元数据，元组 key 与 `SessionMeta.key` 恒相等。
+  ///
+  /// 磁盘 key 读首行 meta；内存有、磁盘无的 key（刚创建尚未落盘）
+  /// 读内存会话的真实类别（子代理会话 kind 为 Subagent），落盘时间
+  /// 传 0 占位。
+  async fn list_with_meta(&self) -> Vec<(String, SessionMeta)> {
+    let mut entries: BTreeMap<String, SessionMeta> = BTreeMap::new();
+
+    match self.store.list_session_files().await {
+      Ok(files) => {
+        for file in files {
+          entries.insert(file.key.clone(), file.meta);
+        }
+      }
       Err(err) => tracing::warn!(error = %err, "list session files failed"),
     }
-    keys.into_iter().collect()
+
+    for key in self.inner.list().await {
+      // 内存有、磁盘无的 key：读内存真实类别（子代理标记即时可见，
+      // 不必等首次落盘）；磁盘已有记录的 key 不覆盖（以首行 meta 为准）
+      let Some(session) = self.inner.get(&key).await else {
+        continue;
+      };
+      entries.entry(key.clone()).or_insert_with(|| SessionMeta {
+        key,
+        kind: session.kind(),
+        parent_session_key: session.parent_session_key(),
+        created_at: 0,
+      });
+    }
+
+    entries.into_iter().collect()
   }
 
   /// 清理空闲超过 `idle_after` 的非活动会话，并联动删除磁盘文件。
@@ -199,6 +325,13 @@ impl SessionProvider for PersistentSessionProvider {
       let after: BTreeSet<String> =
         self.inner.list().await.into_iter().collect();
       for key in before.difference(&after) {
+        // 删除前在冷启动锁内复查内存：另一线程可能刚 get_or_create 重建了会话
+        let lock = self.init_lock(key);
+        let _guard = lock.lock().await;
+        if self.inner.get(key).await.is_some() {
+          tracing::info!(session_key = %key, "skip cleanup: session recreated");
+          continue;
+        }
         if let Err(err) = self.store.delete(key).await {
           tracing::warn!(
             session_key = %key,
@@ -217,7 +350,7 @@ impl SessionProvider for PersistentSessionProvider {
 mod tests {
   use std::{sync::Arc, time::Duration};
 
-  use ra_agent::traits::SessionProvider;
+  use ra_agent::{session_meta::SessionKind, traits::SessionProvider};
   use ra_core::message::{
     AssistantMessage, Content, Message, TextContent, UserContent,
   };
@@ -358,6 +491,75 @@ mod tests {
     assert!(store.exists("disk-only").await);
   }
 
+  // 场景：list_with_meta 合并磁盘与内存。物化即写 meta 后，get_or_create
+  // 过的键都会落盘；内存独有键仅在 meta 写失败等边缘场景出现。
+  // 预期：磁盘 key 的 meta 来自首行（created_at 为物化时刻），
+  // 元组 key 与 meta.key 一致；list() 只取 key。
+  #[tokio::test]
+  async fn list_with_meta_merges_disk_and_memory_keys() {
+    let dir =
+      crate::test_util::test_dir("list_with_meta_merges_disk_and_memory_keys");
+    let store = Arc::new(JsonlSessionStore::new(dir));
+    store
+      .append("disk-only", "r-test", &[user_msg("d")])
+      .await
+      .unwrap();
+
+    let provider = PersistentSessionProvider::new(store);
+    provider.get_or_create("memory-only").await.unwrap();
+
+    let entries = provider.list_with_meta().await;
+    assert_eq!(entries.len(), 2);
+    let by_key: BTreeMap<String, SessionMeta> = entries.into_iter().collect();
+    assert_eq!(by_key["disk-only"].key, "disk-only");
+    assert_eq!(by_key["disk-only"].kind, SessionKind::User);
+    // 物化即写 meta：created_at 为会话创建时刻，不再是 0 占位
+    let memory_only = &by_key["memory-only"];
+    assert_eq!(memory_only.key, "memory-only");
+    assert_eq!(memory_only.kind, SessionKind::User);
+    assert!(memory_only.created_at > 0, "created_at 应为物化时刻");
+    assert_eq!(
+      provider.list().await,
+      vec!["disk-only".to_string(), "memory-only".to_string()]
+    );
+  }
+
+  // 场景：cleanup 删除前复查内存，另一线程刚重建的会话不被删。
+  // 预期：清理进入差集删除时阻塞在 init_lock；锁内重建内存会话后，
+  // 清理复查发现会话已存在，跳过删除。
+  #[tokio::test]
+  async fn cleanup_does_not_delete_recreated_session() {
+    let dir =
+      crate::test_util::test_dir("cleanup_does_not_delete_recreated_session");
+    let store = Arc::new(JsonlSessionStore::new(dir));
+    store
+      .append("s1", "r-test", &[user_msg("hi")])
+      .await
+      .unwrap();
+
+    let provider = Arc::new(PersistentSessionProvider::new(store.clone()));
+    provider.get_or_create("s1").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(10)).await;
+
+    // 占住 s1 的冷启动锁，让清理在删除前的复查处阻塞
+    let lock = provider.init_lock("s1");
+    let guard = lock.lock().await;
+    let cleanup_provider = provider.clone();
+    let handle = tokio::spawn(async move {
+      cleanup_provider
+        .cleanup_expired(Duration::from_millis(1))
+        .await
+    });
+
+    // 等清理进入差集删除，再在锁外重建内存会话
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    provider.inner.get_or_create("s1").await.unwrap();
+    drop(guard);
+
+    assert_eq!(handle.await.unwrap(), 1);
+    assert!(store.exists("s1").await, "刚重建的会话文件不应被清理删除");
+  }
+
   /// 补充：get 纯读语义，新 Provider 对磁盘已有文件返回 None。
   #[tokio::test]
   async fn get_does_not_replay() {
@@ -371,6 +573,37 @@ mod tests {
     let provider = PersistentSessionProvider::new(store);
     // get 不触发回放，内存未命中 → None
     assert!(provider.get("s1").await.is_none());
+  }
+
+  // 场景：物化即写首行 meta，created_at 取会话创建时刻。
+  // 预期：get_or_create 后磁盘 meta 已存在且 created_at 与内存会话
+  // created_at 相等；首次消息落盘（晚于物化）不改变该值——created_at
+  // 不再被推迟到落盘时刻。
+  #[tokio::test]
+  async fn meta_written_at_materialization_with_session_created_at() {
+    let dir = crate::test_util::test_dir(
+      "meta_written_at_materialization_with_session_created_at",
+    );
+    let store = Arc::new(JsonlSessionStore::new(dir));
+    let provider = PersistentSessionProvider::new(store.clone());
+
+    let session = provider.get_or_create("s1").await.unwrap();
+    let created_at = session.created_at;
+
+    let meta = store
+      .session_meta("s1")
+      .await
+      .unwrap()
+      .expect("物化即应写首行 meta");
+    assert_eq!(meta.created_at, created_at, "created_at 应为会话创建时刻");
+
+    // 首次消息落盘：meta 幂等跳过，created_at 不被推迟
+    store
+      .append("s1", "r-test", &[user_msg("hi")])
+      .await
+      .unwrap();
+    let meta = store.session_meta("s1").await.unwrap().unwrap();
+    assert_eq!(meta.created_at, created_at);
   }
 
   /// 绑定统计估算器 → 冷启动回放后写入压缩三态统计

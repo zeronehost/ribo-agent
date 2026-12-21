@@ -346,7 +346,7 @@ async fn run_loop(
   let mut turns: usize = 0;
   let mut tracker = TurnTracker::new(turns);
 
-  // 软阈值 checkpoint 统计：自上次快照以来的
+  // 逐轮落盘统计：自上次落盘以来的
   // 轮次与未落盘差量字节（含 JSON 序列化开销的近似）。轮首触发后清零。
   let mut checkpoint_turns = 0usize;
   let mut checkpoint_bytes = 0usize;
@@ -355,17 +355,17 @@ async fn run_loop(
   // 内层条件：仍有工具调用待续（模型继续请求工具）或尚有排队注入
   'outer: loop {
     while has_more_tool_calls || !pending.is_empty() {
-      // 软阈值 checkpoint 兜底：触发点位于上一轮 CheckingCancellation
+      // 逐轮落盘：触发点位于上一轮 CheckingCancellation
       // 判定续跑之后、本轮 BuildingRequest 之前——写盘的几毫秒 IO 与
-      // 「准备下一轮」的阶段语义一致。快照写「截至当前的全部回合产出」，
-      // 回放侧以
-      // message 记录为权威、仅在回合中断无任何 message 记录时以
-      // partial 恢复，因此多次快照不会造成重复。checkpoint 是尽力
-      // 而为的兜底（回合收尾仍全量落盘），写失败仅告警并放弃本次
-      // 兜底，不中断回合。
+      // 「准备下一轮」的阶段语义一致。每次写入传「截至当前的全部回合
+      // 产出」，实现方按运行链状态跳过已落盘前缀、只补增量并续接
+      // parent 链，因此多次触发不会造成重复。落盘是尽力而为的兜底
+      // （回合收尾仍补齐剩余增量），写失败仅告警并放弃本次增量，
+      // 不中断回合。
       if let Some(sink) = &config.checkpoint {
         let threshold_reached = checkpoint_turns >= sink.policy.max_turns
-          || checkpoint_bytes >= sink.policy.max_bytes;
+          || (sink.policy.max_bytes > 0
+            && checkpoint_bytes >= sink.policy.max_bytes);
         if threshold_reached && !new_messages.is_empty() {
           match sink
             .persister
@@ -396,8 +396,8 @@ async fn run_loop(
               );
             }
           }
-          // 成败都清零：成功进入下一统计窗；失败放弃本次兜底
-          //（避免磁盘异常时每轮重试刷日志，收尾全量落盘仍兜底）
+          // 成败都清零：成功进入下一统计窗；失败放弃本次增量
+          //（避免磁盘异常时每轮重试刷日志，回合收尾仍补齐增量）
           checkpoint_turns = 0;
           checkpoint_bytes = 0;
         }
@@ -1376,7 +1376,7 @@ mod tests {
   };
   use ra_tools::manager::ToolManager;
 
-  /// checkpoint 桩：记录 persist_partial 调用（run_id + 快照条数），
+  /// checkpoint 桩：记录 persist_partial 调用（run_id + 传入条数），
   /// 可注入失败以覆盖写盘异常分支。
   #[derive(Default)]
   struct RecordingPersister {
@@ -3059,10 +3059,11 @@ mod tests {
     assert!(matches!(events.last(), Some(AgentEvent::AgentEnd { .. })));
   }
 
-  // 场景：软阈值 checkpoint——字节阈值触发。
+  // 场景：逐轮落盘——字节阈值触发。
   // 预期：第一轮产出超过 1 字节 → 第二轮轮首触发一次 persist_partial，
-  // 快照为「截至当时的全部回合产出」且 run_id 归属本回合；触发后计数
-  // 清零，本回合不再重复触发；回合最终正常收敛。
+  // 传入「截至当时的全部回合产出」（实现方按运行链进度跳过已落盘前缀）
+  // 且 run_id 归属本回合；触发后计数清零，本回合不再重复触发；回合最终
+  // 正常收敛。
   #[tokio::test]
   async fn checkpoint_partial_triggered_by_byte_threshold() {
     let persister = Arc::new(RecordingPersister::default());
@@ -3094,11 +3095,11 @@ mod tests {
     assert_eq!(calls[0].run_id, run.config.attribution.run_id);
     assert_eq!(
       calls[0].message_count, 3,
-      "快照应含截至当时的全部产出：输入 + 助手 + 工具结果"
+      "应传入截至当时的全部产出：输入 + 助手 + 工具结果"
     );
   }
 
-  // 场景：软阈值 checkpoint——轮次阈值触发。
+  // 场景：逐轮落盘——轮次阈值触发。
   // 预期：max_turns=1 时第二轮轮首触发一次；回合完成。
   #[tokio::test]
   async fn checkpoint_partial_triggered_by_turn_threshold() {
@@ -3125,7 +3126,7 @@ mod tests {
     assert_eq!(persister.snapshot().len(), 1);
   }
 
-  // 场景：checkpoint 写盘失败仅告警，不中断回合（尽力而为兜底）。
+  // 场景：逐轮落盘写盘失败仅告警，不中断回合（尽力而为兜底）。
   // 预期：persister 返回 Err 时回合仍 Completed，产出完整；触发后
   // 计数清零，不因失败每轮重试。
   #[tokio::test]

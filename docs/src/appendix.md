@@ -82,8 +82,8 @@ incremental_rebuild_every = 8  # 默认 8，每 N 次增量强制全量重建（
 [session]
 default_key = "default"        # 默认 "default"，REPL 启动会话键（/sessions <名称> 切换）
 max_iterations = 150           # 默认 150；单回合最大迭代轮数，超限返回 agent.max_iterations
-checkpoint_max_bytes = 10485760 # 默认 10 MB；未落盘字节阈值，0 禁用该维度
-checkpoint_max_turns = 50      # 默认 50；自上次快照以来的轮次阈值，0 禁用该维度
+checkpoint_max_bytes = 0       # 默认 0（关闭）；逐轮落盘的未落盘字节阈值，0 禁用该维度
+checkpoint_max_turns = 1       # 默认 1（每轮落盘）；自上次落盘以来的轮次阈值，0 禁用该维度
 
 # ── tools 层 ────────────────────────────────────────────────
 # fs 沙箱 = harness.root（v3：无独立 fs_root 配置；项目外数据走挂载点）。
@@ -264,7 +264,7 @@ note = "reviewed by reading plugins/*.wasm"
 
 | 产物 | 位置 | 说明 |
 | :--- | :--- | :--- |
-| 会话存储 | `<root>/.ribo/sessions/*.jsonl` | JSONL 会话流，程序自动读写 |
+| 会话存储 | `<root>/.ribo/sessions/{hash前2}/{hash}.jsonl` | JSONL 会话流，程序自动读写；文件名取会话键的 blake3 哈希，原始键在首行 meta |
 | 日志 | `<root>/.ribo/logs/cli.log.<日期>`（或全局域 logs/） | 按日滚动，非阻塞写入线程持有 |
 
 ## 相关章节

@@ -130,26 +130,26 @@ impl core::fmt::Debug for RunAttribution {
   }
 }
 
-/// 软阈值 checkpoint 触发策略。
+/// 逐轮落盘的触发策略。
 ///
-/// 阈值二选一满足即触发：未落盘差量的累计字节量（含 JSON 序列化开销
-/// 的近似）或自上次快照以来的轮次。触发点位于轮次边界（上一轮
-/// `CheckingCancellation` 判定续跑之后、本轮 `BuildingRequest` 之前）。
+/// 触发点位于轮次边界（上一轮 `CheckingCancellation` 判定续跑之后、
+/// 本轮 `BuildingRequest` 之前），把截至当前的回合产出增量落盘；
+/// 最后一轮的产出由门面在回合收尾补齐。两个阈值二选一满足即触发。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckpointPolicy {
-  /// 未落盘差量累计字节阈值（超限触发兜底快照）。
+  /// 未落盘差量累计字节阈值（`0` = 关闭字节触发，仅按轮次触发）。
   pub max_bytes: usize,
-  /// 自上次快照以来的轮次阈值。
+  /// 自上次落盘以来的轮次阈值（`1` = 每轮落盘，崩溃最多丢当前一轮）。
   pub max_turns: usize,
 }
 
 impl CheckpointPolicy {
-  /// 默认策略：10 MB 或 50 轮（经验值）。
+  /// 默认字节阈值：关闭字节触发。
   ///
   /// 可由配置 `[session]` 段覆盖（经装配层注入 [`BaseAgent`](crate::agent::BaseAgent)）。
-  pub const DEFAULT_MAX_BYTES: usize = 10 * 1024 * 1024;
-  /// 默认轮次阈值（50 轮，经验值）。
-  pub const DEFAULT_MAX_TURNS: usize = 50;
+  pub const DEFAULT_MAX_BYTES: usize = 0;
+  /// 默认轮次阈值：每轮落盘。
+  pub const DEFAULT_MAX_TURNS: usize = 1;
 }
 
 impl Default for CheckpointPolicy {
@@ -161,10 +161,10 @@ impl Default for CheckpointPolicy {
   }
 }
 
-/// checkpoint 触发边界：策略 + 写盘实现。
+/// 逐轮落盘的触发边界：策略 + 写盘实现。
 ///
 /// 经 [`LoopConfig::with_checkpoint`] 注入循环；`LoopConfig.checkpoint`
-/// 为 `None` 时软阈值兜底关闭（默认），回合仍由门面在收尾全量落盘。
+/// 为 `None` 时关闭逐轮落盘（默认），回合仍由门面在收尾全量落盘。
 #[derive(Clone)]
 pub struct CheckpointSink {
   /// 触发策略。
@@ -202,7 +202,7 @@ pub struct LoopConfig {
   /// `for_session` 生成默认值；上层门面用 [`LoopConfig::with_attribution`]
   /// 覆盖为自己生成的实例，使日志、落盘记录与调用方共享同一 `run_id`。
   pub attribution: RunAttribution,
-  /// 软阈值 checkpoint 兜底；`None` = 关闭（默认）。
+  /// 逐轮落盘兜底；`None` = 关闭（默认）。
   pub checkpoint: Option<CheckpointSink>,
   /// 预算限额；默认全 0 = 不限额，轮首检查会话累计。
   pub budget: BudgetConfig,
@@ -462,20 +462,21 @@ mod tests {
   }
 
   // 场景：CheckpointPolicy 默认值与 LoopConfig 默认关闭。
-  // 预期：默认 10MB / 50 轮；for_session 无 checkpoint；with_checkpoint 后启用。
+  // 预期：默认字节触发关闭（0）、每轮落盘（1）；for_session 无 checkpoint；
+  // with_checkpoint 后启用。
   #[test]
   fn checkpoint_policy_defaults_and_loop_config_wiring() {
     let policy = CheckpointPolicy::default();
     assert_eq!(policy.max_bytes, CheckpointPolicy::DEFAULT_MAX_BYTES);
-    assert_eq!(CheckpointPolicy::DEFAULT_MAX_BYTES, 10 * 1024 * 1024);
+    assert_eq!(CheckpointPolicy::DEFAULT_MAX_BYTES, 0);
     assert_eq!(policy.max_turns, CheckpointPolicy::DEFAULT_MAX_TURNS);
-    assert_eq!(CheckpointPolicy::DEFAULT_MAX_TURNS, 50);
+    assert_eq!(CheckpointPolicy::DEFAULT_MAX_TURNS, 1);
 
     let session = Session::new("s1");
     let config = LoopConfig::for_session(&session);
     assert!(
       config.checkpoint.is_none(),
-      "默认关闭软阈值兜底，保持回合级批量写主路径"
+      "默认关闭逐轮落盘，保持回合级批量写主路径"
     );
   }
 

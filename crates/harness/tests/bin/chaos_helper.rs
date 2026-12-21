@@ -14,7 +14,7 @@ use std::{
 };
 
 use ra_agent::traits::user_text_message;
-use ra_harness::{JsonlSessionStore, SessionKeyCodec};
+use ra_harness::JsonlSessionStore;
 use serde::Deserialize;
 
 #[derive(Debug, Deserialize)]
@@ -91,8 +91,11 @@ async fn main() {
       }
       Step::Torn { prefix } => {
         // 绕过 store API 直接追加半行：末行无 '\n' 且 JSON 不完整 → TornTail。
-        let encoded = SessionKeyCodec::encode(&spec.key).expect("encode key");
-        let path = spec.root.join(format!("{encoded}.jsonl"));
+        let store = JsonlSessionStore::new(spec.root.clone());
+        let path = store.session_file_path(&spec.key).expect("session path");
+        if let Some(parent) = path.parent() {
+          std::fs::create_dir_all(parent).expect("create session dir");
+        }
         let mut file = OpenOptions::new()
           .create(true)
           .append(true)
