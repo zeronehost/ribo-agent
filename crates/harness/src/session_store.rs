@@ -44,6 +44,22 @@ pub struct JsonlSessionStore {
   root: PathBuf,
   /// 逐键写锁：同键 append / delete 串行化。
   locks: DashMap<String, Arc<Mutex<()>>>,
+  /// 运行链状态：按 `(session_key, run_id)` 记录回合内的落盘进度，
+  /// 支撑逐轮增量追加时跳过已落盘前缀并续接 parent 链。
+  /// 条目在回合收尾（`end_run_chain`）回收；进程崩溃残留的条目
+  /// 随进程消失，且新回合 run_id 唯一，不会误命中。
+  run_chains: DashMap<(String, String), RunChainState>,
+}
+
+/// 一次回合内的增量落盘进度。
+#[derive(Debug, Clone)]
+struct RunChainState {
+  /// 本回合首批消息的挂接父节点（分支叶 id；`None` = 根链）。
+  base_parent: Option<String>,
+  /// 已写入的最后一条记录 id；`None` = 尚无记录。
+  last_id: Option<String>,
+  /// 已落盘的累计产出条数（按本回合 `new_messages` 前缀计）。
+  persisted: usize,
 }
 
 /// 列举到的会话文件及其首行元数据。
@@ -198,6 +214,7 @@ impl JsonlSessionStore {
     Self {
       root: root.into(),
       locks: DashMap::new(),
+      run_chains: DashMap::new(),
     }
   }
 
@@ -273,9 +290,135 @@ impl JsonlSessionStore {
 
     // hash 路径与逐键写锁（同键写入绝不并发）
     let hash = Self::session_hash(key)?;
-    let path = self.session_path_from_hash(&hash);
     let lock = self.write_lock(&hash);
     let _guard = lock.lock().await;
+
+    self
+      .append_message_batch_locked(key, &hash, run_id, parent_id, messages)
+      .await?;
+    Ok(())
+  }
+
+  /// 逐轮增量落盘：把本回合尚未落盘的产出追加进转录并续接 parent 链。
+  ///
+  /// `messages` 传「截至当前的累计回合产出」（与 `LoopReport.new_messages`
+  /// 同一口径）；实现按 [`begin_run_chain`](Self::begin_run_chain) 建立的
+  /// 运行链状态跳过已落盘前缀，只追加新增部分：首批挂到回合基点
+  /// （分支叶或根），后续批次续接上一条记录，落盘进度随之推进。多次
+  /// 调用幂等——重复传入已落盘前缀不产生重复记录。回合收尾由
+  /// [`end_run_chain`](Self::end_run_chain) 回收状态。
+  ///
+  /// 与 [`append_with_parent`](Self::append_with_parent) 共用逐键写锁与
+  /// 记录格式；每条记录 `ts` 取消息自身时间戳（产生时刻而非落盘时刻）。
+  ///
+  /// # Errors
+  ///
+  /// 同 [`append_with_parent`](Self::append_with_parent) 的错误语义。
+  pub async fn append_run_progress(
+    &self,
+    key: &str,
+    run_id: &str,
+    messages: &[Message],
+  ) -> RiboResult<()> {
+    // 读取进度快照；无条目视为全新回合（根链起步）
+    let state = self
+      .run_chains
+      .entry((key.to_string(), run_id.to_string()))
+      .or_insert_with(|| RunChainState {
+        base_parent: None,
+        last_id: None,
+        persisted: 0,
+      })
+      .clone();
+
+    // 跳过已落盘前缀：本回合产出只增不减，按条数前缀对齐
+    let skip = state.persisted.min(messages.len());
+    if skip >= messages.len() {
+      return Ok(());
+    }
+    let new_messages = &messages[skip..];
+    // 首批挂回合基点（分支叶或根）；已写过则续接上一条记录
+    let first_parent = state.last_id.clone().or(state.base_parent.clone());
+
+    // hash 路径与逐键写锁（同键写入绝不并发）
+    let hash = Self::session_hash(key)?;
+    let lock = self.write_lock(&hash);
+    let _guard = lock.lock().await;
+
+    let last_id = self
+      .append_message_batch_locked(
+        key,
+        &hash,
+        run_id,
+        first_parent.as_deref(),
+        new_messages,
+      )
+      .await?;
+
+    // 推进落盘进度。同 `(key, run_id)` 的写入按构造串行：循环逐轮触发、
+    // 门面收尾在循环返回之后，无需额外互斥
+    if let Some(mut st) = self
+      .run_chains
+      .get_mut(&(key.to_string(), run_id.to_string()))
+    {
+      st.persisted = skip + new_messages.len();
+      st.last_id = Some(last_id);
+    }
+    tracing::info!(
+      session_key = %key,
+      run_id = %run_id,
+      appended = new_messages.len(),
+      persisted = skip + new_messages.len(),
+      "run progress appended"
+    );
+    Ok(())
+  }
+
+  /// 登记回合的运行链状态：记录本回合首批消息的挂接基点。
+  ///
+  /// 在回合启动前调用——分支续写传目标叶节点 id，普通回合传 `None`；
+  /// 同 `(key, run_id)` 已有条目时保留原状（幂等）。
+  pub fn begin_run_chain(
+    &self,
+    key: &str,
+    run_id: &str,
+    base_parent: Option<&str>,
+  ) {
+    self
+      .run_chains
+      .entry((key.to_string(), run_id.to_string()))
+      .or_insert_with(|| RunChainState {
+        base_parent: base_parent.map(str::to_string),
+        last_id: None,
+        persisted: 0,
+      });
+  }
+
+  /// 回收回合的运行链状态（回合收尾调用，成败都回收）。
+  pub fn end_run_chain(&self, key: &str, run_id: &str) {
+    self
+      .run_chains
+      .remove(&(key.to_string(), run_id.to_string()));
+  }
+
+  /// 写入一批消息记录（调用方已持逐键写锁），返回最后一条记录 id。
+  ///
+  /// 首次写入前建立文件与首行 meta；每条记录的 `ts` 取消息自身时间戳，
+  /// 批内按 `first_parent` 链式衔接。非空批次才允许进入。
+  ///
+  /// # Errors
+  ///
+  /// 目录创建 / 序列化 / 写入失败 → `agent.session_create_failed`。
+  async fn append_message_batch_locked(
+    &self,
+    key: &str,
+    hash: &str,
+    run_id: &str,
+    first_parent: Option<&str>,
+    messages: &[Message],
+  ) -> RiboResult<String> {
+    debug_assert!(!messages.is_empty(), "空批次由调用方拦截，不产生 IO");
+    let path = self.session_path_from_hash(hash);
 
     // 首次写入前建立文件与首行 meta；当前已持写锁，create_session 内部不再拿锁
     self
@@ -295,9 +438,11 @@ impl JsonlSessionStore {
     // （write_all 内部可能多次 write）；并发 load 读到跨批次半行时由
     // load 的 CorruptLine 诊断兜底，重新 load 可自愈。
     let mut buffer = String::new();
-    let ts = now_ms();
-    let mut current_parent = parent_id.map(str::to_string);
+    let mut current_parent = first_parent.map(str::to_string);
     for message in messages {
+      // 记录 ts 取消息自身时间戳：批量落盘时保留每条消息的产生时刻，
+      // 而非统一取落盘时刻
+      let ts = message.timestamp();
       let id = next_record_id(ts);
       let record = WriteRecord {
         v: RECORD_VERSION,
@@ -331,11 +476,11 @@ impl JsonlSessionStore {
     tracing::info!(
       session_key = %key,
       run_id = %run_id,
-      parent_id = ?parent_id,
+      parent_id = ?first_parent,
       messages = messages.len(),
       "session transcript appended"
     );
-    Ok(())
+    Ok(current_parent.expect("非空批次至少写入一条记录"))
   }
 
   /// 追加一条摘要旁路记录。
@@ -1021,6 +1166,19 @@ impl JsonlSessionStore {
     Ok(files)
   }
 
+  /// 按会话键读取首行 meta（[`Self::read_meta`] 的按键便捷入口）。
+  ///
+  /// # Errors
+  ///
+  /// 空 key 或 meta 损坏 → `agent.session_create_failed`。
+  pub async fn session_meta(
+    &self,
+    key: &str,
+  ) -> RiboResult<Option<SessionMeta>> {
+    let path = self.session_path(key)?;
+    Self::read_meta(&path).await
+  }
+
   /// 读取会话文件首行 meta。
   ///
   /// `Ok(None)` 表示文件不存在或首行不是 meta；`Err` 表示首行是 meta
@@ -1098,6 +1256,26 @@ impl JsonlSessionStore {
       parent_session_key,
       created_at,
     }))
+  }
+
+  /// 确保会话首行 meta 为指定形态（子代理会话标记的落盘入口）。
+  ///
+  /// 持 `write_lock(hash)` 调 [`Self::create_session`]：目标不存在时
+  /// 写入 `meta`；已存在且首行 meta 的 key 一致时幂等成功（不覆盖，
+  /// 既有 kind 保持不变）；key 不一致报 hash 碰撞、meta 损坏报创建失败。
+  ///
+  /// # Errors
+  ///
+  /// 同 [`Self::create_session`] 的错误语义。
+  pub async fn ensure_meta(
+    &self,
+    key: &str,
+    meta: &SessionMeta,
+  ) -> RiboResult<()> {
+    let hash = Self::session_hash(key)?;
+    let lock = self.write_lock(&hash);
+    let _guard = lock.lock().await;
+    self.create_session(key, meta).await
   }
 
   /// 创建会话文件并写首行 meta。

@@ -170,17 +170,18 @@ pub trait AgentEmitter: Send + Sync {
   fn try_emit(&self, _event: AgentEvent) {}
 }
 
-/// 回合持久化边界：软阈值 checkpoint 的写盘出口。
+/// 回合逐轮落盘边界：轮次边界的写盘出口。
 ///
-/// 循环在轮次边界触发超阈值兜底快照（`type=partial`），但不感知存储形态；
-/// 生产实现为 `ra-harness` 的 `JsonlSessionStore` 适配层。`ra-agent`
-/// 只定义接口，保持「主循环对持久化无感知」的分层约束。
+/// 循环在轮次边界触发落盘（传入截至当前的**累计**回合产出），但不感知
+/// 存储形态与落盘进度；生产实现为 `ra-harness` 的 `JsonlSessionStore`
+/// 适配层，按运行链状态跳过已落盘前缀、只补增量并续接 parent 链。
+/// `ra-agent` 只定义接口，保持「主循环对持久化无感知」的分层约束。
 #[async_trait::async_trait]
 pub trait RunPersister: Send + Sync {
-  /// 写入截至当前回合产出的兜底快照（本回合全部 `new_messages`）。
+  /// 落盘截至当前回合的累计产出（实现方负责跳过已落盘前缀）。
   ///
-  /// 失败由循环侧告警并跳过（checkpoint 是尽力而为的兜底，回合收尾
-  /// 仍会全量落盘），实现方不应 panic。
+  /// 失败由循环侧告警并跳过（落盘是尽力而为的兜底，回合收尾仍会
+  /// 补齐剩余增量），实现方不应 panic。
   ///
   /// # Errors
   ///

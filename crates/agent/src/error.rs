@@ -181,6 +181,17 @@ pub fn tool_exec_error(message: impl Into<String>) -> RiboError {
   .with_context("reason", message)
 }
 
+/// 构造「子代理结构性失败」错误（Error：派生前提不满足或子回合执行失败）。
+///
+/// 仅覆盖结构性失败——子任务跑完循环但没干成不算失败（结果以
+/// `details.outcome = failed` 的工具成功结果回灌，由父模型自我修正）。
+pub fn subagent_error(reason: impl Into<String>) -> RiboError {
+  let reason = reason.into();
+  RiboError::new(DOMAIN, SUBAGENT_ERROR, format!("subagent failed: {reason}"))
+    .with_severity(Severity::Error)
+    .with_context("reason", reason)
+}
+
 #[cfg(test)]
 mod tests {
   use ra_core::error::Severity;

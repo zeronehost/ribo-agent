@@ -73,6 +73,35 @@ prefer minimal, verifiable changes and report what you did.";
 /// mock 模式的模型名（与 `ProviderSchema::default()` 对齐）。
 const MOCK_MODEL: &str = "mock-model";
 
+/// 子代理固定系统提示（完整 system prompt，不继承父会话设定）。
+const SUBAGENT_SYSTEM_PROMPT: &str = "\
+You are a focused sub-agent executing one delegated task in a terminal \
+workspace. The task description contains everything you need; you cannot \
+see the parent conversation. Use the available tools to complete the task, \
+then reply with a concise final answer.";
+
+/// 用 [`Harness`] 实现 [`SubagentRunner`](ra_agent::subagent::SubagentRunner)：
+/// 跑一个子回合并落盘（`prompt_messages_with_attribution`，parent_id 固定
+/// `None`——子会话是独立会话，不挂父消息树）。
+struct HarnessSubagentRunner {
+  harness: Arc<Harness>,
+}
+
+#[async_trait::async_trait]
+impl ra_agent::subagent::SubagentRunner for HarnessSubagentRunner {
+  async fn run(
+    &self,
+    session_key: &str,
+    messages: Vec<ra_core::message::Message>,
+    attribution: ra_agent::types::RunAttribution,
+  ) -> RiboResult<Vec<ra_core::message::Message>> {
+    self
+      .harness
+      .prompt_messages_with_attribution(session_key, messages, attribution)
+      .await
+  }
+}
+
 /// 装配期配置域：装配层自造错误的 `RiboError::domain`（错误码以
 /// `config.*` 集中管理；插件自身的 `plugin.plugin_*` 错误由
 /// ra-plugins 的错误域产生，不经此处）。
@@ -132,6 +161,10 @@ pub struct CliSession {
   /// 入口 spawn 后的分发器句柄（退出路径 `shutdown_event_dispatcher`
   /// 取消并回收 task）。
   pub event_dispatcher_handle: Option<DispatcherHandle>,
+  /// 子代理运行时（runner 强引用持有者；与本结构同生命周期）。drop
+  /// 时 runner 释放、子 Harness 随之释放，父工具表残留的 `Weak` 升级
+  /// 失败但工具已不再被调用。
+  pub subagent: Option<ra_agent::subagent::SubagentRuntime>,
 }
 
 /// 解析示例用模型 ID。
@@ -2120,13 +2153,14 @@ fn assemble_impl(
     model_max_tokens = budget.model_max_tokens,
     "budget limits configured"
   );
-  let mut agent = BaseAgent::new(deps, provider.clone())
+  let agent = BaseAgent::new(deps, provider.clone())
     .with_max_iterations(outcome.session.max_iterations)
-    .with_budget(budget)
+    .with_budget(budget.clone())
     .with_planning(outcome.session.planning)
     .with_webhook_egress(webhook_egress);
   // 审批通道：交互形态（REPL / TUI）装配桥、serve 模式装配 HTTP 路由，
   // 两者互斥；其余非交互形态不注入——Ask 维持 fail-closed 拒绝。
+  // 通道变量父子共用：子代理 agent 注入同一实例（审批决策统一出口）。
   let (approval_bridge, approval_rx) = if options.interactive_approval {
     let (bridge, rx) = crate::approval::ApprovalBridge::new();
     (bridge, Some(rx))
@@ -2154,26 +2188,28 @@ fn assemble_impl(
       }
       None => router,
     };
-    agent = agent
-      .with_approval(Arc::new(router.clone())
-        as Arc<dyn ra_tools::approval::ApprovalChannel>);
     Some(router)
   } else {
     None
   };
-  let agent = if options.interactive_approval {
-    // Global 域启用时接线即席授权落盘（批准 /approve-session 生效）
-    let bridge = match grants_handle.as_ref() {
-      Some(handle) => approval_bridge
-        .clone()
-        .with_grant_writer(Arc::clone(handle)),
-      None => approval_bridge.clone(),
+  let approval_channel: Option<Arc<dyn ra_tools::approval::ApprovalChannel>> =
+    if options.interactive_approval {
+      // Global 域启用时接线即席授权落盘（批准 /approve-session 生效）
+      let bridge = match grants_handle.as_ref() {
+        Some(handle) => approval_bridge
+          .clone()
+          .with_grant_writer(Arc::clone(handle)),
+        None => approval_bridge.clone(),
+      };
+      Some(Arc::new(bridge))
+    } else if let Some(router) = &http_approval {
+      Some(Arc::new(router.clone()))
+    } else {
+      None
     };
-    agent.with_approval(
-      Arc::new(bridge) as Arc<dyn ra_tools::approval::ApprovalChannel>
-    )
-  } else {
-    agent
+  let agent = match &approval_channel {
+    Some(channel) => agent.with_approval(Arc::clone(channel)),
+    None => agent,
   };
   // checkpoint 软阈值：0 表示该维度禁用（映射 usize::MAX），其余原样注入。
   let checkpoint_policy = checkpoint_policy_from(&outcome.session);
@@ -2184,9 +2220,9 @@ fn assemble_impl(
   );
   let mut harness = Harness::new_with_checkpoint_policy(
     agent,
-    provider,
-    store,
-    checkpoint_policy,
+    Arc::clone(&provider),
+    Arc::clone(&store),
+    checkpoint_policy.clone(),
   );
   // 会话关闭清理：session scope 授权随会话移除失效（裸键精确匹配；
   // HTTP 规范化键的残留为死记录——评估永不命中，启动清理兜底）
@@ -2239,6 +2275,65 @@ fn assemble_impl(
   harness = harness.with_reachable_models(reachable_models);
   let harness = Arc::new(harness);
   let events = harness.subscribe(); // 透传
+
+  // ===== 子代理装配（晚注册打破 SubagentTool → runner 的依赖环）=====
+  // 父 ToolManager 已在 Arc 共享下（register 是 &self + 内部同步），
+  // 子工具在首次 prompt 前注册完，模型不会看到半装配状态。
+  // 白名单取父工具全集（内置 + 插件 + 扩展），subagent 尚未注册、
+  // 天然不在内——嵌套派生在入口层不可达。
+  let subagent_names: Vec<String> = manager
+    .get_tool_schemas()
+    .into_iter()
+    .map(|schema| schema.name)
+    .collect();
+  let subagent_tools = Arc::new(ra_agent::adapter::FilteringToolProvider::new(
+    Arc::clone(&manager),
+    subagent_names,
+  ));
+  // 子 agent 独立 system prompt：passthrough 无压缩 / 技能 / 环境段，
+  // 不继承父的角色设定与记忆；任务要求走 task 消息。
+  let subagent_context: Arc<dyn ContextProvider> =
+    Arc::new(HarnessContext::passthrough(SUBAGENT_SYSTEM_PROMPT));
+  let subagent_deps = LoopDeps {
+    gateway: Arc::clone(&gateway),
+    model: mid(&outcome.provider.routing.default.model),
+    tools: subagent_tools,
+    context_provider: subagent_context,
+  };
+  let subagent_agent = BaseAgent::new(
+    subagent_deps,
+    Arc::clone(&provider) as Arc<dyn ra_agent::traits::SessionProvider>,
+  )
+  // planning 关闭：子任务边界由 task 消息给定，规划消息会进子转录
+  // 干扰结果提取
+  .with_max_iterations(outcome.session.max_iterations)
+  .with_budget(budget.clone());
+  let subagent_agent = match &approval_channel {
+    Some(channel) => subagent_agent.with_approval(Arc::clone(channel)),
+    None => subagent_agent,
+  }
+  // 共享父的会话事件中心：子循环事件进子 key 频道，父全局广播
+  // （BroadcastEmitter）保持独立，父流只看到 subagent 工具事件
+  .with_session_event_hub(harness.session_event_hub());
+  let subagent_harness = Arc::new(Harness::new_with_checkpoint_policy(
+    subagent_agent,
+    Arc::clone(&provider),
+    Arc::clone(&store),
+    checkpoint_policy,
+  ));
+  // runner 强引用由 runtime 持有，挂到 CliSession 顶层状态（同生命周期）
+  let subagent_runner = Arc::new(HarnessSubagentRunner {
+    harness: Arc::clone(&subagent_harness),
+  });
+  let subagent_runtime =
+    ra_agent::subagent::SubagentRuntime::new(subagent_runner);
+  let subagent_tool = ra_agent::subagent::SubagentTool::new(
+    subagent_runtime.downgrade(),
+    Arc::clone(&provider) as Arc<dyn ra_agent::traits::SessionProvider>,
+  );
+  manager
+    .register(Arc::new(subagent_tool) as Arc<dyn ra_tools::traits::AgentTool>)?;
+  tracing::info!("subagent runtime assembled and registered");
 
   // 高危工具兜底留痕：观察事件源，无钩子注册也留痕。
   // 高危名单 = fs.write / fs.edit，与钩子审计通道互为补充，不共用过滤。
@@ -2307,6 +2402,7 @@ fn assemble_impl(
     loaded_plugins,
     event_dispatcher,
     event_dispatcher_handle: None,
+    subagent: Some(subagent_runtime),
   })
 }
 

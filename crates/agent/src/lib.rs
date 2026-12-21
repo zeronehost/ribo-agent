@@ -35,6 +35,7 @@ mod planning;
 pub mod queue;
 pub mod session;
 pub mod session_meta;
+pub mod subagent;
 pub mod traits;
 pub mod turn_state;
 pub mod types;

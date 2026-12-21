@@ -82,8 +82,8 @@ incremental_rebuild_every = 8  # 默认 8，每 N 次增量强制全量重建（
 [session]
 default_key = "default"        # 默认 "default"，REPL 启动会话键（/sessions <名称> 切换）
 max_iterations = 150           # 默认 150；单回合最大迭代轮数，超限返回 agent.max_iterations
-checkpoint_max_bytes = 10485760 # 默认 10 MB；未落盘字节阈值，0 禁用该维度
-checkpoint_max_turns = 50      # 默认 50；自上次快照以来的轮次阈值，0 禁用该维度
+checkpoint_max_bytes = 0       # 默认 0（关闭）；逐轮落盘的未落盘字节阈值，0 禁用该维度
+checkpoint_max_turns = 1       # 默认 1（每轮落盘）；自上次落盘以来的轮次阈值，0 禁用该维度
 
 # ── tools 层 ────────────────────────────────────────────────
 # fs 沙箱 = harness.root（v3：无独立 fs_root 配置；项目外数据走挂载点）。

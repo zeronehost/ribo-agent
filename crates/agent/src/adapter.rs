@@ -58,6 +58,72 @@ impl ToolProvider for ToolManagerAdapter {
   }
 }
 
+/// 父 [`ToolManager`] 的白名单过滤视图。
+///
+/// 子代理的工具集必须是父的子集且不绕过父的执行链：schema 只暴露
+/// 白名单工具，执行原样转调父 `ToolManager::execute`（钩子、风险策略、
+/// 审批、熔断与截断全部继承；钩子看到的 `ToolContext` 是子会话的
+/// 归因值），`subagent` 自身不在白名单内使嵌套派生在入口层不可达。
+///
+/// 克隆廉价（内部仅一个 `Arc` + 只读集合），供子 `LoopDeps.tools` 共享。
+#[derive(Clone)]
+pub struct FilteringToolProvider {
+  manager: Arc<ToolManager>,
+  allowed: Arc<[String]>,
+}
+
+impl FilteringToolProvider {
+  /// 构造过滤视图：`allowed` 为白名单工具名（空集合 = 子代理无工具可用）。
+  pub fn new(manager: Arc<ToolManager>, allowed: Vec<String>) -> Self {
+    let mut names = allowed;
+    names.sort();
+    names.dedup();
+    Self {
+      manager,
+      allowed: names.into(),
+    }
+  }
+}
+
+#[async_trait::async_trait]
+impl ToolProvider for FilteringToolProvider {
+  async fn get_tool_schemas(&self) -> Vec<ToolSchema> {
+    self
+      .manager
+      .get_tool_schemas()
+      .into_iter()
+      .filter(|schema| self.allowed.iter().any(|name| name == &schema.name))
+      .collect()
+  }
+
+  // 白名单外的名字直接返回工具级拒绝（schema 已过滤，此分支为防御
+  // 路径——模型伪造工具名时仍不越界）；白名单内零成本转调父执行链。
+  async fn execute(
+    &self,
+    call: ToolCall,
+    ctx: ToolContext,
+  ) -> RiboResult<ToolExecutionResult> {
+    if !self.allowed.iter().any(|name| name == &call.name) {
+      return Err(ra_tools::error::denied(
+        &call.name,
+        "tool not allowed in subagent",
+      ));
+    }
+    self.manager.execute(&call, &ctx).await
+  }
+
+  // 未知工具保守默认顺序执行，与 ToolManagerAdapter 同口径。
+  fn execution_mode(&self, name: &str) -> ToolExecutionMode {
+    if !self.allowed.iter().any(|allowed| allowed == name) {
+      return ToolExecutionMode::Sequential;
+    }
+    self
+      .manager
+      .get(name)
+      .map_or(ToolExecutionMode::Sequential, |tool| tool.execution_mode())
+  }
+}
+
 #[cfg(test)]
 mod tests {
   use std::sync::Arc;

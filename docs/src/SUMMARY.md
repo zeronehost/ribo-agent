@@ -12,6 +12,7 @@
 - [内置工具与文件系统沙箱](./tools.md)
 - [工具钩子](./hooks.md)
 - [审计与授权](./audit-grants.md)
+- [子代理](./subagent.md)
 - [插件配置](./plugins.md)
 - [REPL 交互命令](./repl.md)
 - [HTTP 服务模式](./server.md)

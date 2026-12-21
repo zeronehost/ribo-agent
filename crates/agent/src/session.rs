@@ -13,7 +13,10 @@ use ra_core::{error::RiboResult, message::Message, utils::time::now_ms};
 use ra_provider::ids::ModelRef;
 
 use crate::{
-  abort::AbortHandle, queue::PendingMessageQueue, traits::SessionProvider,
+  abort::AbortHandle,
+  queue::PendingMessageQueue,
+  session_meta::{SessionKind, SessionMeta},
+  traits::SessionProvider,
   usage::UsageLedger,
 };
 
@@ -21,6 +24,9 @@ use crate::{
 pub struct Session {
   /// 会话键（当前为 String；未来可引入强类型身份）。
   pub key: String,
+  /// 会话类别与父键（合并单锁：两者总是成对读写；物化期由
+  /// `set_kind` 标记，`Arc<Session>` 共享下仍可写）。
+  origin: Mutex<(SessionKind, Option<String>)>,
   /// 完整转录（读经 [`Session::snapshot`]，写经 [`Session::append_messages`]）。
   messages: RwLock<Vec<Message>>,
   /// 同会话运行串行锁：循环入口 `try_lock` 探测，与 `running` CAS
@@ -47,8 +53,9 @@ pub struct Session {
   last_active_at: AtomicI64,
   /// 会话用量账本：跨回合累计、重启清零（内存态）。
   /// 挂会话而非循环，使多轮工具调用与多次 prompt 共享同一份总量；
+  /// 可注入（子代理派生共享父账本），`Mutex` 提供注入所需的内部可变性，
   /// `Arc` 供 `LoopConfig` 与展示端（Harness）只读访问。
-  usage: Arc<UsageLedger>,
+  usage: Mutex<Arc<UsageLedger>>,
   /// 会话级模型 override（内存态，不入 JSONL）。
   /// `Some((provider, model))` 时本回合请求走该模型；重启后随会话
   /// 内存态一起消失，回落 `routing.default`——临时语义由落盘的
@@ -94,9 +101,30 @@ impl core::fmt::Debug for Session {
 impl Session {
   /// 创建空会话（转录为空、未运行、队列与取消根就绪）。
   pub fn new(key: impl Into<String>) -> Self {
+    let key = key.into();
+    Self::with_usage_kind(
+      key,
+      Arc::new(UsageLedger::new()),
+      SessionKind::User,
+      None,
+    )
+  }
+
+  /// 创建指定用量账本与会话类别的会话。
+  ///
+  /// 子代理会话经 [`SessionProvider::get_or_create_with_usage`] 创建：
+  /// 注入父会话共享的 [`UsageLedger`]，使子任务消耗计入父预算；
+  /// `kind` 与 `parent_session_key` 由调用方按会话来源标记。
+  pub fn with_usage_kind(
+    key: impl Into<String>,
+    usage: Arc<UsageLedger>,
+    kind: SessionKind,
+    parent_session_key: Option<String>,
+  ) -> Self {
     let now = now_ms();
     Self {
       key: key.into(),
+      origin: Mutex::new((kind, parent_session_key)),
       messages: RwLock::new(Vec::new()),
       run_lock: tokio::sync::Mutex::new(()),
       cancel: Mutex::new(AbortHandle::new()),
@@ -106,14 +134,51 @@ impl Session {
       created_at: now,
       compaction_stats: Mutex::new(None),
       last_active_at: AtomicI64::new(now),
-      usage: Arc::new(UsageLedger::new()),
+      usage: Mutex::new(usage),
       model_override: Mutex::new(None),
     }
   }
 
-  /// 会话用量账本的只读句柄（记账由循环在执行路径上写入）。
-  pub fn usage(&self) -> &Arc<UsageLedger> {
-    &self.usage
+  /// 会话用量账本句柄（记账由循环在执行路径上写入；子代理派生时为
+  /// 父账本的共享克隆）。
+  pub fn usage(&self) -> Arc<UsageLedger> {
+    Arc::clone(&self.usage.lock().expect("usage ledger lock"))
+  }
+
+  /// 注入共享账本（子代理派生用：子会话与父会话共用同一份累计）。
+  ///
+  /// 仅在会话物化后、首次进入循环前调用（`get_or_create_with_usage`
+  /// 创建路径）；运行中替换账本会让循环记账写向新旧两份，属未定义用法。
+  pub fn set_usage(&self, usage: Arc<UsageLedger>) {
+    let mut guard = self.usage.lock().expect("usage ledger lock");
+    // 指针相等是幂等重入（同一账本重复注入），直接返回
+    if Arc::ptr_eq(&guard, &usage) {
+      return;
+    }
+    *guard = usage;
+  }
+
+  /// 会话类别（用户会话 / 子代理会话）。
+  pub fn kind(&self) -> SessionKind {
+    self.origin.lock().expect("session origin lock").0
+  }
+
+  /// 父会话键（子代理会话的派生来源；用户会话恒为 `None`）。
+  pub fn parent_session_key(&self) -> Option<String> {
+    self.origin.lock().expect("session origin lock").1.clone()
+  }
+
+  /// 物化期标记会话类别与父键（`get_or_create_with_usage` 创建路径）。
+  ///
+  /// 仅在会话物化后、首次进入循环前调用；并发同 key 标记写值相同，
+  /// 无害。
+  pub fn set_kind(
+    &self,
+    kind: SessionKind,
+    parent_session_key: Option<String>,
+  ) {
+    *self.origin.lock().expect("session origin lock") =
+      (kind, parent_session_key);
   }
 
   /// 设置会话级模型 override（`None` = 清除，回落默认）。
@@ -345,6 +410,47 @@ impl SessionProvider for SessionManager {
     Ok(session)
   }
 
+  /// 取/建会话并注入共享账本与会话类别。
+  ///
+  /// 内存命中直接返回既有会话（幂等：不覆盖既有的 kind / usage——
+  /// 子代理键撞上用户键时以先创建者为准）；未命中按注入参数创建，
+  /// 子代理会话共享父账本、kind 为 `Subagent`。
+  ///
+  /// # Errors
+  ///
+  /// 内存实现不产生错误，恒返回 [`Ok`]。
+  async fn get_or_create_with_usage(
+    &self,
+    key: &str,
+    usage: Arc<UsageLedger>,
+    kind: SessionKind,
+    parent_session_key: Option<String>,
+  ) -> RiboResult<Arc<Session>> {
+    // 内存命中直接返回：不覆盖既有会话的账本与类别
+    if let Some(session) = self.sessions.get(key) {
+      return Ok(Arc::clone(session.value()));
+    }
+    let session = self
+      .sessions
+      .entry(key.to_string())
+      .or_insert_with(|| {
+        Arc::new(Session::with_usage_kind(
+          key,
+          usage,
+          kind,
+          parent_session_key,
+        ))
+      })
+      .value()
+      .clone();
+    tracing::info!(
+      session_key = %key,
+      kind = ?kind,
+      "session ready with usage and kind"
+    );
+    Ok(session)
+  }
+
   /// 取会话（不存在返回 `None`）。
   async fn get(&self, key: &str) -> Option<Arc<Session>> {
     self.sessions.get(key).map(|s| Arc::clone(s.value()))
@@ -362,6 +468,28 @@ impl SessionProvider for SessionManager {
   /// 列出现存会话键（无稳定顺序）。
   async fn list(&self) -> Vec<String> {
     self.sessions.iter().map(|e| e.key().clone()).collect()
+  }
+
+  /// 列出现存会话键及其元数据（读内存会话的真实类别）。
+  ///
+  /// 纯内存实现没有落盘时间，`created_at` 传 0 占位；元组 key 与
+  /// `SessionMeta.key` 恒相等。
+  async fn list_with_meta(&self) -> Vec<(String, SessionMeta)> {
+    self
+      .sessions
+      .iter()
+      .map(|entry| {
+        let session = entry.value();
+        let key = session.key.clone();
+        let meta = SessionMeta {
+          key: key.clone(),
+          kind: session.kind(),
+          parent_session_key: session.parent_session_key(),
+          created_at: 0,
+        };
+        (key, meta)
+      })
+      .collect()
   }
 
   /// 清理空闲超过 `idle_after` 的会话。
@@ -678,5 +806,97 @@ mod tests {
       probe.load(Ordering::Acquire),
       "读写接口应观测同一原子字段"
     );
+  }
+
+  // 场景：Session::new 默认类别与 with_usage_kind 注入共享账本。
+  // 预期：new 产出 User / 无父会话 / 独立账本；with_usage_kind 注入的
+  // Subagent 会话持有调用方传入的同一账本实例（Arc 指针相等）。
+  #[test]
+  fn with_usage_kind_shares_injected_ledger() {
+    let user = Session::new("s1");
+    assert_eq!(user.kind(), SessionKind::User);
+    assert_eq!(user.parent_session_key(), None);
+
+    let ledger = Arc::new(UsageLedger::new());
+    let child = Session::with_usage_kind(
+      "p/sub/run/call",
+      Arc::clone(&ledger),
+      SessionKind::Subagent,
+      Some("p".to_string()),
+    );
+    assert_eq!(child.kind(), SessionKind::Subagent);
+    assert_eq!(child.parent_session_key().as_deref(), Some("p"));
+    assert!(Arc::ptr_eq(&child.usage(), &ledger), "应共享注入的账本");
+    assert!(!Arc::ptr_eq(&user.usage(), &ledger), "独立账本不应共享");
+  }
+
+  // 场景：SessionManager 覆盖 get_or_create_with_usage——共享账本与类别。
+  // 预期：新建子会话持有父账本同一 Arc、kind 为 Subagent、父键已标记；
+  // 再次取同键返回同一实例（幂等，不覆盖既有会话的账本与类别）。
+  #[tokio::test]
+  async fn manager_get_or_create_with_usage_shares_ledger() {
+    let manager = SessionManager::new();
+    let ledger = Arc::new(UsageLedger::new());
+
+    let child = manager
+      .get_or_create_with_usage(
+        "p/sub/run_1/call_1",
+        Arc::clone(&ledger),
+        SessionKind::Subagent,
+        Some("p".to_string()),
+      )
+      .await
+      .expect("内存实现不产生错误");
+
+    assert!(Arc::ptr_eq(&child.usage(), &ledger));
+    assert_eq!(child.kind(), SessionKind::Subagent);
+    assert_eq!(child.parent_session_key().as_deref(), Some("p"));
+
+    // 幂等：同键再次取（换一个账本参数）返回既有实例
+    let again = manager
+      .get_or_create_with_usage(
+        "p/sub/run_1/call_1",
+        Arc::new(UsageLedger::new()),
+        SessionKind::User,
+        None,
+      )
+      .await
+      .expect("内存实现不产生错误");
+    assert!(Arc::ptr_eq(&child, &again));
+    assert_eq!(again.kind(), SessionKind::Subagent);
+  }
+
+  // 场景：SessionManager 覆盖 list_with_meta——读内存真实类别。
+  // 预期：用户会话 meta kind 为 User、created_at 为 0 占位；子代理会话
+  // meta kind 为 Subagent 且父键与内存一致；元组 key 与 meta.key 恒相等。
+  #[tokio::test]
+  async fn manager_list_with_meta_reads_real_kind() {
+    let manager = SessionManager::new();
+    manager.get_or_create("s1").await.expect("创建用户会话");
+    let ledger = Arc::new(UsageLedger::new());
+    manager
+      .get_or_create_with_usage(
+        "s1/sub/run_1/call_1",
+        ledger,
+        SessionKind::Subagent,
+        Some("s1".to_string()),
+      )
+      .await
+      .expect("创建子代理会话");
+
+    let mut entries = manager.list_with_meta().await;
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].0, "s1");
+    assert_eq!(entries[0].1, SessionMeta::user("s1".to_string(), 0));
+    assert_eq!(entries[1].0, "s1/sub/run_1/call_1");
+    assert_eq!(entries[1].1.kind, SessionKind::Subagent);
+    assert_eq!(
+      entries[1].1.parent_session_key.as_deref(),
+      Some("s1"),
+      "meta 父键应与内存会话一致"
+    );
+    assert_eq!(entries[1].0, entries[1].1.key);
   }
 }

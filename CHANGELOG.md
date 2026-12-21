@@ -5,6 +5,10 @@
 
 ## \[0.0.14] — 2026-12-21
 
+### 新增（Added）
+
+- **子代理派生（subagent 工具）**：父 agent 现在可以把自包含子任务派生给子代理——模型调用 `subagent` 工具后，子代理在独立会话里跑完整回合（含工具循环），把最后一条有文本的助手回复折叠成工具结果回灌父会话，`details` 携带子会话 key 与 `outcome`（completed / aborted / failed）。「子任务没干成」以 `outcome = failed` 的成功结果回灌供父模型自我修正，只有派生前提不满足（父会话缺失、子会话创建失败等结构性失败）才报 `agent.subagent_error` 错误结果。隔离边界：子会话 key 形如 `{父key}/sub/{run_id}/{调用id}`（run_id 缺失用进程内序号 `norun-{n}` 兜底），按 `kind = subagent` 过滤不进用户会话列表（按 kind 而非子串匹配，用户自定义含 `/sub/` 的键不受影响）；预算与父会话共享同一份用量账本，子任务消耗计入父熔断；工具集是父 `ToolManager` 的白名单过滤视图（`FilteringToolProvider`），钩子、风险策略、审批、熔断与截断全部继承且不绕过；`subagent` 不在白名单内，嵌套派生入口层不可达（深度固定 1）；父取消经 `ctx.signal()` 联动中止子会话取消根，子取消不影响父；子回合事件进子会话频道（父全局广播看不到），审批通道与父共用同一实例。落点：`ra-agent` 新增 `SubagentRunner` trait / `SubagentTool` / `SubagentRuntime`（runner 强引用挂应用顶层状态、工具持 `Weak`，无强引用环）/ `FilteringToolProvider` / `BaseAgent::with_session_event_hub` builder；`ra-harness` 新增 `Harness::prompt_messages_with_attribution`（与 `prompt_messages_from` 共用同一落盘实现）、`JsonlSessionStore::ensure_meta` / `session_meta`；`ra-cli` 装配期按晚注册顺序接进父 `ToolManager`（`register` 为 `&self`，Arc 共享后注册），`Session` 加 kind / parent 字段并由两个生产实现覆盖 `get_or_create_with_usage` / `list_with_meta` 读真实类别（子会话首行 meta 写 `kind=subagent`，冷启动回放恢复，不被落盘路径覆盖成 User）。子回合产出与父会话同套 JSONL 存储、可回放。第一版只在 CLI 装配（服务模式不启用），UI 只展示 subagent 工具调用事件，不订阅子频道。新增文档「子代理」页。
+
 ### 变更（Changed）
 
 - **会话文件改用 hash 分片命名（破坏性变更）**：此前会话文件以编码后的会话键命名（`{sessions_root}/{encoded_key}.jsonl`），键含 `/` 或超长时要转义与截断，路径与键强耦合。现改为 `{sessions_root}/{hash前2}/{hash}.jsonl`，hash 取会话键的 blake3 值（64 位小写十六进制），原始键写入首行 `type=meta` 记录（新增 `kind` / `parent_session_key` 字段，第一版固定为 `user` / `null`）。消息记录格式与回放语义不变，写锁键从编码名改为 hash。公开类型 `SessionKeyCodec` 随之删除。**升级影响**：旧布局文件不再被读取、列举或迁移，新程序不会覆盖或删除它们，只是不再可见；升级前需用旧版本导出转录或自行备份。
@@ -12,6 +16,9 @@
 
 ### 修复（Fixed）
 
+- **超长回合逐轮落盘，中途崩溃不再丢失全部产出**：回合产出此前在回合结束后一次性追加落盘（软阈值 checkpoint 默认 10 MB / 50 轮，实际长回合几乎从不触发），22 分钟的回合中途进程崩溃即丢全部转录。现 `CheckpointPolicy` 默认改为每轮落盘（`DEFAULT_MAX_TURNS = 1`、`DEFAULT_MAX_BYTES = 0` 关闭字节触发），轮次边界经 `RunPersister` 把截至当前的产出增量写入转录：`JsonlSessionStore` 新增运行链状态（按 `(key, run_id)` 记录落盘进度）与 `append_run_progress` / `begin_run_chain` / `end_run_chain`，重复传入已落盘前缀自动跳过、跨批次续接 parent 链，不产生重复记录；回合收尾只补剩余增量与 `run_end` 闭合标记，错误补写同走增量口径。崩溃最多丢当前一轮产出；显式配置 `checkpoint_max_bytes` / `checkpoint_max_turns` 可节流（`0` 语义不变），两个都为 `0` 时回到回合级批量落盘。
+- **会话 `meta.created_at` 改为会话创建时刻**：用户会话首行 meta 此前随首次消息落盘写入，`created_at` 实际取首次 append 时刻而非会话创建时刻——与子会话 `ensure_meta` 的派生时刻口径漂移，同字段两种语义（实测差约 20 分钟）。现 `get_or_create` 物化会话即写首行 meta，`created_at` 取会话创建时刻；已有 meta 的会话（冷启动回放、子代理标记）幂等跳过不被覆盖，meta 写入失败只告警（转录落盘路径仍有建文件兜底）。
+- **消息记录 `ts` 逐条取消息产生时刻**：批量落盘的 `type=message` 记录此前统一取 append 时刻，一次收尾落盘几十条消息 `ts` 全同，回放时间线无法还原真实节奏。现每条记录 `ts` 取消息自身 `timestamp`；`ra-core` 新增 `Message::timestamp()` 统一取值（三类消息字段位置不同）。
 - **`cleanup_expired` 不再误删并发新建的会话**：清理按内存快照差集删文件时，另一个线程可能刚通过 `get_or_create` 重建同名会话。现删除前在冷启动锁内复查内存，会话已重建则跳过删除。
 
 ## \[0.0.13] — 2026-12-17

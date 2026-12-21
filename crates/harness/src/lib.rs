@@ -28,6 +28,7 @@ use dashmap::DashMap;
 use ra_agent::{
   agent::BaseAgent,
   error::{SESSION_BUSY, context_build_error, model_not_found, session_busy},
+  session_meta::SessionKind,
   traits::{RunPersister, SessionProvider, user_text_message},
   types::{CheckpointPolicy, CheckpointSink, RunAttribution},
 };
@@ -72,9 +73,10 @@ pub use self::skills::{
 };
 pub use self::system_prompt::{SystemPromptBuilder, escape_xml};
 
-/// `JsonlSessionStore` 的 checkpoint 写盘适配：
-/// 实现 [`RunPersister`]，把循环在轮次边界触发的兜底快照写入会话
-/// JSONL（`type=partial`）。`ra-agent` 只依赖 trait，不感知存储形态。
+/// `JsonlSessionStore` 的逐轮落盘适配：
+/// 实现 [`RunPersister`]，把循环在轮次边界传入的累计产出写入会话
+/// JSONL——按运行链状态跳过已落盘前缀、只补增量并续接 parent 链。
+/// `ra-agent` 只依赖 trait，不感知存储形态。
 struct StoreRunPersister {
   store: Arc<JsonlSessionStore>,
 }
@@ -89,7 +91,7 @@ impl RunPersister for StoreRunPersister {
   ) -> RiboResult<()> {
     self
       .store
-      .append_partial(session_key, run_id, messages)
+      .append_run_progress(session_key, run_id, messages)
       .await
   }
 }
@@ -165,9 +167,9 @@ impl Harness {
   /// 组装门面。
   ///
   /// `provider` 与 `store` 必须指向同一存储根目录；两处都持有 `Arc` 以避免
-  /// 门面与 `BaseAgent` 生命周期不一致。软阈值 checkpoint 兜底默认启用
-  /// （[`CheckpointPolicy::default`]，10 MB / 50 轮）；自定义阈值用
-  /// [`Harness::new_with_checkpoint_policy`]。
+  /// 门面与 `BaseAgent` 生命周期不一致。逐轮落盘默认启用
+  /// （[`CheckpointPolicy::default`]，每轮落盘、字节触发关闭）；自定义
+  /// 阈值用 [`Harness::new_with_checkpoint_policy`]。
   pub fn new(
     agent: BaseAgent,
     provider: Arc<PersistentSessionProvider>,
@@ -181,13 +183,14 @@ impl Harness {
     )
   }
 
-  /// 组装门面并自定义软阈值 checkpoint 策略。
+  /// 组装门面并自定义逐轮落盘策略。
   ///
   /// 循环在轮次边界（上一轮 `CheckingCancellation` 判定续跑之后、本轮
-  /// `BuildingRequest` 之前）触发兜底快照，经 `StoreRunPersister` 写入
-  /// 会话 JSONL；回合收尾（成功落盘或错误补写）后追加 `type=run_end`
-  /// 闭合标记。回放以 `message` 记录为权威，仅进程中断（无任何
-  /// `message` 记录）时以快照恢复。
+  /// `BuildingRequest` 之前）把截至当前的回合产出经 `StoreRunPersister`
+  /// 增量写入会话 JSONL（跳过已落盘前缀、续接 parent 链）；回合收尾
+  /// （成功补齐增量或错误补写）后追加 `type=run_end` 闭合标记。回放以
+  /// `message` 记录为权威，仅进程中断且无任何 `message` 记录时以
+  /// `type=partial` 快照恢复。
   pub fn new_with_checkpoint_policy(
     agent: BaseAgent,
     provider: Arc<PersistentSessionProvider>,
@@ -453,6 +456,40 @@ impl Harness {
     parent_id: Option<&str>,
     messages: Vec<Message>,
   ) -> RiboResult<Vec<Message>> {
+    self
+      .run_and_persist(key, parent_id, messages, RunAttribution::new())
+      .await
+  }
+
+  /// 发送一批消息并驱动完整回合，由调用方提供回合归因（子代理派生入口）。
+  ///
+  /// 落盘与归因语义同 [`prompt_messages_from`](Self::prompt_messages_from)
+  /// （`parent_id` 固定为 `None`——子会话是独立会话，不挂到父消息树）；
+  /// 差异只在归因来源：`attribution.run_id` 进循环 tracing 与 JSONL 记录，
+  /// `session_key` / `actor` / `request_id` 由调用方按派生上下文设置。
+  ///
+  /// # Errors
+  ///
+  /// 会话忙 / 上下文或落盘失败时返回 `agent.*` 域错误。
+  pub async fn prompt_messages_with_attribution(
+    &self,
+    key: &str,
+    messages: Vec<Message>,
+    attribution: RunAttribution,
+  ) -> RiboResult<Vec<Message>> {
+    self.run_and_persist(key, None, messages, attribution).await
+  }
+
+  /// 跑一轮完整回合并落盘（`prompt_messages_from` /
+  /// [`prompt_messages_with_attribution`](Self::prompt_messages_with_attribution)
+  /// 的共用实现，落盘逻辑只写一份）。
+  async fn run_and_persist(
+    &self,
+    key: &str,
+    parent_id: Option<&str>,
+    messages: Vec<Message>,
+    attribution: RunAttribution,
+  ) -> RiboResult<Vec<Message>> {
     // 先物化会话（与 BaseAgent 共享同一 Arc）；物化失败直接返回。
     let session = self.provider.get_or_create(key).await?;
 
@@ -469,29 +506,33 @@ impl Harness {
     }
     drop(session);
 
-    let attribution = RunAttribution::new();
+    // 登记运行链基点：逐轮落盘的首批消息挂到分支叶（或根），
+    // 之后各轮增量续接；收尾按增量进度补齐剩余产出
+    self
+      .store
+      .begin_run_chain(key, &attribution.run_id, parent_id);
     match self
       .agent
       .prompt_messages(key, messages, attribution.clone())
       .await
     {
       Ok(new_messages) => {
-        self
+        // 逐轮落盘已写入的产出由 store 按进度跳过，此处只补剩余增量；
+        // 增量补写失败不写闭合标记（与原有语义一致），错误上抛
+        let result = self
           .store
-          .append_with_parent(
-            key,
-            &attribution.run_id,
-            parent_id,
-            &new_messages,
-          )
-          .await?;
-        self.write_run_end(key, &attribution.run_id).await;
+          .append_run_progress(key, &attribution.run_id, &new_messages)
+          .await;
+        if result.is_ok() {
+          self.write_run_end(key, &attribution.run_id).await;
+        }
+        self.store.end_run_chain(key, &attribution.run_id);
+        result?;
         Ok(new_messages)
       }
       Err(err) => {
-        self
-          .append_error_path(key, &attribution, parent_id, &err)
-          .await;
+        self.append_error_path(key, &attribution, &err).await;
+        self.store.end_run_chain(key, &attribution.run_id);
         Err(err)
       }
     }
@@ -507,17 +548,25 @@ impl Harness {
     // `sessions.get`，未知键会返回 `agent.session_not_found`
     self.provider.get_or_create(key).await?;
     let attribution = RunAttribution::new();
+    self.store.begin_run_chain(key, &attribution.run_id, None);
     match self.agent.continue_run(key, attribution.clone()).await {
       Ok(new_messages) => {
-        self
+        // 逐轮落盘已写入的产出由 store 按进度跳过，此处只补剩余增量；
+        // 增量补写失败不写闭合标记（与原有语义一致），错误上抛
+        let result = self
           .store
-          .append_with_parent(key, &attribution.run_id, None, &new_messages)
-          .await?;
-        self.write_run_end(key, &attribution.run_id).await;
+          .append_run_progress(key, &attribution.run_id, &new_messages)
+          .await;
+        if result.is_ok() {
+          self.write_run_end(key, &attribution.run_id).await;
+        }
+        self.store.end_run_chain(key, &attribution.run_id);
+        result?;
         Ok(new_messages)
       }
       Err(err) => {
-        self.append_error_path(key, &attribution, None, &err).await;
+        self.append_error_path(key, &attribution, &err).await;
+        self.store.end_run_chain(key, &attribution.run_id);
         Err(err)
       }
     }
@@ -578,15 +627,16 @@ impl Harness {
   /// 内存、重启即丢。产出归集器由循环在失败路径收尾时填充，归属精确到本调用，替代此前的「调用前后快照长度切片」——
   /// 切片在重入门禁拒绝的调用上会把并发运行方的产出误归属本调用
   /// （`session_busy` 已短路，其余错误路径持运行权、切片恰为本回合产出，
-  /// 但该不变式是隐式的；归集器把它变成结构性保证）。落盘失败仅告警、
-  /// 不覆盖原始业务错误。
+  /// 但该不变式是隐式的；归集器把它变成结构性保证）。补写走
+  /// [`append_run_progress`](JsonlSessionStore::append_run_progress)：
+  /// 运行链状态记录了逐轮落盘进度，已落盘的产出自动跳过，剩余增量
+  /// 续接 parent 链。落盘失败仅告警、不覆盖原始业务错误。
   ///
   /// 例外：`agent.session_busy` 直接短路——被重入门禁拒绝的调用零产出。
   async fn append_error_path(
     &self,
     key: &str,
     attribution: &RunAttribution,
-    parent_id: Option<&str>,
     err: &ra_core::error::RiboError,
   ) {
     if err.code() == SESSION_BUSY {
@@ -619,15 +669,15 @@ impl Harness {
       );
       return;
     }
-    if let Err(err) = self
+    if let Err(append_err) = self
       .store
-      .append_with_parent(key, &attribution.run_id, parent_id, &produced)
+      .append_run_progress(key, &attribution.run_id, &produced)
       .await
     {
       tracing::warn!(
         session_key = %key,
         run_id = %attribution.run_id,
-        error = %err,
+        error = %append_err,
         "error path transcript append failed"
       );
       return;
@@ -931,9 +981,20 @@ impl Harness {
     self.store.exists(key).await
   }
 
-  /// 列出全部会话键（内存 ∪ 磁盘，已排序）。
+  /// 列出全部**用户会话**键（内存 ∪ 磁盘，已排序）。
+  ///
+  /// 子代理会话（`kind = Subagent`）是内部派生的实现细节，不进入用户
+  /// 会话列表；按 `kind` 过滤而非子串匹配，用户自定义含 `/sub/` 的
+  /// 键不受影响。
   pub async fn list_sessions(&self) -> Vec<String> {
-    self.provider.list().await
+    self
+      .provider
+      .list_with_meta()
+      .await
+      .into_iter()
+      .filter(|(_, meta)| meta.kind == SessionKind::User)
+      .map(|(key, _)| key)
+      .collect()
   }
 
   /// 删除会话（内存 + 磁盘 + 回放锁）。
