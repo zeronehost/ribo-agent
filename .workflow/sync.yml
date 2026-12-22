@@ -13,15 +13,20 @@ stages:
     displayName: 推送 main 到 GitHub
     schedulerType: DISTRIBUTED
     scriptType: SH
-    gitClone: "true"          # 关键：启用自动克隆
+    gitClone: "false"
     hostGroupID:
       ID: ribo-agent
       hostID:
       - efe25b7b-e4a8-4327-aacf-d27c8b29c2ce
     script: |-
+      git clone https://gitee.com/zeronehost/ribo-agent.git repo
+      cd repo
+
       git config --global user.name "Gitee Go Bot"
       git config --global user.email "bot@gitee.com"
+
       git remote add github https://${GITHUB_USERNAME}:${GITHUB_TOKEN}@github.com/${GITHUB_USERNAME}/${GITHUB_REPO}.git
+      
       git push github main --force
       git push github --tags --force
     strategy:
