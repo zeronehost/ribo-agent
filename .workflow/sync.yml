@@ -8,21 +8,19 @@ triggers:
       prefix:
         - v
 
-variables:
-  GITHUB_USERNAME: your-github-username
-  GITHUB_REPO: your-github-repo
-
 stages:
   - stage: sync
-    displayName: Sync main to GitHub
+    displayName: '同步 main 分支'
     strategy: naturally
     trigger: auto
     steps:
-      - step: build@git
-        name: sync_step
-        displayName: Push main branch to GitHub
-        commands:
-          - git config --global user.name "Gitee Go Bot"
-          - git config --global user.email "bot@gitee.com"
-          - git remote add github https://$GITHUB_USERNAME:$GITHUB_TOKEN@github.com/$GITHUB_USERNAME/$GITHUB_REPO.git
-          - git push github main --force
+      - step: shell@agent
+        name: push_main_to_github
+        displayName: '推送 main 到 GitHub'
+        hostGroupID: gitee-go   # 使用 Gitee Go 默认云端主机组
+        script: |
+          git config --global user.name "Gitee Go Bot"
+          git config --global user.email "bot@gitee.com"
+          git remote add github https://$GITHUB_USERNAME:$GITHUB_TOKEN@github.com/$GITHUB_USERNAME/$GITHUB_REPO.git
+          git push github main --force
+          git push github --tags --force
