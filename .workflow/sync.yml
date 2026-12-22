@@ -22,7 +22,7 @@ stages:
     hostGroupID:
       ID: ribo-agent
       hostID:
-      - 8c14492a-dd93-4fa8-b5bb-4795c80f54c4
+      - a55b61fe-e265-4dad-8f4d-cc457c1d2632
     strategy:
       retry: "0"
 triggers:
