@@ -2,6 +2,11 @@ version: "1.0"
 name: sync-to-github-on-tag
 displayName: Tag 触发同步 main 到 GitHub
 
+variables:
+  GITHUB_USERNAME: zeronehost
+  GITHUB_REPO: ribo-agent
+  GH_TOKEN: $(GITHUB_TOKEN)
+
 stages:
 - name: 同步 main 分支
   displayName: 同步 main 分支
