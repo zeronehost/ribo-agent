@@ -1,5 +1,6 @@
 version: '1.0'
 name: sync-to-github-on-tag
+displayName: 'Tag 触发同步 main 到 GitHub'
 
 triggers:
   push:
