@@ -25,7 +25,8 @@ stages:
       hostID:
       - efe25b7b-e4a8-4327-aacf-d27c8b29c2ce
     script: |-
-      echo "TOKEN_LEN=${#GITHUB_TOKEN}"
+      echo "GH_TOKEN-TOKEN_LEN=${#GH_TOKEN}"
+      echo "GITHUB_TOKEN-TOKEN_LEN=${#GITHUB_TOKEN}"
       
       # 1. 克隆 Gitee 仓库（已成功）
       git clone https://gitee.com/zeronehost/ribo-agent.git repo
@@ -35,8 +36,8 @@ stages:
       git config --global user.name "Gitee Go Bot"
       git config --global user.email "bot@gitee.com"
 
-      # 3. 添加 GitHub 远程，使用映射后的 ${GH_TOKEN}
-      git remote add github https://${GITHUB_USERNAME}:${GH_TOKEN}@github.com/${GITHUB_USERNAME}/${GITHUB_REPO}.git
+      # 3. 添加 GitHub 远程
+      git remote add github https://${GITHUB_USERNAME}:${GITHUB_TOKEN}@github.com/${GITHUB_USERNAME}/${GITHUB_REPO}.git
 
       # 4. 推送 main 分支和 Tag
       git push github main --force
