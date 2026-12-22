@@ -2,10 +2,11 @@ version: "1.0"
 name: sync-to-github-on-tag
 displayName: Tag 触发同步 main 到 GitHub
 
+# 关键：完成密文变量的映射
 variables:
   GITHUB_USERNAME: zeronehost
   GITHUB_REPO: ribo-agent
-  GH_TOKEN: $(GITHUB_TOKEN)
+  GH_TOKEN: $(GITHUB_TOKEN) 
 
 stages:
 - name: 同步 main 分支
@@ -24,14 +25,18 @@ stages:
       hostID:
       - efe25b7b-e4a8-4327-aacf-d27c8b29c2ce
     script: |-
+      # 1. 克隆 Gitee 仓库（已成功）
       git clone https://gitee.com/zeronehost/ribo-agent.git repo
       cd repo
 
+      # 2. 配置 Git 身份
       git config --global user.name "Gitee Go Bot"
       git config --global user.email "bot@gitee.com"
 
+      # 3. 添加 GitHub 远程，使用映射后的 ${GH_TOKEN}
       git remote add github https://${GITHUB_USERNAME}:${GH_TOKEN}@github.com/${GITHUB_USERNAME}/${GITHUB_REPO}.git
-      
+
+      # 4. 推送 main 分支和 Tag
       git push github main --force
       git push github --tags --force
     strategy:
