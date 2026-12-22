@@ -1,28 +1,36 @@
-version: '1.0'
+version: "1.0"
 name: sync-to-github-on-tag
-displayName: 'Tag 触发同步 main 到 GitHub'
-
+displayName: Tag 触发同步 main 到 GitHub
+stages:
+- name: 同步 main 分支
+  displayName: 同步 main 分支
+  strategy: naturally
+  trigger: auto
+  steps:
+  - step: shell@agent
+    name: push_main_to_github
+    displayName: 推送 main 到 GitHub
+    schedulerType: DISTRIBUTED
+    scriptType: SH
+    script: |-
+      git config --global user.name "Gitee Go Bot"
+      git config --global user.email "bot@gitee.com"
+      git remote add github https://$GITHUB_USERNAME:$GITHUB_TOKEN@github.com/$GITHUB_USERNAME/$GITHUB_REPO.git
+      git push github main --force
+      git push github --tags --force
+    gitClone: "false"
+    hostGroupID:
+      ID: ribo-agent
+      hostID:
+      - 8c14492a-dd93-4fa8-b5bb-4795c80f54c4
+    strategy:
+      retry: "0"
 triggers:
+  trigger: auto
   push:
     tags:
       prefix:
-        - v
-
-stages:
-  - stage: sync
-    displayName: '同步 main 分支'
-    strategy: naturally
-    trigger: auto
-    steps:
-      - step: shell@agent
-        name: push_main_to_github
-        displayName: '推送 main 到 GitHub'
-        hostGroupID: ribo-agent
-        hostID:
-          - 893bb0e8-4b9a-4299-a16c-41bde86289e1
-        script: |
-          git config --global user.name "Gitee Go Bot"
-          git config --global user.email "bot@gitee.com"
-          git remote add github https://$GITHUB_USERNAME:$GITHUB_TOKEN@github.com/$GITHUB_USERNAME/$GITHUB_REPO.git
-          git push github main --force
-          git push github --tags --force
+      - v
+      precise: []
+      include: []
+notify: []
