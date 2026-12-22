@@ -15,7 +15,7 @@ stages:
     script: |-
       git config --global user.name "Gitee Go Bot"
       git config --global user.email "bot@gitee.com"
-      git remote add github https://${GITHUB_USERNAME}:$(GITHUB_TOKEN)@github.com/${GITHUB_USERNAME}/${GITHUB_REPO}.git
+      git remote add github https://${GITHUB_USERNAME}:${GH_TOKEN}@github.com/${GITHUB_USERNAME}/${GITHUB_REPO}.git
       git push github main --force
       git push github --tags --force
     gitClone: "false"
@@ -34,3 +34,7 @@ triggers:
       precise: []
       include: []
 notify: []
+variables:
+  GITHUB_USERNAME: zeronehost
+  GITHUB_REPO: ribo-agent
+  GH_TOKEN: $(GITHUB_TOKEN)
