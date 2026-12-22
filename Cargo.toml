@@ -7,7 +7,7 @@ members = [
 resolver = "3"
 
 [workspace.package]
-version = "0.0.14"
+version = "0.0.15"
 authors = ["jinbin <1447281971@qq.com>"]
 edition = "2024"
 publish = false
@@ -97,7 +97,7 @@ url = "2.5.9"
 # 51.x 仍是 rc 且要求更高 rust 版本，暂用 50.x；50.0.2 修复了 2026-11 的
 # 8 条安全公告（GC / trap / component stream 等），不得回退到 50.0.1。
 # 升级后需重跑 trap 分类回归测试（错误消息文本可能变化）。
-wasmtime = { version = "50.0.2", default-features = false, features = ["cranelift", "runtime", "component-model"] }
+wasmtime = { version = "50.0.5", default-features = false, features = ["cranelift", "runtime", "component-model"] }
 # guest 侧组件绑定生成（wit-bindgen 0.57.1 与 wasmtime 50 配套，已在 lockfile 中）。
 wit-bindgen = "0.57.1"
 # 测试期把 wit-bindgen 产出的 core module（带 component-type custom section）
