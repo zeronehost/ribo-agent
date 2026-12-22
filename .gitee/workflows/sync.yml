@@ -1,0 +1,31 @@
+name: 同步代码到 Github
+
+on:
+  tags:
+    - 'v*'
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v3
+        with:
+          fetch-depth: 0
+    
+      - name: 环境设置
+        run: |
+          git config --global user.name "Gitee Go Bot"
+          git config --global user.email "bot@gitee.com"
+
+      - name: 同步代码到 Github
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_USERNAME: ${{ secrets.GITHUB_USERNAME }}
+          GITHUB_REPO: ${{ secrets.GITHUB_REPO }}
+        run: |
+          # 添加 GitHub 远程仓库（使用 Token 进行认证）
+          git remote add github https://${{ env.GITHUB_USERNAME }}:${{ env.GITHUB_TOKEN }}@github.com/${{ env.GITHUB_USERNAME }}/${{ env.GITHUB_REPO }}.git
+          # 强制推送所有分支和标签，确保同步完整
+          git push github --all --force
+          git push github --tags --force

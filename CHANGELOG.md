@@ -3,6 +3,12 @@
 > 本项目所有值得注意的变更都会记录在本文件中。
 > 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## \[0.0.15] — 2026-12-22
+
+### 修复（Fixed）
+
+- **升级 wasmtime 50.0.4 → 50.0.5（安全修复）**：RustSec 披露三个漏洞——`table.copy` / `table.fill` / `table.init` 反同步原生栈指针可让 guest 破坏宿主内存（RUSTSEC-2026-0692，高危）、嵌套 Wasm 入口在异步 fiber 上取得新栈上限可中止宿主（RUSTSEC-2026-0691）、跨线程 GC 漏掉 Wasm 栈根导致宿主 panic（RUSTSEC-2026-0693）。wasm 插件运行环境随依赖升级修复，同时把 serde 系与 `pin-project-lite` 从被 yank 的版本移到相邻补丁版。锁文件内 50.x 补丁升级，`wit-bindgen` 绑定与插件 ABI 不变。
+
 ## \[0.0.14] — 2026-12-21
 
 ### 新增（Added）
