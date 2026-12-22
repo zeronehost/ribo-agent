@@ -17,7 +17,9 @@ stages:
       - step: shell@agent
         name: push_main_to_github
         displayName: '推送 main 到 GitHub'
-        hostGroupID: gitee-go   # 使用 Gitee Go 默认云端主机组
+        hostGroupID: ribo-agent-host
+        hostID:
+          - 893bb0e8-4b9a-4299-a16c-41bde86289e1
         script: |
           git config --global user.name "Gitee Go Bot"
           git config --global user.email "bot@gitee.com"
