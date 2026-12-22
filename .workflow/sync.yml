@@ -34,3 +34,13 @@ triggers:
       precise: []
       include: []
 notify: []
+variables:
+  GITHUB_USERNAME:
+    type: TEXT
+    default: zeronehost
+  GITHUB_TOKEN:
+    type: TEXT
+    default: $GITHUB_TOKEN
+  GITHUB_REPO:
+    type: TEXT
+    default: ribo-agent
