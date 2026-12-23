@@ -3500,7 +3500,7 @@ mod tests {
 
   // 场景：预算恰好只够规划调用（规划上报 5000 token，上限 5000）。
   // 预期：规划成功落库后循环轮首检查立即 agent.budget_exceeded 熔断，
-  // 计划消息保留在转录——这是预算语义的直接结果，不是 bug。
+  // 计划消息保留在转录，这是预算语义的直接结果，属预期行为。
   #[tokio::test]
   async fn budget_exhausted_after_plan_trips_fuse() {
     let mut plan_message = text_assistant(PLAN_JSON);

@@ -1846,7 +1846,7 @@ enum WriteBody<'a> {
     model: &'a str,
     ts: i64,
     /// 结构化摘要原始 JSON（新增可选字段）；`None` 时不写入，
-    /// 旧程序读新记录按 serde 默认忽略未知字段，兼容已核实。
+    /// 旧程序读新记录按 serde 默认忽略未知字段，两侧兼容。
     #[serde(skip_serializing_if = "Option::is_none")]
     summary_json: Option<&'a serde_json::Value>,
     /// 压缩时保留的近期消息节点 id（新增可选字段）：压缩对比视图
@@ -1871,7 +1871,7 @@ enum WriteBody<'a> {
 ///
 /// 未启用 `deny_unknown_fields`：旧程序读新记录（含 `summary_json`）
 /// 按 serde 默认忽略未知字段；本程序读旧记录（无 `summary_json`）取
-/// `None`——新旧格式两侧兼容（兼容性已核实）。
+/// `None`，新旧格式两侧兼容。
 #[derive(Deserialize)]
 struct CompactionRecord {
   summary: String,

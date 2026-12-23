@@ -69,7 +69,7 @@
 
 fs 工具族（read / write / edit / ls / glob / grep / mkdir / rm / move / copy）共用一个沙箱根：
 
-- 主沙箱根 = `harness.root` 本身（v3 起 `tools.fs_root` 配置已移除，无独立子目录设置）；
+- 主沙箱根 = `harness.root` 本身（`tools.fs_root` 配置已移除，无独立子目录设置）；
 - 项目外数据通过全局 `settings.toml` 的 `[fs.mounts]` 只读挂载点暴露（见下文），项目配置无权声明挂载。
 
 ### 路径校验（双层）

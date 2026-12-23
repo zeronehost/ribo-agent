@@ -1,12 +1,12 @@
 //! Webhook egress：把终态事件（`AgentEnd`）以固定 payload 投递到外部
 //! HTTP 端点（CI / 告警）。
 //!
-//! 设计要点（对应 `todo/v2/63` 设计决策四~十）：
+//! 设计要点：
 //!
 //! - **payload 白名单**：只投递 `event` / `session_key` / `timestamp` /
-//!   `status` / `stats` 五个字段，`stats` 只含纯统计——不携带消息正文、
-//!   工具参数、模型名与 URL，杜绝数据外泄口。任何新增字段必须走设计
-//!   评审，不允许直接序列化事件。
+//!   `status` / `stats` 五个字段，`stats` 只含纯统计，不携带消息正文、
+//!   工具参数、模型名与 URL，杜绝数据外泄口。任何新增字段必须先行确认
+//!   设计，不允许直接序列化事件。
 //! - **旁路通道**：[`WebhookEgress`] 由 [`SessionEventHub`](crate::emit::SessionEventHub)
 //!   持有（与插件订阅平级的独立 egress），`observe` 只做入队
 //!   （有界队列满丢最旧 + warn），网络 IO 全部在后台 task，不阻塞事件分发。
@@ -36,7 +36,7 @@ use crate::{events::AgentEvent, types::LoopOutcome};
 /// 突发；再大只是推迟丢弃，无额外收益）。
 const DEFAULT_QUEUE_CAPACITY: usize = 64;
 
-/// 退避上限（设计决策八：指数退避封顶 30s）。
+/// 退避上限：指数退避封顶 30s。
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
 
 /// 投递抖动比例（±25%）：多端点同时重试时错峰，避免退避尖峰。
@@ -61,7 +61,7 @@ pub struct WebhookEndpointConfig {
   pub allow_private_hosts: bool,
 }
 
-/// payload 统计字段（纯统计，无消息文本——设计决策四）。
+/// payload 统计字段（纯统计，无消息文本）。
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct WebhookStats {
   /// 本次运行新增消息数。
@@ -72,7 +72,7 @@ pub struct WebhookStats {
   pub duration_ms: u64,
 }
 
-/// Webhook 投递载荷：字段集合写死为白名单（设计决策四）。
+/// Webhook 投递载荷：字段集合写死为白名单。
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct WebhookPayload {
   /// 事件标签，固定 `agent_end`（第一版只投递终态）。
@@ -165,7 +165,7 @@ struct EgressInner {
   capacity: usize,
   endpoints: Vec<WebhookEndpointConfig>,
   client: reqwest::Client,
-  /// 进程级并发上限（所有端点共享；设计决策八）。
+  /// 进程级并发上限（所有端点共享）。
   semaphore: Semaphore,
   /// 每会话 `AgentStart` 起点（耗时统计用）。
   starts: Mutex<HashMap<String, Instant>>,
@@ -228,7 +228,7 @@ impl WebhookEgress {
   /// 观测会话事件：仅消费 `AgentStart`（记录耗时起点）与
   /// `AgentEnd`（构造 payload 入队），其余事件零成本忽略。
   ///
-  /// 入队不阻塞：队列满丢最旧并记 warn（设计决策九）。绝不 panic。
+  /// 入队不阻塞：队列满丢最旧并记 warn。绝不 panic。
   pub fn observe(&self, session_key: &str, event: &AgentEvent) {
     match event {
       AgentEvent::AgentStart => {
@@ -333,7 +333,7 @@ async fn deliver_with_retries(
   endpoint: &WebhookEndpointConfig,
   payload: &WebhookPayload,
 ) {
-  // DNS 复验（设计决策九 / 风险五）：每次投递前重新解析并复验 IP，
+  // DNS 复验：每次投递前重新解析并复验 IP，
   // 不信任装配期结果；失败即丢弃，不重试。
   if !endpoint.allow_private_hosts
     && let Err(reason) = recheck_endpoint_addr(&endpoint.host).await
@@ -397,7 +397,7 @@ async fn deliver_with_retries(
       tokio::time::sleep(jittered_backoff(endpoint.backoff, attempt)).await;
     }
   }
-  // 全部重试耗尽：留一条可检索的最终失败记录（设计决策五）。
+  // 全部重试耗尽：留一条可检索的最终失败记录。
   tracing::warn!(
     session_key = %payload.session_key,
     host = %endpoint.host,

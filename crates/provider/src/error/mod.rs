@@ -226,7 +226,7 @@ pub fn from_http(status: u16, body: &str) -> RiboError {
 
 /// 由 `reqwest::Error` 映射为 PreStream 错误。
 ///
-/// # ⚠️ 仅限建流阶段
+/// # 仅限建流阶段
 ///
 /// **流式阶段禁止调用本函数**。流内的 reqwest 错误（例如 SSE 帧解码失败、
 /// 响应体传输中断）应直接通过 `producer.error(StopReason::Error, .., Some(code))`

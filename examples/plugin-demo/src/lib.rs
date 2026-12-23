@@ -53,7 +53,7 @@ mod guest {
     ///
     /// - config 经 args 信封由宿主注入，`ribo::config()` 透明读取；
     /// - `storage::get` 的 `Ok(None)` = key 不存在（首次调用），
-    ///   用 `unwrap_or(0)` 而非报错（v0.8.1 P1-2）。
+    ///   用 `unwrap_or(0)` 而非报错。
     #[ribo_tool(
       name = "greet",
       description = "Greets a name with a configurable prefix, counting visits in storage",

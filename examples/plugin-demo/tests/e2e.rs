@@ -632,8 +632,8 @@ async fn concurrent_cancel_does_not_kill_others() {
 }
 
 /// 场景 11（PDK 分配器专项）：512KB 大参数 echo——guest
-/// 堆（dlmalloc）大幅增长 + 宿主写回 ABI 缓冲的场景，复验 v0.8.5
-/// 「bump 与 dlmalloc 重叠」修复不再回归（`Value` 索引与字符串完整）。
+/// 堆（dlmalloc）大幅增长 + 宿主写回 ABI 缓冲的场景，防止
+/// 「bump 与 dlmalloc 重叠」类内存损坏回归（`Value` 索引与字符串完整）。
 /// 多工具宏展开（echo/greet/spin/fetch 四工具收集）已由场景 1 覆盖。
 #[tokio::test]
 async fn large_payload_echo_roundtrip() {

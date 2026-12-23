@@ -653,7 +653,7 @@ URL 装配期校验：只接受 `http` / `https`；scheme 缺失、主机名空�
 `settings.toml` / `auth.toml` / `trusted_projects.toml` / `grants.toml` /
 只读挂载点，见[用户级配置（全局域）](./global.md)。`audit/` 目录是
 审计日志落点（见[审计与授权](./audit-grants.md)）：审计默认开启、
-**无关闭开关**（验收即不可关闭，只能定位目录），随 Global 域生效。
+**无关闭开关**（只能定位目录），随 Global 域生效。
 
 ### global.enabled
 

@@ -294,8 +294,7 @@ mod tests {
   }
 
   // 场景：符号链接按链接自身移动，不跟随到目标。
-  // 预期：链接被移动到新名字，目标文件留在原位且内容不变
-  // （ai_0033 §4.3 场景 6 的 move 侧验证）。
+  // 预期：链接被移动到新名字，目标文件留在原位且内容不变。
   #[cfg(unix)]
   #[tokio::test]
   async fn moves_symlink_itself_not_target() {

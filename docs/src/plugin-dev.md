@@ -108,7 +108,7 @@ mod plugin {
 插件解决「工具面」扩展；当扩展点在「模型面」（企业内网协议、私有网关、测试桩）时，宿主实现
 `ra_provider::traits::Provider` trait，并通过装配入口注册进 Gateway。
 
-注册纪律（D2）：注册只发生在装配层，Gateway 是唯一持有者，Agent 只见 Gateway。注册实例与内置
+注册纪律：注册只发生在装配层，Gateway 是唯一持有者，Agent 只见 Gateway。注册实例与内置
 适配器同批受网关校验约束——模型列表不能为空、模型归属须与 provider id 一致、自带重试的实现会被
 拒绝（`provider.retry_provider_refused`），重复 ID 报 `provider.duplicate_provider`，任一失败
 启动即终止。

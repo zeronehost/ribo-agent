@@ -243,7 +243,7 @@ mod tests {
   }
 
   // 场景：符号链接按链接自身删除，不跟随到目标。
-  // 预期：链接被删除，目标文件原样保留（ai_0033 §4.3 场景 6 的 rm 侧验证）。
+  // 预期：链接被删除，目标文件原样保留。
   #[cfg(unix)]
   #[tokio::test]
   async fn removes_symlink_itself_not_target() {
