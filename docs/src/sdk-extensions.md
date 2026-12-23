@@ -6,7 +6,7 @@
 
 - **原生扩展（本页）**：工具与钩子以普通 Rust trait 实现，随宿主一起编译，适合自有代码、闭源内部扩展。
 - **wasm 插件**：独立构建 `.wasm` 组件，经组件 ABI 调用，适合第三方分发与故障隔离。
-- 消息内容扩展不需要本机制：仅 UI 可见的消息用 `MessageVisibility::UiOnly`（见第 23 项交付的可见性过滤）。
+- 消息内容扩展不需要本机制：仅 UI 可见的消息用 `MessageVisibility::UiOnly`，可见性过滤见[项目开发指南](./development.md)。
 
 ## 扩展接口
 
@@ -55,7 +55,7 @@ let session = assemble_with_extensions(
 )?;
 ```
 
-扩展登记的工具进入 `ToolManager`（与内置工具同一检索、审批、熔断路径），钩子追加到决策钩子链尾。注册接口只在外围装配层，`Agent` 不直接持有 provider 或扩展（D2 约束）。
+扩展登记的工具进入 `ToolManager`（与内置工具同一检索、审批、熔断路径），钩子追加到决策钩子链尾。注册接口只在外围装配层，`Agent` 不直接持有 provider 或扩展。
 
 ## 完整示例
 

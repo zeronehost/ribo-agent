@@ -476,7 +476,7 @@ note = "编辑操作一律拒绝"
 边界约定（第一版写死）：
 
 - **脱敏只改上下文展示副本**：会话转录、工具参数执行真值都不受影响——`ra-tools` 的 schema 校验针对未脱敏的原对象，因此脱敏不会破坏参数校验；
-- **按键名脱敏，不扫描正文**：只有结构化 JSON 展示值（当前是工具结果的 `details` 字段）按敏感键名替换为 `<redacted>`，纯文本正文不扫描、不脱敏；值里裸写的敏感内容（没有敏感键名包裹）抓不到；
+- **两路脱敏，只作用于工具结果**：结构化 JSON 展示值（工具结果的 `details` 字段）按敏感键名替换为 `<redacted>`；`content` 文本块用窄值级正则替换高置信度凭据值（`sk-` / `pk-` 前缀长串、`Bearer` token、四个独立键名 `x-token` / `api_key` / `password` / `token` 的显式赋值）为 `[REDACTED]`，只替换值不替换键。单个文本块扫描上限 64 KiB（UTF-8 字节数），超限跳过扫描并记 warn（只记块长度），被跳过的块不脱敏；用户消息正文不脱敏，不满足阈值的短串与非高置信度凭据形态不替换；
 - **注入检测只做标记与记录**：纯规则（指令覆盖 / 伪装系统角色 / 密钥外传三类最小短语集），命中只记 warn 日志（记规则 ID 不记正文），不拒绝输入、不向系统提示追加任何文本——追加会随命中结果逐轮变化，破坏 system 段 prompt caching；
 - **助手消息不处理**：模型自己生成的内容不做脱敏与检测。
 
@@ -485,7 +485,7 @@ note = "编辑操作一律拒绝"
 - 类型：`bool`
 - 默认值：`true`
 
-是否对结构化 JSON 展示值做敏感字段脱敏。键名判定与审计摘要（见[审计与授权](./audit-grants.md#脱敏)）共用同一口径：键名含 `password` / `token` / `secret` / `api_key` / `credential`（大小写不敏感、连字符归一为下划线）即命中。
+是否对工具结果做脱敏，覆盖 `details` 的敏感键名与 `content` 文本块的高置信度凭据值两路。键名判定与审计摘要（见[审计与授权](./audit-grants.md#脱敏)）共用同一口径：键名含 `password` / `token` / `secret` / `api_key` / `credential`（大小写不敏感、连字符归一为下划线）即命中；正文值正则只匹配 `sk-` / `pk-` 前缀 20–128 字符、`Bearer` 后 16–256 字符，以及 `x-token` / `api_key` / `password` / `token` 独立键名后 8–256 字符的赋值，单块扫描上限 64 KiB。
 
 ### input_guard.injection
 
@@ -554,7 +554,7 @@ SSE 客户端断开时是否取消进行中的回合（仅 `?stream=1` 的单次
 - **只投递终态**：仅 `agent_end` 一个标签；`events` 里填其他标签会被忽略（记 debug 日志，不报错）。细粒度事件流请走 serve 模式的 SSE。
 - **payload 固定白名单**：`event`（固定 `agent_end`）、`session_key`、`timestamp`、`status`（`completed` / `aborted` / `failed`）、`stats`（`message_count` / `tool_call_count` / `duration_ms`）。不携带消息正文、工具参数、模型名与 URL。
 - **失败不阻塞主流程**：投递走后台任务，端点挂掉不影响回合。网络错误与 5xx 按配置重试（指数退避 + 抖动，封顶 30s），4xx 不重试；重试耗尽记 warn 日志（session key、host、错误类型），不做离线补发。
-- **鉴权只做静态 bearer**：`auth_token` 展开后作为 `Authorization: Bearer <token>` 发出。**不做 HMAC 签名与防重放**，跨信任域投递需求另行评估。
+- **鉴权只做静态 bearer**：`auth_token` 展开后作为 `Authorization: Bearer <token>` 发出。**不做 HMAC 签名与防重放**，不放行跨信任域投递，只支持同信任域端点；多租户或跨信任域投递需求需另立鉴权方案。
 - **多租户边界**：端点配置是进程级的，serve 模式下所有会话都往同一组端点投递（payload 里以 `session_key` 区分）。
 
 ### webhooks.endpoints
@@ -585,7 +585,7 @@ URL 装配期校验：只接受 `http` / `https`；scheme 缺失、主机名空�
 - 类型：`bool`
 - 默认值：`false`
 
-是否允许内网 / 回环 / 链路本地目标地址。`false` 时装配期校验 host 解析结果，且**每次投递前重新解析并复验 IP**（防 DNS rebinding），命中私网地址即拒绝启动或丢弃投递。本地与内网 CI 需显式置 `true`（并自行承担内网端点的信任边界）。公网部署保持 `false`。
+是否允许内网 / 回环 / 链路本地目标地址。`false` 时装配期校验 host 解析结果，且**每次投递前重新解析并复验 IP**，命中私网地址即拒绝启动或丢弃投递；这是缓解措施，**不承诺防 DNS rebinding 竞态**（复验通过的 IP 未钉住，reqwest 连接时仍会再解析，存在 TOCTOU 窗口），公网多用户部署前需重新评估。本地与内网 CI 需显式置 `true`，该开关等价于用户显式信任目标地址；与静态 bearer 组合时意味着 token 会发往显式放行的任意地址，两者不互相抵消。公网部署保持 `false`。
 
 ### webhooks.max_concurrency
 
@@ -653,7 +653,7 @@ URL 装配期校验：只接受 `http` / `https`；scheme 缺失、主机名空�
 `settings.toml` / `auth.toml` / `trusted_projects.toml` / `grants.toml` /
 只读挂载点，见[用户级配置（全局域）](./global.md)。`audit/` 目录是
 审计日志落点（见[审计与授权](./audit-grants.md)）：审计默认开启、
-**无关闭开关**（验收即不可关闭，只能定位目录），随 Global 域生效。
+**无关闭开关**（只能定位目录），随 Global 域生效。
 
 ### global.enabled
 

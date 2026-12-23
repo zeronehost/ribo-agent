@@ -42,7 +42,7 @@ pub fn build(
   // 避免字符串 / block 数组两种形态在多处分别处理。
   // 缓存生效判定：请求级 `options.cache_control` 显式设置时优先；
   // 未设置时按 per-provider 兼容开关 `compat.prompt_cache` 补缺省标记
-  //（决策六：开关只在该 provider 生效，其他 provider 不开是正常状态）。
+  //（开关只在该 provider 生效，其他 provider 不开是正常状态）。
   let cache = options
     .cache_control
     .clone()
@@ -68,7 +68,7 @@ pub fn build(
 
   if let Some(text) = system {
     // `cache_control` 必须落在 system content block 的 text block 上
-    //（决策七）：消息顶层或字符串形态上的标记会被服务端静默忽略。
+    //（消息顶层或字符串形态上的标记会被服务端静默忽略）。
     // 无缓存标记时保持字符串形态，与未引入本特性前逐字段一致。
     match cache {
       Some(c) if c.scope == CacheScope::System => {
@@ -490,8 +490,8 @@ mod tests {
   /// 场景：compat.prompt_cache 开启（per-provider 缓存开关）。
   ///
   /// 预期：system 从字符串变为 content block 数组，`cache_control`
-  /// 落在 text block 内（决策七：消息顶层或字符串形态会被服务端
-  /// 静默忽略，所以断言必须走 JSON 路径，不能只看字段存在）。
+  /// 落在 text block 内（消息顶层或字符串形态会被服务端静默忽略，
+  /// 所以断言必须走 JSON 路径，不能只看字段存在）。
   #[test]
   fn build_prompt_cache_marks_system_text_block() {
     init();

@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 /// 跨重启持久化的摘要缓存（JSONL `compaction` 记录承载的字段）。
 ///
 /// `summary_json` 是新增的可选字段：旧记录没有该字段（反序列化为
-/// `None`），旧程序读新记录时 serde 默认忽略未知字段——两侧兼容已核实
+/// `None`），旧程序读新记录时 serde 默认忽略未知字段，两侧兼容
 /// （读侧 `CompactionRecord` 未启用 `deny_unknown_fields`）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompactionCache {

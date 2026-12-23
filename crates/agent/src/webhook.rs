@@ -1,12 +1,12 @@
 //! Webhook egress：把终态事件（`AgentEnd`）以固定 payload 投递到外部
 //! HTTP 端点（CI / 告警）。
 //!
-//! 设计要点（对应 `todo/v2/63` 设计决策四~十）：
+//! 设计要点：
 //!
 //! - **payload 白名单**：只投递 `event` / `session_key` / `timestamp` /
-//!   `status` / `stats` 五个字段，`stats` 只含纯统计——不携带消息正文、
-//!   工具参数、模型名与 URL，杜绝数据外泄口。任何新增字段必须走设计
-//!   评审，不允许直接序列化事件。
+//!   `status` / `stats` 五个字段，`stats` 只含纯统计，不携带消息正文、
+//!   工具参数、模型名与 URL，杜绝数据外泄口。任何新增字段必须先行确认
+//!   设计，不允许直接序列化事件。
 //! - **旁路通道**：[`WebhookEgress`] 由 [`SessionEventHub`](crate::emit::SessionEventHub)
 //!   持有（与插件订阅平级的独立 egress），`observe` 只做入队
 //!   （有界队列满丢最旧 + warn），网络 IO 全部在后台 task，不阻塞事件分发。
@@ -36,7 +36,7 @@ use crate::{events::AgentEvent, types::LoopOutcome};
 /// 突发；再大只是推迟丢弃，无额外收益）。
 const DEFAULT_QUEUE_CAPACITY: usize = 64;
 
-/// 退避上限（设计决策八：指数退避封顶 30s）。
+/// 退避上限：指数退避封顶 30s。
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
 
 /// 投递抖动比例（±25%）：多端点同时重试时错峰，避免退避尖峰。
@@ -61,7 +61,7 @@ pub struct WebhookEndpointConfig {
   pub allow_private_hosts: bool,
 }
 
-/// payload 统计字段（纯统计，无消息文本——设计决策四）。
+/// payload 统计字段（纯统计，无消息文本）。
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct WebhookStats {
   /// 本次运行新增消息数。
@@ -72,7 +72,7 @@ pub struct WebhookStats {
   pub duration_ms: u64,
 }
 
-/// Webhook 投递载荷：字段集合写死为白名单（设计决策四）。
+/// Webhook 投递载荷：字段集合写死为白名单。
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct WebhookPayload {
   /// 事件标签，固定 `agent_end`（第一版只投递终态）。
@@ -130,6 +130,11 @@ pub fn is_restricted_addr(ip: IpAddr) -> bool {
         || o[0] == 100 && o[1] >= 64 && o[1] <= 127 // CGNAT 100.64/10
     }
     IpAddr::V6(v6) => {
+      // 仅归一化 IPv4-mapped（::ffff:a.b.c.d）；不能用 to_ipv4()，它会把
+      // ::1 转成 0.0.0.1，而 V4 规则不判 0.0.0.1 为受限，会放行回环。
+      if let Some(v4) = v6.to_ipv4_mapped() {
+        return is_restricted_addr(IpAddr::V4(v4));
+      }
       let o = v6.octets();
       v6.is_loopback()                       // ::1
         || v6.is_unspecified()               // ::
@@ -160,7 +165,7 @@ struct EgressInner {
   capacity: usize,
   endpoints: Vec<WebhookEndpointConfig>,
   client: reqwest::Client,
-  /// 进程级并发上限（所有端点共享；设计决策八）。
+  /// 进程级并发上限（所有端点共享）。
   semaphore: Semaphore,
   /// 每会话 `AgentStart` 起点（耗时统计用）。
   starts: Mutex<HashMap<String, Instant>>,
@@ -213,7 +218,7 @@ impl WebhookEgress {
     let spawned = tokio::spawn(async move {
       consumer_loop(inner).await;
     });
-    // spawn 失败（runtime 正在关闭）视为禁用，与无 runtime 同语义。
+    // 任务已结束（如 runtime 正在关闭）视为禁用，与无 runtime 同语义。
     if spawned.is_finished() {
       return None;
     }
@@ -223,7 +228,7 @@ impl WebhookEgress {
   /// 观测会话事件：仅消费 `AgentStart`（记录耗时起点）与
   /// `AgentEnd`（构造 payload 入队），其余事件零成本忽略。
   ///
-  /// 入队不阻塞：队列满丢最旧并记 warn（设计决策九）。绝不 panic。
+  /// 入队不阻塞：队列满丢最旧并记 warn。绝不 panic。
   pub fn observe(&self, session_key: &str, event: &AgentEvent) {
     match event {
       AgentEvent::AgentStart => {
@@ -328,7 +333,7 @@ async fn deliver_with_retries(
   endpoint: &WebhookEndpointConfig,
   payload: &WebhookPayload,
 ) {
-  // DNS 复验（设计决策九 / 风险五）：每次投递前重新解析并复验 IP，
+  // DNS 复验：每次投递前重新解析并复验 IP，
   // 不信任装配期结果；失败即丢弃，不重试。
   if !endpoint.allow_private_hosts
     && let Err(reason) = recheck_endpoint_addr(&endpoint.host).await
@@ -377,13 +382,14 @@ async fn deliver_with_retries(
         );
       }
       Err(err) => {
-        // 网络 / 超时错误：可重试。只记错误类型，不落完整 URL 与 body。
+        // 网络 / 超时错误：可重试。剥离 reqwest 附带的完整 URL（可能含
+        // query 鉴权值），只记不含 URL 的错误描述与 host。
         log_retry(
           &payload.session_key,
           &endpoint.host,
           attempt,
           total_attempts,
-          &err.to_string(),
+          &safe_network_error(err),
         );
       }
     }
@@ -391,13 +397,18 @@ async fn deliver_with_retries(
       tokio::time::sleep(jittered_backoff(endpoint.backoff, attempt)).await;
     }
   }
-  // 全部重试耗尽：留一条可检索的最终失败记录（设计决策五）。
+  // 全部重试耗尽：留一条可检索的最终失败记录。
   tracing::warn!(
     session_key = %payload.session_key,
     host = %endpoint.host,
     attempts = total_attempts,
     "webhook delivery failed permanently after retries"
   );
+}
+
+/// 剥离 reqwest 网络错误附带的完整 URL，避免 query 鉴权值进入日志。
+fn safe_network_error(err: reqwest::Error) -> String {
+  err.without_url().to_string()
 }
 
 /// 重试日志（中间尝试不刷屏：debug，最终失败才 warn——见上）。
@@ -576,8 +587,10 @@ mod tests {
     assert_eq!(stats.tool_call_count, 1);
   }
 
-  // 场景：私网 / 回环 / 链路本地地址判定。
-  // 预期：受限地址全部命中；公网样例不命中。
+  // 场景：私网 / 回环 / 链路本地地址判定及 IPv4-mapped IPv6 归一化。
+  // 预期：V4 覆盖 127/8、10/8、172.16/12、192.168/16、169.254/16、
+  // 100.64/10 与 0.0.0.0（不覆盖 0.0.0.1）；V6 的 ::1 / :: 与 mapped
+  // 受限地址全部命中；公网样例不命中。
   #[test]
   fn restricted_addr_detection() {
     let restricted = [
@@ -594,12 +607,16 @@ mod tests {
       "fc00::1",
       "fd12:3456::1",
       "fe80::1",
+      "::ffff:127.0.0.1",
+      "::ffff:10.0.0.1",
+      "::ffff:169.254.169.254",
+      "::ffff:100.64.0.1",
     ];
     for raw in restricted {
       let ip: IpAddr = raw.parse().expect("valid ip");
       assert!(is_restricted_addr(ip), "{raw} 应判为受限地址");
     }
-    let public = ["8.8.8.8", "1.1.1.1", "2606:4700::1111"];
+    let public = ["8.8.8.8", "1.1.1.1", "2606:4700::1111", "::ffff:1.1.1.1"];
     for raw in public {
       let ip: IpAddr = raw.parse().expect("valid ip");
       assert!(!is_restricted_addr(ip), "{raw} 不应判为受限地址");
@@ -854,5 +871,45 @@ mod tests {
     // 等待队列消化：100 条投递按并发 1、每条 300ms 会超时；
     // 这里只验证入队不阻塞与丢弃不 panic，等待首批处理即可。
     wait_for(&server.requests, 1).await;
+  }
+
+  // 场景：网络错误日志不得携带完整 URL 与 query 鉴权值。
+  // 预期：真实 reqwest 连接错误经 safe_network_error 剥离后，写入日志的
+  // 文本不含 "://" 与 query token。直接捕获 tracing 事件在并行测试中
+  // 会因 callsite interest 缓存竞态漏采，因此固定纯函数输出。
+  #[tokio::test]
+  async fn network_error_log_does_not_leak_url_or_query_token() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    drop(listener);
+    let client = reqwest::Client::builder()
+      .redirect(reqwest::redirect::Policy::none())
+      .build()
+      .expect("client");
+    let err = client
+      .post(format!("http://{addr}/hook?token=secret-xyz"))
+      .timeout(Duration::from_millis(200))
+      .send()
+      .await
+      .expect_err("unreachable endpoint");
+    let safe = safe_network_error(err);
+    assert!(!safe.is_empty());
+    assert!(!safe.contains("://"), "{safe}");
+    assert!(!safe.contains("secret-xyz"), "{safe}");
+  }
+
+  // 场景：allow_private_hosts = true 时投递前复验跳过。
+  // 预期：host=localhost（解析到回环）仍构造成功且 mock server 收到
+  // 一次投递，与 false 时的 dns_recheck_drops_restricted_resolution 对照。
+  #[tokio::test]
+  async fn allow_private_hosts_skips_dns_recheck() {
+    let server = MockServer::start(vec!["HTTP/1.1 200 OK"], None);
+    let mut cfg = endpoint(&server.url(), true);
+    cfg.host = "localhost".to_string();
+    let egress = WebhookEgress::spawn(vec![cfg], 4).expect("egress spawned");
+
+    egress.observe("s1", &agent_end(LoopOutcome::Completed, "s1"));
+    wait_for(&server.requests, 1).await;
+    assert_eq!(server.count(), 1, "允许私网时应跳过复验并完成投递");
   }
 }

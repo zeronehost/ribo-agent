@@ -1,4 +1,5 @@
-use std::{path::Path, sync::Arc};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use ra_core::{
   error::RiboResult,
@@ -26,6 +27,8 @@ pub struct CopyTool {
   schema: ToolSchema,
   /// 沙箱根。
   root: FsRoot,
+  /// 覆盖备份的基目录：仅测试注入；生产恒为 `None`，取系统临时目录。
+  backup_base: Option<PathBuf>,
 }
 
 impl CopyTool {
@@ -51,7 +54,22 @@ impl CopyTool {
         constrained_sampling: None,
       },
       root,
+      backup_base: None,
     }
+  }
+
+  /// 测试构造器：注入备份基目录，避免并行测试共用系统临时目录互相污染。
+  #[cfg(test)]
+  pub(super) fn with_backup_base(root: FsRoot, backup_base: PathBuf) -> Self {
+    Self {
+      backup_base: Some(backup_base),
+      ..Self::new(root)
+    }
+  }
+
+  /// 备份基目录：测试注入优先，否则系统临时目录。
+  fn backup_base(&self) -> PathBuf {
+    self.backup_base.clone().unwrap_or_else(std::env::temp_dir)
   }
 }
 
@@ -125,9 +143,107 @@ async fn copy_dir(
   Ok(())
 }
 
+/// 覆盖前的目标备份：工具私有临时目录 + 备份文件路径。
+struct Backup {
+  /// 工具私有备份目录，仅含本次备份文件。
+  dir: PathBuf,
+  /// 备份文件完整路径。
+  file: PathBuf,
+  /// 目标原权限位：备份文件收紧到 0600 后，恢复时回写该权限位，
+  /// 避免连带改写目标权限（仅 Unix 需要）。
+  #[cfg(unix)]
+  original_mode: u32,
+}
+
+/// 建立覆盖前的目标备份：在基目录下创建工具私有目录并复制目标
+/// 原内容。
+///
+/// - 目录名 `ribo-copy-backup-{pid}-{nanos}`，`create_dir`（非
+///   `create_dir_all`）创建：拒绝碰撞，也避免误入他人预建的符号
+///   链接目录；Unix 在创建时就带 0700，不留「先建后 chmod」的
+///   开放窗口。
+/// - 备份文件显式收紧权限（Unix 0600）：`tokio::fs::copy` 会保留
+///   源文件权限，不能只依赖目录 0700；Windows 依赖当前用户临时
+///   目录隔离，不设只读属性（会导致清理失败）。
+/// - 任一步失败：清理半份备份后返回错误，目标尚未被修改。
+///
+/// # Errors
+/// 目录创建、备份复制或权限收紧失败时返回 io 错误。
+async fn create_backup(to: &Path, base: &Path) -> std::io::Result<Backup> {
+  let nanos = std::time::SystemTime::now()
+    .duration_since(std::time::UNIX_EPOCH)
+    .map(|d| d.as_nanos())
+    .unwrap_or_default();
+  let dir =
+    base.join(format!("ribo-copy-backup-{}-{nanos}", std::process::id()));
+  #[cfg(unix)]
+  {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
+  }
+  #[cfg(not(unix))]
+  std::fs::DirBuilder::new().create(&dir)?;
+  let file = dir.join(to.file_name().unwrap_or_default());
+
+  if let Err(e) = tokio::fs::copy(to, &file).await {
+    let _ = tokio::fs::remove_file(&file).await;
+    let _ = tokio::fs::remove_dir(&dir).await;
+    return Err(e);
+  }
+  #[cfg(unix)]
+  {
+    use std::os::unix::fs::PermissionsExt;
+    let original_mode = match tokio::fs::symlink_metadata(to).await {
+      Ok(meta) => meta.permissions().mode(),
+      Err(e) => {
+        let _ = tokio::fs::remove_file(&file).await;
+        let _ = tokio::fs::remove_dir(&dir).await;
+        return Err(e);
+      }
+    };
+    if let Err(e) =
+      tokio::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600))
+        .await
+    {
+      let _ = tokio::fs::remove_file(&file).await;
+      let _ = tokio::fs::remove_dir(&dir).await;
+      return Err(e);
+    }
+    return Ok(Backup {
+      dir,
+      file,
+      original_mode,
+    });
+  }
+  #[cfg(not(unix))]
+  Ok(Backup { dir, file })
+}
+
+/// 清理备份：先删备份文件再删私有目录。清理失败保留残留并记
+/// warn，日志只记临时路径与错误，不记文件正文。
+async fn cleanup_backup(backup: &Backup) {
+  if let Err(e) = tokio::fs::remove_file(&backup.file).await {
+    tracing::warn!(
+      error = %e,
+      backup = %backup.file.display(),
+      "copy backup file cleanup failed"
+    );
+    // 文件仍在，目录一并保留以便排查
+    return;
+  }
+  if let Err(e) = tokio::fs::remove_dir(&backup.dir).await {
+    tracing::warn!(
+      error = %e,
+      backup = %backup.dir.display(),
+      "copy backup directory cleanup failed"
+    );
+  }
+}
+
 /// 复制失败后的回滚：把目标恢复到操作前状态（成功路径不调用）。
 ///
-/// - 有备份（文件源 + `overwrite = true`）：恢复原文件内容，删备份；
+/// - 有备份（文件源 + `overwrite = true`）：恢复原文件内容并回写
+///   原权限位，删临时备份；恢复失败时临时备份保留在系统临时目录；
 /// - 目录源（目标为本次新建）：整体删除目标子树——子树全部为本次
 ///   复制产出的普通文件 / 目录（`copy_dir` 拒绝符号链接），删除不
 ///   跟随链接，不会波及源侧内容；
@@ -136,12 +252,21 @@ async fn copy_dir(
 /// 目标本就未创建（`NotFound`）视为已回滚，不算错误。
 async fn rollback_copy(
   to: &Path,
-  backup: Option<&Path>,
+  backup: Option<&Backup>,
   was_dir: bool,
 ) -> std::io::Result<()> {
-  if let Some(backup_path) = backup {
-    tokio::fs::copy(backup_path, to).await?;
-    tokio::fs::remove_file(backup_path).await?;
+  if let Some(b) = backup {
+    tokio::fs::copy(&b.file, to).await?;
+    #[cfg(unix)]
+    {
+      use std::os::unix::fs::PermissionsExt;
+      tokio::fs::set_permissions(
+        to,
+        std::fs::Permissions::from_mode(b.original_mode),
+      )
+      .await?;
+    }
+    cleanup_backup(b).await;
     return Ok(());
   }
   match tokio::fs::symlink_metadata(to).await {
@@ -152,25 +277,20 @@ async fn rollback_copy(
   }
 }
 
-/// 复制阶段的统一回滚出口包装：成功清理备份，失败（含取消）恢复
-/// 目标到操作前状态。回滚 / 清理失败只记 warn，不改变主错误。
+/// 复制阶段的统一回滚出口包装：成功清理临时备份，失败（含取消）
+/// 恢复目标到操作前状态。恢复 / 清理失败只记 warn，不改变主错误；
+/// 清理失败的残留留在系统临时目录，不污染工作区。
 async fn copy_with_rollback(
   copy: impl std::future::Future<Output = RiboResult<()>>,
   to: &Path,
-  backup: Option<&Path>,
+  backup: Option<&Backup>,
   was_dir: bool,
 ) -> RiboResult<()> {
   match copy.await {
     Ok(()) => {
       // 成功提交：清理临时备份（失败不影响主结果）
-      if let Some(backup_path) = backup
-        && let Err(e) = tokio::fs::remove_file(backup_path).await
-      {
-        tracing::warn!(
-          error = %e,
-          backup = %backup_path.display(),
-          "copy backup cleanup failed"
-        );
+      if let Some(b) = backup {
+        cleanup_backup(b).await;
       }
       Ok(())
     }
@@ -210,7 +330,7 @@ impl AgentTool for CopyTool {
       invalid_arguments("copy", "field 'destination' must be a string")
     })?;
     let overwrite = args["overwrite"].as_bool().unwrap_or(false);
-    let from = self.root.resolve_for_write(source, "copy")?;
+    let from = self.root.resolve_source_no_follow(source, "copy")?;
     let to = self.root.resolve_for_write(destination, "copy")?;
     if self.root.is_root_target(&from) || self.root.is_root_target(&to) {
       return Err(invalid_arguments(
@@ -234,6 +354,12 @@ impl AgentTool for CopyTool {
       };
       exec_failed("copy", reason)
     })?;
+    if meta.file_type().is_symlink() {
+      return Err(exec_failed(
+        "copy",
+        format!("symbolic link source not supported: {source}"),
+      ));
+    }
     if meta.is_dir() && overwrite {
       return Err(invalid_arguments(
         "copy",
@@ -264,28 +390,15 @@ impl AgentTool for CopyTool {
       ));
     }
     // ===== 复制阶段（统一回滚出口）=====
-    // overwrite=true 时目标为已存在文件：先备份原内容到同目录临时
-    // 文件（随机后缀防冲突），失败恢复、成功清理；overwrite=false
-    // 目标为本次新建，失败整体删除。取消与错误走同一出口，不留半成品。
+    // overwrite=true 时目标为已存在文件：先把原内容备份到系统临时
+    // 目录的工具私有子目录（pid + 纳秒防冲突），失败恢复、成功清理；
+    // overwrite=false 目标为本次新建，失败整体删除。取消与错误走同
+    // 一出口，不留半成品。
     let backup = if overwrite {
-      let name = to
-        .file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_default();
-      let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or_default();
-      let backup_path = to
-        .parent()
-        .unwrap_or(Path::new("."))
-        .join(format!("{name}.ribo-copy-backup-{nanos}"));
-      let backup_result = tokio::fs::copy(&to, &backup_path).await;
-      match backup_result {
-        Ok(_) => Some(backup_path),
+      let base = self.backup_base();
+      match create_backup(&to, &base).await {
+        Ok(b) => Some(b),
         Err(e) => {
-          // 备份失败即中止：目标尚未被修改，清理可能的半份备份
-          let _ = tokio::fs::remove_file(&backup_path).await;
           return Err(exec_failed(
             "copy",
             format!(
@@ -311,7 +424,7 @@ impl AgentTool for CopyTool {
         })
       })
     };
-    copy_with_rollback(copy_result, &to, backup.as_deref(), meta.is_dir())
+    copy_with_rollback(copy_result, &to, backup.as_ref(), meta.is_dir())
       .await?;
     tracing::info!(source, destination, entries, "copy tool: target copied");
     Ok(ToolExecutionResult {
@@ -347,6 +460,33 @@ mod tests {
     let tmp = TempRoot::new(tag);
     let root = FsRoot::new(tmp.path()).expect("temp sandbox root exists");
     (tmp, create_copy_tool(&root))
+  }
+
+  // 注入备份基目录的工具：备份落在沙箱内独立子目录，避免并行测试
+  // 共用系统临时目录互相污染，同时便于断言清理与权限。
+  fn copy_tool_with_backup_base(
+    tag: &str,
+  ) -> (TempRoot, PathBuf, Arc<dyn AgentTool>) {
+    let tmp = TempRoot::new(tag);
+    let base = tmp.path().join("backup-base");
+    std::fs::create_dir_all(&base).expect("seed backup base");
+    let root = FsRoot::new(tmp.path()).expect("temp sandbox root exists");
+    let tool = Arc::new(CopyTool::with_backup_base(root, base.clone()));
+    (tmp, base, tool)
+  }
+
+  // 断言目录中没有 `*.ribo-copy-backup-*` 残留。
+  fn assert_no_backup_in_dir(dir: &Path, context: &str) {
+    let leftovers: Vec<String> = std::fs::read_dir(dir)
+      .unwrap_or_else(|e| panic!("{context}: read dir failed: {e}"))
+      .filter_map(|e| e.ok())
+      .filter(|e| e.file_name().to_string_lossy().contains("ribo-copy-backup"))
+      .map(|e| e.file_name().to_string_lossy().to_string())
+      .collect();
+    assert!(
+      leftovers.is_empty(),
+      "{context}: 备份应清理干净: {leftovers:?}"
+    );
   }
 
   fn first_text(result: &ToolExecutionResult) -> &str {
@@ -497,6 +637,31 @@ mod tests {
     assert!(src.exists(), "源目录必须原样保留");
   }
 
+  // 场景：目录源超过递归深度上限（MAX_COPY_DEPTH = 10）。
+  // 预期：报 tool.exec_failed，目标目录整体回滚，不留半成品。
+  #[tokio::test]
+  async fn copy_depth_limit_rolls_back() {
+    let (tmp, tool) = copy_tool("copy-depth");
+    let mut path = tmp.path().to_path_buf();
+    for i in 0..12 {
+      path = path.join(format!("d{i}"));
+    }
+    std::fs::create_dir_all(&path).expect("seed 12-level deep dirs");
+    let err = tool
+      .execute(
+        "call-1",
+        json!({ "source": "d0", "destination": "deep-dst" }),
+        &ToolContext::detached(),
+      )
+      .await
+      .unwrap_err();
+    assert_eq!(err.code(), EXEC_FAILED);
+    assert!(
+      !tmp.path().join("deep-dst").exists(),
+      "深度超限后目标目录不应残留"
+    );
+  }
+
   // 场景：目录树中途遇到符号链接报错（部分条目已复制）。
   // 预期：同一回滚出口生效，目标目录整体不存在。
   // 注：copy_dir 对每个条目先查取消再复制，取消与错误走同一出口，
@@ -546,16 +711,23 @@ mod tests {
   }
 
   // 场景：覆盖失败恢复原目标内容。
-  // 构造：源为断链符号链接——前置校验（symlink_metadata 不跟随）通过，
-  // 实际复制时读源失败；备份已建立，失败后恢复。
-  // 平台分支：Unix 用断链 symlink；Windows 用共享模式独占打开源文件
-  // 使 CopyFileExW 报共享冲突。两套构造断言一致。
+  // 构造：源文件存在但读失败——备份已建立，复制阶段失败后恢复原目标。
+  // 平台分支：Unix 用 000 权限使读取报 PermissionDenied（要求非 root 运行）；
+  // Windows 用共享模式独占打开源文件使 CopyFileExW 报共享冲突。
+  // 附带断言：目标父目录无备份残留，临时备份在恢复成功后清理。
   #[cfg(unix)]
   #[tokio::test]
   async fn copy_overwrite_failure_restores_original() {
-    let (tmp, tool) = copy_tool("copy-restore");
-    std::os::unix::fs::symlink("/nonexistent-target", tmp.path().join("a"))
-      .expect("seed broken symlink");
+    use std::os::unix::fs::PermissionsExt;
+    let (tmp, base, tool) = copy_tool_with_backup_base("copy-restore");
+    let source = tmp.path().join("a");
+    std::fs::write(&source, "new").expect("seed source");
+    std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o000))
+      .expect("chmod source");
+    assert!(
+      std::fs::File::open(&source).is_err(),
+      "测试要求以非 root 用户运行，使 000 权限源文件不可读"
+    );
     std::fs::write(tmp.path().join("b"), "old").expect("seed target");
     let err = tool
       .execute(
@@ -575,14 +747,59 @@ mod tests {
       "old",
       "覆盖失败后原目标内容应恢复"
     );
-    // 临时备份与目标同目录：失败恢复后必须清理，不留扫描残留
-    let leftovers: Vec<String> = std::fs::read_dir(tmp.path())
-      .expect("read sandbox")
-      .filter_map(|e| e.ok())
-      .filter(|e| e.file_name().to_string_lossy().contains("ribo-copy-backup"))
-      .map(|e| e.file_name().to_string_lossy().to_string())
-      .collect();
-    assert!(leftovers.is_empty(), "备份应清理干净: {leftovers:?}");
+    // 目标父目录不出现备份文件，临时备份在恢复成功后清理
+    assert_no_backup_in_dir(tmp.path(), "失败恢复后目标目录");
+    assert_no_backup_in_dir(&base, "失败恢复后临时备份基目录");
+  }
+
+  // 场景：源为符号链接（copy 不跟随符号链接）——断链或指向沙箱内文件都拒绝；
+  // 父目录中的外指符号链接仍由沙箱路径校验拦下。
+  // 预期：符号链接源返回 tool.exec_failed，越界父目录返回
+  // tool.invalid_arguments，目标文件保持原样。
+  #[cfg(unix)]
+  #[tokio::test]
+  async fn copy_symlink_source_is_rejected() {
+    let (tmp, tool) = copy_tool("copy-symlink-source");
+    std::fs::write(tmp.path().join("target"), "secret").expect("seed target");
+    std::os::unix::fs::symlink("target", tmp.path().join("link"))
+      .expect("seed symlink");
+    std::os::unix::fs::symlink(
+      "/nonexistent-target",
+      tmp.path().join("broken"),
+    )
+    .expect("seed broken symlink");
+    std::os::unix::fs::symlink("/tmp", tmp.path().join("outside"))
+      .expect("seed outside symlink");
+    std::fs::write(tmp.path().join("dst"), "old").expect("seed target file");
+    for source in ["link", "broken"] {
+      let err = tool
+        .execute(
+          "call-1",
+          json!({ "source": source, "destination": "dst", "overwrite": true }),
+          &ToolContext::detached(),
+        )
+        .await
+        .unwrap_err();
+      assert_eq!(err.code(), EXEC_FAILED, "符号链接源 {source} 应被拒绝");
+    }
+    let err = tool
+      .execute(
+        "call-1",
+        json!({
+          "source": "outside/any-file",
+          "destination": "dst",
+          "overwrite": true
+        }),
+        &ToolContext::detached(),
+      )
+      .await
+      .unwrap_err();
+    assert_eq!(err.code(), "tool.invalid_arguments");
+    assert_eq!(
+      std::fs::read_to_string(tmp.path().join("dst")).expect("kept"),
+      "old",
+      "被拒绝的复制不应改动目标"
+    );
   }
 
   // 场景：目录源 + overwrite=true——目录源不支持覆盖（现有约束），
@@ -630,13 +847,29 @@ mod tests {
       std::fs::read_to_string(tmp.path().join("b")).expect("overwritten"),
       "new"
     );
-    let leftovers: Vec<String> = std::fs::read_dir(tmp.path())
-      .expect("read sandbox")
-      .filter_map(|e| e.ok())
-      .filter(|e| e.file_name().to_string_lossy().contains("ribo-copy-backup"))
-      .map(|e| e.file_name().to_string_lossy().to_string())
-      .collect();
-    assert!(leftovers.is_empty(), "备份应清理干净: {leftovers:?}");
+    assert_no_backup_in_dir(tmp.path(), "成功覆盖后目标目录");
+  }
+
+  // 场景：覆盖成功后系统临时目录里的工具私有备份目录被清理
+  // （备份已迁移出目标目录，残留检查落在注入的备份基目录上）。
+  #[tokio::test]
+  async fn copy_overwrite_success_cleans_temp_backup() {
+    let (tmp, base, tool) = copy_tool_with_backup_base("copy-temp-clean");
+    std::fs::write(tmp.path().join("a"), "new").expect("seed");
+    std::fs::write(tmp.path().join("b"), "old").expect("seed");
+    tool
+      .execute(
+        "call-1",
+        json!({ "source": "a", "destination": "b", "overwrite": true }),
+        &ToolContext::detached(),
+      )
+      .await
+      .expect("overwrite should succeed");
+    assert_eq!(
+      std::fs::read_to_string(tmp.path().join("b")).expect("overwritten"),
+      "new"
+    );
+    assert_no_backup_in_dir(&base, "成功覆盖后临时备份基目录");
   }
 
   // Windows 覆盖失败构造：零共享模式独占打开源文件持锁，
@@ -645,7 +878,7 @@ mod tests {
   #[tokio::test]
   async fn copy_overwrite_failure_restores_original() {
     use std::os::windows::fs::OpenOptionsExt;
-    let (tmp, tool) = copy_tool("copy-restore");
+    let (tmp, base, tool) = copy_tool_with_backup_base("copy-restore");
     std::fs::write(tmp.path().join("a"), "new").expect("seed source");
     std::fs::write(tmp.path().join("b"), "old").expect("seed target");
     // 持锁句柄存活期间源文件不可读 → 复制阶段失败
@@ -672,12 +905,100 @@ mod tests {
       "old",
       "覆盖失败后原目标内容应恢复"
     );
-    let leftovers: Vec<String> = std::fs::read_dir(tmp.path())
-      .expect("read sandbox")
-      .filter_map(|e| e.ok())
-      .filter(|e| e.file_name().to_string_lossy().contains("ribo-copy-backup"))
-      .map(|e| e.file_name().to_string_lossy().to_string())
-      .collect();
-    assert!(leftovers.is_empty(), "备份应清理干净: {leftovers:?}");
+    assert_no_backup_in_dir(tmp.path(), "失败恢复后目标目录");
+    assert_no_backup_in_dir(&base, "失败恢复后临时备份基目录");
+  }
+
+  // 场景：备份落在注入的基目录下且备份文件不带只读属性。
+  // 预期：Windows 依赖当前用户临时目录隔离，不设只读属性，
+  // 确保成功路径 remove_file 稳定成功；备份文件可正常删除。
+  #[cfg(windows)]
+  #[tokio::test]
+  async fn backup_file_is_not_read_only() {
+    let tmp = TempRoot::new("copy-backup-attr");
+    let base = tmp.path().join("backup-base");
+    std::fs::create_dir_all(&base).expect("seed base");
+    std::fs::write(tmp.path().join("t"), "data").expect("seed target");
+    let backup = create_backup(&tmp.path().join("t"), &base)
+      .await
+      .expect("backup should be created");
+    assert!(
+      backup.dir.starts_with(&base),
+      "备份目录应落在注入的基目录下"
+    );
+    assert!(
+      !std::fs::metadata(&backup.file)
+        .expect("backup file metadata")
+        .permissions()
+        .readonly(),
+      "备份文件不应带只读属性"
+    );
+    // 成功路径的 remove_file 必须稳定成功
+    std::fs::remove_file(&backup.file).expect("remove backup file");
+    std::fs::remove_dir(&backup.dir).expect("remove backup dir");
+  }
+
+  // 场景：备份目录与文件权限仅当前用户可读（Unix）。
+  // 预期：备份目录 0700、备份文件 0600，组与其他用户不可访问。
+  #[cfg(unix)]
+  #[tokio::test]
+  async fn backup_permissions_restricted_to_owner() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = TempRoot::new("copy-backup-perm");
+    let base = tmp.path().join("backup-base");
+    std::fs::create_dir_all(&base).expect("seed base");
+    std::fs::write(tmp.path().join("t"), "data").expect("seed target");
+    let backup = create_backup(&tmp.path().join("t"), &base)
+      .await
+      .expect("backup should be created");
+    let dir_mode = std::fs::metadata(&backup.dir)
+      .expect("backup dir metadata")
+      .permissions()
+      .mode()
+      & 0o777;
+    assert_eq!(dir_mode, 0o700, "备份目录应为 0700");
+    let file_mode = std::fs::metadata(&backup.file)
+      .expect("backup file metadata")
+      .permissions()
+      .mode()
+      & 0o777;
+    assert_eq!(file_mode, 0o600, "备份文件应为 0600");
+  }
+
+  // 场景：覆盖失败后目标权限保持原样（Unix）。
+  // 构造：目标权限位 0o642，备份收紧到 0600 后恢复目标。
+  // 预期：恢复回写原权限位，目标不因备份收紧而连带变为 0600。
+  #[cfg(unix)]
+  #[tokio::test]
+  async fn copy_overwrite_failure_restores_original_mode() {
+    use std::os::unix::fs::PermissionsExt;
+    let (tmp, _base, tool) = copy_tool_with_backup_base("copy-restore-mode");
+    let source = tmp.path().join("a");
+    std::fs::write(&source, "new").expect("seed source");
+    std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o000))
+      .expect("chmod source");
+    let target = tmp.path().join("b");
+    std::fs::write(&target, "old").expect("seed target");
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o642))
+      .expect("chmod target");
+    let err = tool
+      .execute(
+        "call-1",
+        json!({
+          "source": "a",
+          "destination": "b",
+          "overwrite": true
+        }),
+        &ToolContext::detached(),
+      )
+      .await
+      .unwrap_err();
+    assert_eq!(err.code(), EXEC_FAILED);
+    let mode = std::fs::metadata(&target)
+      .expect("restored target metadata")
+      .permissions()
+      .mode()
+      & 0o777;
+    assert_eq!(mode, 0o642, "恢复后目标权限位应保持原样");
   }
 }

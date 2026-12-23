@@ -4,7 +4,7 @@
 
 ## 审计日志
 
-审计记录落在 `<全局域根>/audit/audit-YYYYMMDD.jsonl`，append-only、按天分文件，单行 JSON。**审计写入不走 tracing**——任何日志级别或过滤配置都关不掉，也没有关闭开关（验收红线）。审计目录不可用（权限 / 磁盘满）不中断主流程，失败累计计数可在长驻进程经 `AuditLogger::write_failures` 自检；`ribo doctor` 会报告审计目录可用性（写失败计数是进程内状态，doctor 独立进程看不到，只报静态可用性）。
+审计记录落在 `<全局域根>/audit/audit-YYYYMMDD.jsonl`，append-only、按天分文件，单行 JSON。**审计写入不走 tracing**——任何日志级别或过滤配置都关不掉，也没有关闭开关。审计目录不可用（权限 / 磁盘满）不中断主流程，失败累计计数可在长驻进程经 `AuditLogger::write_failures` 自检；`ribo doctor` 会报告审计目录可用性（写失败计数是进程内状态，doctor 独立进程看不到，只报静态可用性）。
 
 审计文件应位于**本地文件系统**：行间不交错依赖 OS 的 append 原子性，NFS 等网络文件系统不保证这一点，不做跨文件系统补偿。
 
@@ -77,7 +77,7 @@ note = "approved by alice"
 2. 改判后**按链继续传递，不短路后续 before 钩子**——用户钩子的显式 `Deny` / `Ask` 与风险策略仍然优先（命中 grant 后用户钩子返回 Deny 则拒绝，命中 grant 后仍会过风险策略）；
 3. 未命中则原链语义不变。
 
-`GrantHook` 每次评估重读 `grants.toml`：跨进程的添加与撤销即时可见。oneshot 的读-判-删在**进程内**互斥（并发同工具调用至多一个命中）；跨进程不做文件锁——REPL 与 server 并存时同一 oneshot grant 存在双命中窗口，P2 场景单进程为主，窗口接受。
+`GrantHook` 每次评估重读 `grants.toml`：跨进程的添加与撤销即时可见。oneshot 的读-判-删在**进程内**互斥（并发同工具调用至多一个命中）；跨进程不做文件锁——REPL 与 server 并存时同一 oneshot grant 存在双命中窗口；单进程运行的常规场景不受影响，该窗口可接受。
 
 ## CLI 用法
 

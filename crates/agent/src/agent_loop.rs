@@ -235,6 +235,16 @@ pub async fn run_agent_loop(
         session.running.store(false, Ordering::Release);
         // 本次调用已持有运行权：换发取消根（上一次运行的 stop 可能已 abort 旧根）
         session.refresh_cancel();
+        // 补发终态事件：规划取消发生在 AgentStart 之后、run_loop 之前，
+        // 缺发会让 TUI 的 turn 永久停留在 InFlight（app.rs 靠 AgentEnd
+        // 复位 Idle），webhook 的 starts 条目也会滞留。规划 Err 仅由
+        // 取消透传产生（其余错误已降级），故终态为 Aborted。
+        emitter
+          .emit(AgentEvent::AgentEnd {
+            messages: Vec::new(),
+            outcome: LoopOutcome::Aborted,
+          })
+          .await;
         tracing::info!(
           session_key = %session.key,
           run_id = %config.attribution.run_id,
@@ -3490,7 +3500,7 @@ mod tests {
 
   // 场景：预算恰好只够规划调用（规划上报 5000 token，上限 5000）。
   // 预期：规划成功落库后循环轮首检查立即 agent.budget_exceeded 熔断，
-  // 计划消息保留在转录——这是预算语义的直接结果，不是 bug。
+  // 计划消息保留在转录，这是预算语义的直接结果，属预期行为。
   #[tokio::test]
   async fn budget_exhausted_after_plan_trips_fuse() {
     let mut plan_message = text_assistant(PLAN_JSON);
@@ -3546,7 +3556,8 @@ mod tests {
 
   // 场景：规划期触发取消令牌（请求前检查命中）。
   // 预期：回合以取消语义终止（Err 透传）而非降级，请求未发出，
-  // 会话运行状态已复位。
+  // 会话运行状态已复位；AgentStart 之后补发 AgentEnd（Aborted、
+  // 无产出消息），TUI 靠它复位 InFlight，webhook 靠它配对计时。
   #[tokio::test]
   async fn cancel_stops_whole_turn() {
     let run = test_run_tuned(
@@ -3570,5 +3581,16 @@ mod tests {
         .load(std::sync::atomic::Ordering::Acquire),
       "运行状态应已复位"
     );
+    // 事件序列以 AgentEnd 收敛：规划取消不得让回合停在 InFlight
+    let events = run.collector.snapshot();
+    assert!(
+      events.iter().any(|e| matches!(e, AgentEvent::AgentStart)),
+      "取消前应已发射 AgentStart"
+    );
+    let Some(AgentEvent::AgentEnd { messages, outcome }) = events.last() else {
+      panic!("事件序列应以 AgentEnd 收敛，实际末尾: {:?}", events.last());
+    };
+    assert_eq!(*outcome, LoopOutcome::Aborted);
+    assert!(messages.is_empty(), "规划取消无产出消息");
   }
 }

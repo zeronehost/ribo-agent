@@ -510,7 +510,7 @@ fn validate_budget(outcome: &LoadOutcome) -> RiboResult<()> {
 
 /// `[webhooks]` 装配期校验与端点转换（校验 + `$ENV` 展开 + 地址复验）。
 ///
-/// 规则（对应 `todo/v2/63` 设计决策六 / 七 / 九）：
+/// 规则：
 ///
 /// - `url` / `auth_token` 支持 `$ENV_NAME` 展开；URL 环境变量未设置或
 ///   展开为空 → `config.invalid_webhook` fail-fast（端点没有 URL 无
@@ -547,7 +547,7 @@ fn validate_webhooks(
 
   let mut resolved = Vec::new();
   for (index, raw) in outcome.webhooks.endpoints.iter().enumerate() {
-    // events 过滤：只支持 agent_end，其他标签忽略（决策二）
+    // events 过滤：只支持 agent_end，其他标签忽略
     if !raw.events.iter().any(|tag| tag == "agent_end") {
       tracing::debug!(
         endpoint_index = index,

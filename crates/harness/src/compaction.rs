@@ -617,7 +617,7 @@ impl Compactor {
   /// 写摘要旁路记录（失败只告警）。
   ///
   /// `summary_json` 是结构化摘要原始 JSON（可选字段）；`None`
-  /// 时不写入该字段（保持旧记录形态，两侧兼容已核实）。
+  /// 时不写入该字段（保持旧记录形态，两侧兼容）。
   /// `recent` 是本次压缩保留的近期消息：其节点 id（可选字段
   /// `kept_message_ids`）在能定位时随记录写入，否则不写。
   async fn write_compaction_record(

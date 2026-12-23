@@ -375,7 +375,7 @@ mod tests {
     }
   }
 
-  /// 场景：完整工具调用流（Mapper-02）——content_block_start 注册
+  /// 场景：完整工具调用流——content_block_start 注册
   /// tool_use 的 id/name，input_json_delta 累积参数，message_stop 终结。
   ///
   /// 预期：`ToolCallEnd` 事件与 done 消息携带**完整** ToolCall
