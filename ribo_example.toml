@@ -126,6 +126,11 @@ builtin_enabled = true         # 默认 true，注册全部内置工具
 # extractor = "rule"            # 默认 rule，可选 llm；rule 只认显式句式、无模型调用，
 #                               # llm 调用主模型做结构化提取，每次投影产生 token 成本
 #
+# ── input_guard 层（输入侧防护，默认全开）─────────────────────
+# [input_guard]
+# redaction = true               # 默认 true：工具结果 details 按键名脱敏
+# injection = true               # 默认 true：输入侧提示注入检测，只记规则 ID 不拒绝
+#
 # ── approval 层（人工审批风险策略，整段缺省 = 不干预）─────────
 # [approval]
 # timeout_secs = 120            # 默认 120，审批等待超时秒数，到期 fail-closed 拒绝

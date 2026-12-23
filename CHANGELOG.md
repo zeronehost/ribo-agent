@@ -3,6 +3,13 @@
 > 本项目所有值得注意的变更都会记录在本文件中。
 > 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## \[0.0.16] — 2026-12-23
+
+### 修复（Fixed）
+
+- **安全修复：`copy` 不跟随源文件符号链接，同时修复 Linux CI 回归测试**：Unix 覆盖失败回归测试此前以断链符号链接作为源，期望复制阶段读源失败后从备份恢复并返回 `tool.exec_failed`。但沙箱路径校验会对末段符号链接做 `canonicalize`，Linux 下链接目标不存在即报错并被统一映射成 `tool.invalid_arguments`，请求在备份建立前就被拦掉；Windows 分支改用共享锁构造，本地因此测不出。现 `FsRoot` 提供不跟随末段符号链接的源路径解析（只读域、词法归一化与父目录物理归属校验均保留），`copy` 据此解析源路径并在发现符号链接源时返回 `tool.exec_failed`，与工具声明的「不跟随符号链接」一致，也堵住了跟随符号链接读到沙箱外内容的口子。回归测试改为 Unix 用 000 权限、Windows 用共享锁两套构造，均在备份建立后触发复制失败并验证原目标恢复；另补符号链接源拒绝与外指父目录越界用例。
+- **安全修复：Webhook 网络错误日志不再携带完整 URL，SSRF 判定补齐 IPv4-mapped IPv6**：网络错误此前直接以 `err.to_string()` 记 debug 日志，reqwest 的错误描述附带完整请求 URL，query 中的鉴权值存在外泄风险；现剥离 URL 后只记不含地址的错误描述与目标 host。`is_restricted_addr` 的 IPv6 分支原先只判 `::1` / `::` / ULA / link-local，双栈内核下 `::ffff:127.0.0.1`、`::ffff:169.254.169.254` 等 IPv4-mapped 形式可绕过私网判定直连内网与元数据服务；现先经 `to_ipv4_mapped()` 归一化再复用 IPv4 规则，装配期校验与投递前复验同时生效。补错误文本去 URL、mapped 私网与 CGNAT 判定、公网 mapped 放行以及 `allow_private_hosts = true` 跳过复验的行为测试；示例配置补 `[input_guard]` 注释段，域内指令来源注释收敛为 `global` / `project`。
+
 ## \[0.0.15] — 2026-12-22
 
 ### 修复（Fixed）

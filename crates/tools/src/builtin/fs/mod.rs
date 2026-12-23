@@ -192,6 +192,53 @@ impl FsRoot {
     raw: &str,
     tool_name: &str,
   ) -> RiboResult<PathBuf> {
+    self.check_writable_domain(raw, tool_name)?;
+    self.resolve(raw)
+  }
+
+  /// 不跟随末段符号链接的源路径解析：供声明不跟随符号链接的工具使用。
+  ///
+  /// 域校验、词法归一化与父目录物理归属校验均与 [`Self::resolve_for_write`]
+  /// 一致，只跳过对末段符号链接的 `canonicalize`。断链符号链接因此不会被
+  /// 误判为路径逃逸，而是交由调用方按工具语义拒绝；指向沙箱外的符号链接
+  /// 也会在末段被拦下，不会被跟随读取。
+  ///
+  /// # Errors
+  ///
+  /// 只读域、词法越界或父目录逃出沙箱时返回错误，同 [`Self::resolve_for_write`]。
+  pub(crate) fn resolve_source_no_follow(
+    &self,
+    raw: &str,
+    tool_name: &str,
+  ) -> RiboResult<PathBuf> {
+    self.check_writable_domain(raw, tool_name)?;
+    if let Some((scheme, rest)) = split_scheme(raw)
+      && let Some(domain) = self.named_roots.get(scheme)
+    {
+      return domain.resolve_source_no_follow(rest, tool_name);
+    }
+    let candidate = self.normalize_local(raw)?;
+    // 根目标是域选择器本身，交给工具的 is_root_target 统一拒绝
+    if self.is_root_target(&candidate) {
+      return Ok(candidate);
+    }
+    let parent = candidate
+      .parent()
+      .ok_or_else(|| invalid_arguments("fs", "path escapes workspace root"))?;
+    let canonical_parent = self.resolve_canonical(parent)?;
+    let name = candidate
+      .file_name()
+      .ok_or_else(|| invalid_arguments("fs", "path escapes workspace root"))?;
+    Ok(canonical_parent.join(name))
+  }
+
+  /// 写入类工具的只读域守卫，供 [`Self::resolve_for_write`] 与
+  /// [`Self::resolve_source_no_follow`] 共用。
+  fn check_writable_domain(
+    &self,
+    raw: &str,
+    tool_name: &str,
+  ) -> RiboResult<()> {
     // 自守卫：read_only 是域属性——即使调用方未走 scheme 前缀分派
     //（直接在具名根实例上操作），写入同样被拒绝（纵深防御）。
     if self.read_only {
@@ -203,11 +250,18 @@ impl FsRoot {
     {
       return Err(plugin_forbidden(tool_name, scheme));
     }
-    self.resolve(raw)
+    Ok(())
   }
 
   /// 本地路径解析（不做 scheme 分派）：供主根与具名域共用。
   fn resolve_local(&self, raw: &str) -> RiboResult<PathBuf> {
+    let result = self.normalize_local(raw)?;
+    // 物理归属校验：堵符号链接 / 目录联接逃逸（词法层无法识别）。
+    self.resolve_canonical(&result)
+  }
+
+  /// 本地路径词法归一化（不做 scheme 分派、不查物理归属）。
+  fn normalize_local(&self, raw: &str) -> RiboResult<PathBuf> {
     // 主沙箱路径禁止访问 .ribo/ 内部目录（签名公钥/会话/插件）；
     // 具名挂载域（domain_id != "project"）不受此限——它们由用户全局声明。
     if self.domain_id == "project" {
@@ -256,8 +310,7 @@ impl FsRoot {
     if !result.starts_with(&self.root) {
       return Err(invalid_arguments("fs", "path escapes workspace root"));
     }
-    // 物理归属校验：堵符号链接 / 目录联接逃逸（词法层无法识别）。
-    self.resolve_canonical(&result)
+    Ok(result)
   }
 
   /// 物理归属校验：把词法归一化后的候选路径落到真实文件系统上复核。

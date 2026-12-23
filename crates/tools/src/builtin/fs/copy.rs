@@ -210,7 +210,7 @@ impl AgentTool for CopyTool {
       invalid_arguments("copy", "field 'destination' must be a string")
     })?;
     let overwrite = args["overwrite"].as_bool().unwrap_or(false);
-    let from = self.root.resolve_for_write(source, "copy")?;
+    let from = self.root.resolve_source_no_follow(source, "copy")?;
     let to = self.root.resolve_for_write(destination, "copy")?;
     if self.root.is_root_target(&from) || self.root.is_root_target(&to) {
       return Err(invalid_arguments(
@@ -234,6 +234,12 @@ impl AgentTool for CopyTool {
       };
       exec_failed("copy", reason)
     })?;
+    if meta.file_type().is_symlink() {
+      return Err(exec_failed(
+        "copy",
+        format!("symbolic link source not supported: {source}"),
+      ));
+    }
     if meta.is_dir() && overwrite {
       return Err(invalid_arguments(
         "copy",
@@ -546,16 +552,22 @@ mod tests {
   }
 
   // 场景：覆盖失败恢复原目标内容。
-  // 构造：源为断链符号链接——前置校验（symlink_metadata 不跟随）通过，
-  // 实际复制时读源失败；备份已建立，失败后恢复。
-  // 平台分支：Unix 用断链 symlink；Windows 用共享模式独占打开源文件
-  // 使 CopyFileExW 报共享冲突。两套构造断言一致。
+  // 构造：源文件存在但读失败——备份已建立，复制阶段失败后恢复原目标。
+  // 平台分支：Unix 用 000 权限使读取报 PermissionDenied（要求非 root 运行）；
+  // Windows 用共享模式独占打开源文件使 CopyFileExW 报共享冲突。
   #[cfg(unix)]
   #[tokio::test]
   async fn copy_overwrite_failure_restores_original() {
+    use std::os::unix::fs::PermissionsExt;
     let (tmp, tool) = copy_tool("copy-restore");
-    std::os::unix::fs::symlink("/nonexistent-target", tmp.path().join("a"))
-      .expect("seed broken symlink");
+    let source = tmp.path().join("a");
+    std::fs::write(&source, "new").expect("seed source");
+    std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o000))
+      .expect("chmod source");
+    assert!(
+      std::fs::File::open(&source).is_err(),
+      "测试要求以非 root 用户运行，使 000 权限源文件不可读"
+    );
     std::fs::write(tmp.path().join("b"), "old").expect("seed target");
     let err = tool
       .execute(
@@ -583,6 +595,56 @@ mod tests {
       .map(|e| e.file_name().to_string_lossy().to_string())
       .collect();
     assert!(leftovers.is_empty(), "备份应清理干净: {leftovers:?}");
+  }
+
+  // 场景：源为符号链接（copy 不跟随符号链接）——断链或指向沙箱内文件都拒绝；
+  // 父目录中的外指符号链接仍由沙箱路径校验拦下。
+  // 预期：符号链接源返回 tool.exec_failed，越界父目录返回
+  // tool.invalid_arguments，目标文件保持原样。
+  #[cfg(unix)]
+  #[tokio::test]
+  async fn copy_symlink_source_is_rejected() {
+    let (tmp, tool) = copy_tool("copy-symlink-source");
+    std::fs::write(tmp.path().join("target"), "secret").expect("seed target");
+    std::os::unix::fs::symlink("target", tmp.path().join("link"))
+      .expect("seed symlink");
+    std::os::unix::fs::symlink(
+      "/nonexistent-target",
+      tmp.path().join("broken"),
+    )
+    .expect("seed broken symlink");
+    std::os::unix::fs::symlink("/tmp", tmp.path().join("outside"))
+      .expect("seed outside symlink");
+    std::fs::write(tmp.path().join("dst"), "old").expect("seed target file");
+    for source in ["link", "broken"] {
+      let err = tool
+        .execute(
+          "call-1",
+          json!({ "source": source, "destination": "dst", "overwrite": true }),
+          &ToolContext::detached(),
+        )
+        .await
+        .unwrap_err();
+      assert_eq!(err.code(), EXEC_FAILED, "符号链接源 {source} 应被拒绝");
+    }
+    let err = tool
+      .execute(
+        "call-1",
+        json!({
+          "source": "outside/any-file",
+          "destination": "dst",
+          "overwrite": true
+        }),
+        &ToolContext::detached(),
+      )
+      .await
+      .unwrap_err();
+    assert_eq!(err.code(), "tool.invalid_arguments");
+    assert_eq!(
+      std::fs::read_to_string(tmp.path().join("dst")).expect("kept"),
+      "old",
+      "被拒绝的复制不应改动目标"
+    );
   }
 
   // 场景：目录源 + overwrite=true——目录源不支持覆盖（现有约束），
