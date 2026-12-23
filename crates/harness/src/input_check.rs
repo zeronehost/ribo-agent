@@ -242,7 +242,7 @@ pub(crate) fn check_message(
         if let Some(details) = &mut tool_result.details {
           let before = details.clone();
           redact_sensitive(details);
-          result.redacted = *details != before;
+          result.redacted = result.redacted || *details != before;
         }
         result.redacted = result.redacted || content_changed;
       }
@@ -432,6 +432,38 @@ mod tests {
         "x-token=[REDACTED] token=[REDACTED]"
       )
     );
+  }
+
+  // 场景：正文命中凭据脱敏，details 存在但不含敏感键。
+  // 预期：redacted = true——正文命中即成立，details 未命中不得覆盖
+  // 该结果（脱敏命中按路径累加，不相互覆盖）；details 原样保留。
+  #[test]
+  fn content_hit_survives_untouched_details() {
+    let mut message = Message::ToolResult(ToolResultMessage {
+      tool_call_id: "c4".into(),
+      tool_name: "fs.read".into(),
+      is_error: false,
+      timestamp: 0,
+      content: vec![Content::Text(TextContent {
+        content: "api_key=sk-abcdefghijklmnopqrstuvwxyz".into(),
+        signature: None,
+      })],
+      details: Some(json!({ "path": "/tmp/x", "retries": 3 })),
+      usage: None,
+      added_tool_names: Vec::new(),
+      visibility: None,
+    });
+    let result = check_message(&mut message, &InputGuardConfig::default());
+    assert!(
+      result.redacted,
+      "正文命中脱敏后，details 未命中不得覆盖结果"
+    );
+    let details = match &message {
+      Message::ToolResult(t) => t.details.as_ref().expect("details"),
+      other => panic!("unexpected: {other:?}"),
+    };
+    assert_eq!(details["path"], "/tmp/x");
+    assert_eq!(details["retries"], 3);
   }
 
   // 场景：阈值、前置边界与已接受误判的边界固定。
