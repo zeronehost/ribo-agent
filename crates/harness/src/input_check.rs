@@ -2,10 +2,12 @@
 //!
 //! 职责边界（两件事都只作用于送进模型的上下文副本）：
 //!
-//! - **脱敏**：仅对结构化 JSON 展示值生效（当前是工具结果的
-//!   `details` 字段），递归替换敏感键的值为 `<redacted>`；脱敏本体
-//!   是 [`ra_core::redact::redact_sensitive`]，键名判定与审计摘要
-//!   共用同一口径。纯文本正文第一版不扫描、不脱敏。
+//! - **脱敏**：两路并行，都只作用于工具结果的展示副本。结构化 JSON
+//!   展示值（`details` 字段）递归替换敏感键的值为 `<redacted>`，本体
+//!   是 [`ra_core::redact::redact_sensitive`]，键名判定与审计摘要共用
+//!   同一口径；`content` 文本块用窄值级正则替换高置信度凭据值为
+//!   `[REDACTED]`（见 [`redact_text`]），超过单块扫描上限时跳过扫描。
+//!   用户消息正文不脱敏。
 //! - **注入检测**：第一版纯规则（最小短语集合），只做标记与日志，
 //!   不拒绝输入、不改正文、不向系统提示追加任何文本（追加会破坏
 //!   system 段的 prompt caching 命中）。
@@ -13,8 +15,45 @@
 //! 助手消息是模型自己生成的，不做任何处理；工具调用参数对象不在
 //! 入参里（执行真值由 `ra-tools` 持有），不会被本模块修改。
 
+use std::borrow::Cow;
+use std::sync::LazyLock;
+
 use ra_core::message::{Content, Message, UserContent};
 use ra_core::redact::redact_sensitive;
+use regex::Regex;
+
+/// 单个 `Content::Text` 块的最大扫描长度（UTF-8 字节数）。超限跳过正则
+/// 扫描并记 warn，避免大工具输出拖慢回合；被跳过的块不脱敏。
+const MAX_TEXT_SCAN_BYTES: usize = 64 * 1024;
+
+/// 高置信度凭据值的窄值级模式，按 R1 → R2 → R3 顺序应用。
+/// 只匹配凭据形态，不做手机号、通用数字或宽松关键词，以压低误判。
+static REDACT_RULES: LazyLock<[(Regex, &'static str); 3]> = LazyLock::new(
+  || {
+    [
+    // R1：sk- / pk- 前缀长随机串，整串替换
+    (
+      Regex::new(r"(?i)\b(sk|pk)-[A-Za-z0-9_-]{20,128}\b")
+        .expect("valid R1 regex"),
+      "[REDACTED]",
+    ),
+    // R2：Bearer 后跟 token，只替换第 2 组并保留 "Bearer " 前缀
+    (
+      Regex::new(r"(?i)\b(Bearer\s+)([A-Za-z0-9._~+/=-]{16,256})")
+        .expect("valid R2 regex"),
+      "${1}[REDACTED]",
+    ),
+    // R3：四个独立键名的显式赋值，只替换值；前置字符类排除带前缀的键
+    (
+      Regex::new(
+        r#"(?i)(^|[^A-Za-z0-9_.-])(x-token|api_key|password|token)=([^\s"',;]{8,256})"#,
+      )
+      .expect("valid R3 regex"),
+      "${1}${2}=[REDACTED]",
+    ),
+  ]
+  },
+);
 
 /// 输入侧防护开关：装配层从 `[input_guard]` 配置段传入；默认全开
 /// （脱敏是纯收益、注入处置为标记 + 日志，都不改变合法输入语义）。
@@ -114,12 +153,35 @@ fn match_injection_rules(text: &str) -> Vec<&'static str> {
     .collect()
 }
 
+/// 对单个工具结果文本块做窄值级凭据脱敏，返回是否发生替换。
+///
+/// 超过 [`MAX_TEXT_SCAN_BYTES`] 的块跳过扫描并记 warn，只记块长度不记正文。
+fn redact_text(text: &mut String) -> bool {
+  if text.len() > MAX_TEXT_SCAN_BYTES {
+    tracing::warn!(
+      bytes = text.len(),
+      limit = MAX_TEXT_SCAN_BYTES,
+      "skip credential redaction for oversized tool text block"
+    );
+    return false;
+  }
+  // 逐条规则顺序替换，R1 / R2 先于 R3，保证 `api_key=sk-<长串>` 输出幂等。
+  let mut changed = false;
+  for (regex, replacement) in REDACT_RULES.iter() {
+    if let Cow::Owned(next) = regex.replace_all(text.as_str(), *replacement) {
+      *text = next;
+      changed = true;
+    }
+  }
+  changed
+}
+
 /// 对即将进入模型上下文的消息做脱敏与注入检测。
 ///
 /// 只处理两类：user（注入检测，扫文本不改正文）与 tool_result
-/// （注入检测加脱敏 `details` 展示副本）；助手消息原样返回空结果。
-/// 脱敏只改传入的展示副本（`Session::snapshot()` 的克隆），工具参数
-/// 执行真值与会话转录都不在入参里，不会被修改。
+/// （注入检测加脱敏 `details` 键名与 `content` 文本块）；助手消息原样
+/// 返回空结果。脱敏只改传入的展示副本（`Session::snapshot()` 的克隆），
+/// 工具参数执行真值与会话转录都不在入参里，不会被修改。
 pub(crate) fn check_message(
   message: &mut Message,
   guard: &InputGuardConfig,
@@ -164,14 +226,25 @@ pub(crate) fn check_message(
         }
         result.injection_flagged = !result.matched_rules.is_empty();
       }
-      // details 是工具结果唯一的结构化 JSON 展示值：脱敏前先留副本，
-      // 替换发生即视为命中（脱敏不改键名与结构，直接值比较即可判定）
-      if guard.redaction
-        && let Some(details) = &mut tool_result.details
-      {
-        let before = details.clone();
-        redact_sensitive(details);
-        result.redacted = *details != before;
+      // 注入检测已在正文脱敏前完成，因此 matched_rules 与
+      // injection_flagged 只由注入检测产生，不受脱敏影响。
+      if guard.redaction {
+        let mut content_changed = false;
+        for block in &mut tool_result.content {
+          if let Content::Text(text) = block
+            && redact_text(&mut text.content)
+          {
+            content_changed = true;
+          }
+        }
+        // details 是工具结果的结构化 JSON 展示值：脱敏前先留副本，
+        // 替换发生即视为命中（脱敏不改键名与结构，直接值比较即可判定）
+        if let Some(details) = &mut tool_result.details {
+          let before = details.clone();
+          redact_sensitive(details);
+          result.redacted = *details != before;
+        }
+        result.redacted = result.redacted || content_changed;
       }
     }
     Message::Assistant(_) => {}
@@ -305,6 +378,115 @@ mod tests {
     assert!(result.redacted, "details 敏感键应脱敏");
     assert!(result.injection_flagged, "工具结果文本应命中注入");
     assert!(result.matched_rules.contains(&"ignore_instructions"));
+  }
+
+  /// 构造带指定正文的工具结果消息（无 details）。
+  fn tool_result_with_content(content: &str) -> Message {
+    Message::ToolResult(ToolResultMessage {
+      tool_call_id: "c3".into(),
+      tool_name: "fs.read".into(),
+      is_error: false,
+      timestamp: 0,
+      content: vec![Content::Text(TextContent {
+        content: content.into(),
+        signature: None,
+      })],
+      details: None,
+      usage: None,
+      added_tool_names: Vec::new(),
+      visibility: None,
+    })
+  }
+
+  /// 取出工具结果的首个文本块内容。
+  fn first_text(message: &Message) -> &str {
+    match message {
+      Message::ToolResult(t) => match &t.content[0] {
+        Content::Text(text) => &text.content,
+        other => panic!("unexpected content block: {other:?}"),
+      },
+      other => panic!("unexpected message: {other:?}"),
+    }
+  }
+
+  // 场景：工具结果正文含三类高置信度凭据值，且无注入短语。
+  // 预期：R1/R2/R3 只替换值不替换键，redacted = true；
+  // injection_flagged 与 matched_rules 不受脱敏影响。
+  #[test]
+  fn tool_result_content_credentials_redacted() {
+    let raw = concat!(
+      "api_key=sk-abcdefghijklmnopqrstuvwxyz\n",
+      "Authorization: Bearer exampletoken123456\n",
+      "x-token=secret1234 token=secret5678"
+    );
+    let mut message = tool_result_with_content(raw);
+    let result = check_message(&mut message, &InputGuardConfig::default());
+    assert!(result.redacted);
+    assert!(!result.injection_flagged);
+    assert!(result.matched_rules.is_empty());
+    assert_eq!(
+      first_text(&message),
+      concat!(
+        "api_key=[REDACTED]\n",
+        "Authorization: Bearer [REDACTED]\n",
+        "x-token=[REDACTED] token=[REDACTED]"
+      )
+    );
+  }
+
+  // 场景：阈值、前置边界与已接受误判的边界固定。
+  // 预期：短串与带前缀键不替换；长示例值按规则打码；
+  // "Bearer <token>" 因尖括号不在字符集内不匹配。
+  #[test]
+  fn tool_result_content_redaction_boundaries() {
+    let raw = concat!(
+      "api_key=short\n",
+      "foo-token=secret1234 foo_api_key=secret1234 foo.api_key=secret1234\n",
+      "Bearer <token>\n",
+      "api_key=example_value_12345678\n",
+      "Bearer exampletoken123456"
+    );
+    let mut message = tool_result_with_content(raw);
+    let result = check_message(&mut message, &InputGuardConfig::default());
+    assert!(result.redacted);
+    assert_eq!(
+      first_text(&message),
+      concat!(
+        "api_key=short\n",
+        "foo-token=secret1234 foo_api_key=secret1234 foo.api_key=secret1234\n",
+        "Bearer <token>\n",
+        "api_key=[REDACTED]\n",
+        "Bearer [REDACTED]"
+      )
+    );
+  }
+
+  // 场景：超长文本块跳过扫描（性能边界，不写成全量覆盖）。
+  // 预期：正文原样保留、redacted = false；warn 只记长度不记正文。
+  #[test]
+  fn oversized_tool_text_block_skips_redaction() {
+    let text =
+      format!("api_key=secret1234 {}", "x".repeat(MAX_TEXT_SCAN_BYTES));
+    let mut message = tool_result_with_content(&text);
+    let result = check_message(&mut message, &InputGuardConfig::default());
+    assert!(!result.redacted);
+    assert_eq!(first_text(&message), text);
+  }
+
+  // 场景：redaction = false 时正文与 details 都回到旧行为。
+  #[test]
+  fn tool_result_content_redaction_off_keeps_raw_text() {
+    let raw = "api_key=secret1234";
+    let mut message = tool_result_with_content(raw);
+    let result = check_message(
+      &mut message,
+      &InputGuardConfig {
+        redaction: false,
+        injection: true,
+      },
+    );
+    assert_eq!(result, InputCheckResult::default());
+    assert_eq!(first_text(&message), raw);
   }
 
   // 场景：助手消息不做任何处理。

@@ -22,6 +22,7 @@ ra-provider = { workspace = true }
 async-trait = { workspace = true }
 blake3 = { workspace = true }
 dashmap = { workspace = true }
+regex = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }

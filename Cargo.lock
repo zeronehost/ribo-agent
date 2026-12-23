@@ -2922,6 +2922,7 @@ dependencies = [
  "ra-core",
  "ra-provider",
  "ra-tools",
+ "regex",
  "reqwest",
  "serde",
  "serde_json",

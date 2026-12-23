@@ -128,7 +128,7 @@ builtin_enabled = true         # 默认 true，注册全部内置工具
 #
 # ── input_guard 层（输入侧防护，默认全开）─────────────────────
 # [input_guard]
-# redaction = true               # 默认 true：工具结果 details 按键名脱敏
+# redaction = true               # 默认 true：工具结果 details 按键名脱敏 + content 正文窄值级凭据脱敏
 # injection = true               # 默认 true：输入侧提示注入检测，只记规则 ID 不拒绝
 #
 # ── approval 层（人工审批风险策略，整段缺省 = 不干预）─────────
