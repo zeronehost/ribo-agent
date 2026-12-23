@@ -292,4 +292,32 @@ mod tests {
       .unwrap_err();
     assert_eq!(err.code(), PLUGIN_FORBIDDEN);
   }
+
+  // 场景：符号链接按链接自身移动，不跟随到目标。
+  // 预期：链接被移动到新名字，目标文件留在原位且内容不变
+  // （ai_0033 §4.3 场景 6 的 move 侧验证）。
+  #[cfg(unix)]
+  #[tokio::test]
+  async fn moves_symlink_itself_not_target() {
+    let (tmp, tool) = move_tool("move-symlink");
+    std::fs::write(tmp.path().join("target.txt"), "keep").expect("seed target");
+    std::os::unix::fs::symlink("target.txt", tmp.path().join("link"))
+      .expect("seed symlink");
+    tool
+      .execute(
+        "call-1",
+        json!({ "source": "link", "destination": "moved-link" }),
+        &ToolContext::detached(),
+      )
+      .await
+      .expect("symlink move should succeed");
+    assert!(!tmp.path().join("link").exists(), "原链接应已移走");
+    assert!(tmp.path().join("moved-link").exists(), "新链接应存在");
+    assert!(tmp.path().join("target.txt").exists(), "目标文件不应受影响");
+    assert_eq!(
+      std::fs::read_to_string(tmp.path().join("target.txt")).expect("read"),
+      "keep",
+      "目标内容不应被改动"
+    );
+  }
 }

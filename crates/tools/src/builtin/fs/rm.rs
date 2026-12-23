@@ -241,4 +241,30 @@ mod tests {
       .unwrap_err();
     assert_eq!(err.code(), EXEC_FAILED);
   }
+
+  // 场景：符号链接按链接自身删除，不跟随到目标。
+  // 预期：链接被删除，目标文件原样保留（ai_0033 §4.3 场景 6 的 rm 侧验证）。
+  #[cfg(unix)]
+  #[tokio::test]
+  async fn removes_symlink_itself_not_target() {
+    let (tmp, tool) = rm_tool("rm-symlink");
+    std::fs::write(tmp.path().join("target.txt"), "keep").expect("seed target");
+    std::os::unix::fs::symlink("target.txt", tmp.path().join("link"))
+      .expect("seed symlink");
+    tool
+      .execute(
+        "call-1",
+        json!({ "path": "link" }),
+        &ToolContext::detached(),
+      )
+      .await
+      .expect("symlink removal should succeed");
+    assert!(!tmp.path().join("link").exists(), "链接自身应被删除");
+    assert!(tmp.path().join("target.txt").exists(), "目标文件不应受影响");
+    assert_eq!(
+      std::fs::read_to_string(tmp.path().join("target.txt")).expect("read"),
+      "keep",
+      "目标内容不应被改动"
+    );
+  }
 }
