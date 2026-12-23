@@ -1,13 +1,6 @@
 version: "1.0"
 name: sync-to-github-on-tag
 displayName: Tag 触发同步 main 到 GitHub
-
-# 关键：完成密文变量的映射
-variables:
-  GITHUB_USERNAME: zeronehost
-  GITHUB_REPO: ribo-agent
-  GH_TOKEN: $(GITHUB_TOKEN) 
-
 stages:
 - name: 同步 main 分支
   displayName: 同步 main 分支
@@ -19,15 +12,10 @@ stages:
     displayName: 推送 main 到 GitHub
     schedulerType: DISTRIBUTED
     scriptType: SH
-    gitClone: "false"
-    hostGroupID:
-      ID: ribo-agent
-      hostID:
-      - efe25b7b-e4a8-4327-aacf-d27c8b29c2ce
     script: |-
       echo "GH_TOKEN-TOKEN_LEN=${#GH_TOKEN}"
       echo "GITHUB_TOKEN-TOKEN_LEN=${#GITHUB_TOKEN}"
-      
+
       # 1. 克隆 Gitee 仓库（已成功）
       git clone https://gitee.com/zeronehost/ribo-agent.git repo
       cd repo
@@ -42,9 +30,13 @@ stages:
       # 4. 推送 main 分支和 Tag
       git push github main --force
       git push github --tags --force
+    gitClone: "false"
+    hostGroupID:
+      ID: ribo-agent
+      hostID:
+      - efe25b7b-e4a8-4327-aacf-d27c8b29c2ce
     strategy:
       retry: "0"
-
 triggers:
   trigger: auto
   push:
@@ -54,3 +46,12 @@ triggers:
       precise: []
       include: []
 notify: []
+variables:
+  GITHUB_USERNAME:
+    type: TEXT
+    default: zeronehost
+  GITHUB_REPO:
+    type: TEXT
+    default: ribo-agent
+ref_variable:
+- GITHUB_TOKEN
