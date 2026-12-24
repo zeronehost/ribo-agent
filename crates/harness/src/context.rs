@@ -309,7 +309,8 @@ impl ContextProvider for HarnessContext {
     // system prompt 估算 + 回写 overhead 基准
     // 循环依赖破解：本轮预算用上一轮的 last_overhead（在 compact 内读取），
     // 本轮组装完成的实际 prompt 长度写回，作为下一轮的基准。
-    let prompt_tokens = estimate_prompt_tokens(&system_prompt);
+    let prompt_tokens =
+      ra_core::message::estimate_prompt_tokens(&system_prompt);
     if let Some(compactor) = &self.compactor {
       compactor.set_last_overhead(&session.key, prompt_tokens);
       tracing::debug!(
@@ -394,21 +395,6 @@ fn push_temp_instruction(messages: &mut Vec<Message>, text: &str) {
     content: UserContent::Text(text.to_string()),
     timestamp: now_ms(),
   }));
-}
-
-/// system prompt 的 token 估算（唯一真值口径）。
-///
-/// 图片 / 工具调用占位在系统提示中不出现，保守计 0。
-fn estimate_prompt_tokens(system_prompt: &[Content]) -> usize {
-  system_prompt
-    .iter()
-    .map(|content| match content {
-      Content::Text(text) => {
-        ra_core::message::estimate_tokens_from_chars(&text.content)
-      }
-      _ => 0,
-    })
-    .sum()
 }
 
 /// 冷启动统计估算（`SessionStatsEstimator` 实现）。

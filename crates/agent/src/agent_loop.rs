@@ -201,7 +201,7 @@ pub async fn run_agent_loop(
   // 轮 LLM 请求自然包含）。取消经 Err 透传：与循环内取消同一出口，终止
   // 整个回合——此时在统一收尾之前，需与上下文构建失败路径同样手动清理。
   if config.planning {
-    match plan_phase(deps, &context, config).await {
+    match plan_phase(session, deps, &context, config).await {
       Ok(PlanOutcome::Planned(plan)) => {
         let plan = *plan;
         if let Message::Assistant(assistant) = &plan {
@@ -518,7 +518,9 @@ async fn run_loop(
       ) {
         // 读取当前请求上下文（含本回合已产出但尚未写回转录的计划消息）
         let goal = latest_plan_goal(&context.messages);
-        match reflect_phase(deps, context, config, goal.as_deref()).await {
+        match reflect_phase(session, deps, context, config, goal.as_deref())
+          .await
+        {
           Ok(ReflectionOutcome::Reflected(out)) => {
             let out = *out;
             config.usage.record_assistant(&out.usage, &out.model);
@@ -582,6 +584,10 @@ async fn run_loop(
         turns,
         emitter,
       );
+      // 请求发出前按本轮最终请求视图更新当前使用量估算：此时排队注入消息、
+      // 反思诊断与修订计划都已并入 context.messages；总量/已压缩量保持
+      // build 时的压缩装配口径不变。
+      session.record_request_view(&context.system_prompt, &context.messages);
       let (assistant, stream_events) =
         stream_assistant_response(context, deps, config, emitter).await;
       // 细粒度计数与 token 用量：只写 tracker，不发射事件
@@ -4100,5 +4106,43 @@ mod tests {
     let seen = prompts.lock().expect("prompts lock");
     assert_eq!(seen.len(), 2, "反思与终答各发起一次请求");
     assert_eq!(seen[0], seen[1], "system prompt 必须逐字节相等");
+  }
+
+  // 场景：多轮工具循环中每次请求前按最终请求视图更新当前使用量估算。
+  // 预期：最后一次请求前的 current_tokens 等于该请求消息的估算值，
+  // 装配时写入的 total/compressed 保持不变。
+  #[tokio::test]
+  async fn request_view_stats_follow_latest_request() {
+    let run = test_run(
+      vec![
+        tool_use_step("c1"),
+        tool_use_step("c2"),
+        complete_step(StopReason::Stop, text_assistant("done")),
+      ],
+      ToolBehavior::Ok,
+    );
+    let build_stats = crate::session::CompactionStats {
+      total_tokens: 7777,
+      compressed_tokens: 2222,
+      current_tokens: 11,
+    };
+    run.session.set_compaction_stats(build_stats);
+
+    let report = drive(&run, input()).await.expect("回合完成");
+    let stats = run.session.compaction_stats().expect("统计存在");
+    assert_eq!(stats.total_tokens, build_stats.total_tokens);
+    assert_eq!(stats.compressed_tokens, build_stats.compressed_tokens);
+    assert!(
+      stats.current_tokens > build_stats.current_tokens,
+      "工具循环内请求视图变大后应更新"
+    );
+    // 最后一轮请求发出前：本轮输入 + 此前所有产出（不含本轮最终回复）
+    let before_last_request =
+      &report.new_messages[..report.new_messages.len() - 1];
+    assert_eq!(
+      stats.current_tokens,
+      ra_core::message::estimate_context_tokens(before_last_request),
+      "current_tokens 应等于最后请求的估算占用"
+    );
   }
 }

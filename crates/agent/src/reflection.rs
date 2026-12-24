@@ -19,6 +19,7 @@ use crate::{
   planning::{
     budget_below_reserve, into_plain_assistant_message, render_plan_steps,
   },
+  session::Session,
   types::{AgentContext, LoopConfig, LoopDeps},
 };
 
@@ -160,6 +161,7 @@ fn truncate_chars(text: &str, limit: usize) -> String {
 /// `structured_call` 返回 `provider.cancelled` 为权威判据；其余错误
 /// 转 [`ReflectionOutcome::Failed`] 降级。
 pub(crate) async fn reflect_phase(
+  session: &Session,
   deps: &LoopDeps,
   context: &AgentContext,
   config: &LoopConfig,
@@ -200,6 +202,9 @@ pub(crate) async fn reflect_phase(
     }),
     ..Default::default()
   };
+
+  // 请求发出前按包含临时反思指令的请求视图更新当前使用量估算
+  session.record_request_view(&request.system_prompt, &request.message);
 
   match structured_call(&deps.gateway, &deps.model, &request, options).await {
     Ok(out) => {
@@ -337,5 +342,63 @@ mod tests {
     assert!(!should_reflect(&enabled, 12, 1, false, 0));
     let disabled = LoopConfig::for_session(&session);
     assert!(!should_reflect(&disabled, 5, 3, true, 0));
+  }
+
+  // 场景：反思请求发出前更新当前使用量估算。
+  // 预期：current_tokens 包含临时反思指令；总量与已压缩量保持装配值。
+  #[tokio::test]
+  async fn reflection_request_updates_current_tokens() {
+    use std::sync::Arc;
+
+    use ra_core::message::{StopReason, UserContent, UserMessage};
+
+    use crate::{
+      session::{CompactionStats, Session},
+      test_support::{
+        MockTools, ToolBehavior, complete_step, make_deps,
+        mock_gateway_with_recorder, text_assistant,
+      },
+      types::{AgentContext, LoopConfig},
+    };
+
+    let session = Arc::new(Session::new("reflect-stats"));
+    session.set_compaction_stats(CompactionStats {
+      total_tokens: 500,
+      compressed_tokens: 100,
+      current_tokens: 1,
+    });
+    let (gateway, _provider) = mock_gateway_with_recorder(vec![complete_step(
+      StopReason::Stop,
+      text_assistant(r#"{"diagnosis":"ok","plan_ok":true}"#),
+    )]);
+    let deps = make_deps(gateway, Arc::new(MockTools::new(ToolBehavior::Ok)));
+    let context = AgentContext::new(
+      Vec::new(),
+      vec![Message::User(UserMessage {
+        visibility: None,
+        content: UserContent::Text("任务".into()),
+        timestamp: 0,
+      })],
+      false,
+      false,
+    );
+    let config = LoopConfig::for_session(&session).with_reflection(true);
+    let mut expected_messages = context.messages.clone();
+    expected_messages.push(Message::User(UserMessage {
+      visibility: None,
+      content: UserContent::Text(REFLECTION_INSTRUCTION.to_string()),
+      timestamp: 0,
+    }));
+    let expected =
+      ra_core::message::estimate_context_tokens(&expected_messages);
+
+    reflect_phase(&session, &deps, &context, &config, None)
+      .await
+      .expect("反思成功");
+
+    let stats = session.compaction_stats().expect("统计存在");
+    assert_eq!(stats.total_tokens, 500);
+    assert_eq!(stats.compressed_tokens, 100);
+    assert_eq!(stats.current_tokens, expected);
   }
 }

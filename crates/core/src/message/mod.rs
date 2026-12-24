@@ -176,6 +176,32 @@ pub fn estimate_tokens_from_chars(text: &str) -> usize {
   text.chars().map(char_token_weight).sum::<usize>() / 4
 }
 
+/// 按加权字符口径估算 system prompt 的 token 占用（唯一真值）。
+///
+/// 图片等非文本内容保守计 0；上下文装配与每次请求前的当前使用量估算
+/// 共用此函数，避免两套口径漂移。
+///
+/// # Examples
+///
+/// ```
+/// use ra_core::message::{Content, TextContent, estimate_prompt_tokens};
+///
+/// let prompt = vec![Content::Text(TextContent {
+///   content: "abcdefgh".to_string(),
+///   signature: None,
+/// })];
+/// assert_eq!(estimate_prompt_tokens(&prompt), 2);
+/// ```
+pub fn estimate_prompt_tokens(system_prompt: &[Content]) -> usize {
+  system_prompt
+    .iter()
+    .map(|content| match content {
+      Content::Text(text) => estimate_tokens_from_chars(&text.content),
+      _ => 0,
+    })
+    .sum()
+}
+
 /// 按加权字符口径估算消息序列的 token 占用（唯一真值）。
 ///
 /// 口径：各文本块加权字符数之和 / 4 + 每条消息 4 token 附加；
@@ -529,5 +555,23 @@ mod tests {
       tokens >= 104,
       "CJK tool arguments must not be underestimated: got {tokens}"
     );
+  }
+
+  // 场景：system prompt 由多个文本块组成，另有空提示。
+  // 预期：逐块按 estimate_tokens_from_chars 累加；空提示为 0。
+  #[test]
+  fn estimate_prompt_tokens_sums_text_blocks() {
+    assert_eq!(estimate_prompt_tokens(&[]), 0);
+    let prompt = vec![
+      Content::Text(TextContent {
+        content: "abcdefgh".into(),
+        signature: None,
+      }),
+      Content::Text(TextContent {
+        content: "上下文压缩".into(),
+        signature: None,
+      }),
+    ];
+    assert_eq!(estimate_prompt_tokens(&prompt), 2 + 5);
   }
 }

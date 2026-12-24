@@ -18,7 +18,10 @@ use ra_provider::{
   structured::structured_call,
 };
 
-use crate::types::{AgentContext, LoopConfig, LoopDeps};
+use crate::{
+  session::Session,
+  types::{AgentContext, LoopConfig, LoopDeps},
+};
 
 /// 预算预留阈值（token）：任一 token 维度剩余额度低于该值时跳过规划。
 ///
@@ -126,6 +129,7 @@ pub(crate) fn into_plain_assistant_message(
 /// 请求前检查）或 `structured_call` 返回 `provider.cancelled`（权威判据）
 /// 任一命中即视为取消；其余错误一律转 [`PlanOutcome::Failed`] 降级。
 pub(crate) async fn plan_phase(
+  session: &Session,
   deps: &LoopDeps,
   context: &AgentContext,
   config: &LoopConfig,
@@ -170,6 +174,9 @@ pub(crate) async fn plan_phase(
     }),
     ..Default::default()
   };
+
+  // 请求发出前按包含临时规划指令的请求视图更新当前使用量估算
+  session.record_request_view(&request.system_prompt, &request.message);
 
   match structured_call(&deps.gateway, &deps.model, &request, options).await {
     Ok(out) => {
@@ -290,7 +297,8 @@ mod tests {
     config: &LoopConfig,
   ) -> RiboResult<PlanOutcome> {
     let deps = plan_deps(steps);
-    plan_phase(&deps, &plan_context(), config).await
+    let session = Session::new("plan-test");
+    plan_phase(&session, &deps, &plan_context(), config).await
   }
 
   // 场景：模型返回合法计划 JSON。
@@ -464,5 +472,39 @@ mod tests {
     let outcome = run_plan(vec![text_step(PLAN_JSON)], &config).await;
     let err = outcome.expect_err("取消应上抛");
     assert_eq!(err.code(), ra_provider::error::CANCELLED);
+  }
+
+  // 场景：规划请求发出前更新当前使用量估算。
+  // 预期：current_tokens 包含临时规划指令；总量与已压缩量保持装配值。
+  #[tokio::test]
+  async fn plan_request_updates_current_tokens() {
+    use crate::session::CompactionStats;
+
+    let session = Session::new("plan-stats");
+    session.set_compaction_stats(CompactionStats {
+      total_tokens: 500,
+      compressed_tokens: 100,
+      current_tokens: 1,
+    });
+    let deps = plan_deps(vec![text_step(PLAN_JSON)]);
+    let context = plan_context();
+    let config = plan_config(&session, Default::default());
+    let mut expected_messages = context.messages.clone();
+    expected_messages.push(Message::User(UserMessage {
+      visibility: None,
+      content: UserContent::Text(PLAN_INSTRUCTION.to_string()),
+      timestamp: 0,
+    }));
+    let expected =
+      ra_core::message::estimate_context_tokens(&expected_messages);
+
+    plan_phase(&session, &deps, &context, &config)
+      .await
+      .expect("规划成功");
+
+    let stats = session.compaction_stats().expect("统计存在");
+    assert_eq!(stats.total_tokens, 500);
+    assert_eq!(stats.compressed_tokens, 100);
+    assert_eq!(stats.current_tokens, expected);
   }
 }

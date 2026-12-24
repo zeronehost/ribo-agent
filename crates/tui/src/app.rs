@@ -225,17 +225,13 @@ impl App {
           match event {
           Ok(event) => {
             // 批处理：把当前已排队的全部事件一次性应用
-            let mut ended = event.is_terminal();
             self.apply_event(&event);
             while let Ok(next) = self.session.events.try_recv() {
-              let next_ended = next.is_terminal();
               self.apply_event(&next);
-              ended |= next_ended;
             }
-            // 终态事件后转录已落盘：按完整转录刷新 ctx 占比
-            if ended {
-              self.refresh_context_stats().await;
-            }
+            // 统计在上下文装配与每次请求前写入：每批事件后读回最新值，
+            // 一批只刷一次，不额外触发绘制。
+            self.refresh_context_stats().await;
           }
           Err(broadcast::error::RecvError::Lagged(n)) => self.on_lagged(n),
           Err(broadcast::error::RecvError::Closed) => self.state.exiting = true,

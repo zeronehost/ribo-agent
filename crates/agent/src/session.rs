@@ -9,7 +9,11 @@ use std::sync::{
   atomic::{AtomicBool, AtomicI64, Ordering},
 };
 
-use ra_core::{error::RiboResult, message::Message, utils::time::now_ms};
+use ra_core::{
+  error::RiboResult,
+  message::{Content, Message},
+  utils::time::now_ms,
+};
 use ra_provider::ids::ModelRef;
 
 use crate::{
@@ -145,11 +149,12 @@ impl ToolNotes {
   }
 }
 
-/// 最近一次上下文装配的压缩三态统计（token 估算）。
+/// 最近一次上下文装配与最近一次请求的统计（token 估算）。
 ///
-/// 由 `ContextProvider::build` 每次装配后写入会话；显示端（TUI 侧栏 /
-/// CLI `/status`）经 Harness 读取。估算口径统一走
-/// `estimate_context_tokens` / `estimate_tokens_from_chars`（唯一真值）。
+/// `total_tokens` / `compressed_tokens` 由 `ContextProvider::build` 每次装配后
+/// 写入，`current_tokens` 在每次实际 LLM 请求发出前按该次请求的消息与
+/// system prompt 更新；显示端（TUI 侧栏 / CLI `/status`）经 Harness 读取。
+/// 估算口径统一走 `estimate_context_tokens` / `estimate_prompt_tokens`（唯一真值）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct CompactionStats {
   /// 使用总量：压缩前完整历史（含本轮输入）的估算 token。
@@ -157,8 +162,7 @@ pub struct CompactionStats {
   /// 已压缩量：本轮被摘要替代移出视图的 prefix 估算 token
   ///（未触发压缩 / 未切分为 0）。
   pub compressed_tokens: usize,
-  /// 当前使用量：最近一次请求视图（保留轮次 + 本轮输入 + system prompt
-  /// 含摘要注入）的估算 token。
+  /// 当前使用量：最近一次实际请求视图（system prompt + 请求消息）的估算 token。
   pub current_tokens: usize,
 }
 
@@ -322,7 +326,27 @@ impl Session {
     *self.compaction_stats.lock().expect("compaction stats lock") = Some(stats);
   }
 
-  /// 读取最近一次装配的压缩三态统计（未装配过返回 `None`）。
+  /// 按实际请求视图更新当前使用量估算，保留已写入的总量与已压缩量。
+  ///
+  /// 在每次 LLM 请求发出前调用，包含临时规划/反思指令与排队注入消息；
+  /// 统计缺失时按零总量/零已压缩新建。单次持锁完成读改写。
+  pub(crate) fn record_request_view(
+    &self,
+    system_prompt: &[Content],
+    messages: &[Message],
+  ) {
+    let current = ra_core::message::estimate_prompt_tokens(system_prompt)
+      + ra_core::message::estimate_context_tokens(messages);
+    let mut guard =
+      self.compaction_stats.lock().expect("compaction stats lock");
+    let stats = guard.unwrap_or_default();
+    *guard = Some(CompactionStats {
+      current_tokens: current,
+      ..stats
+    });
+  }
+
+  /// 读取最近一次装配/请求的压缩三态统计（未装配过返回 `None`）。
   pub fn compaction_stats(&self) -> Option<CompactionStats> {
     *self.compaction_stats.lock().expect("compaction stats lock")
   }
@@ -1079,5 +1103,45 @@ mod tests {
       body.chars().count() <= ToolNotes::MAX_SUMMARY_CHARS,
       "摘要应截断到 120 字符"
     );
+  }
+
+  // 场景：请求前按实际请求视图更新当前使用量，且统计缺失/已存在两条路径。
+  // 预期：total/compressed 保持装配时写入的值，只替换 current_tokens；
+  // 未装配过时按零总量/零已压缩新建。
+  #[test]
+  fn record_request_view_updates_current_only() {
+    use ra_core::message::{TextContent, UserContent, UserMessage};
+
+    let session = Session::new("stats-view");
+    let system_prompt = vec![Content::Text(TextContent {
+      content: "b".repeat(40),
+      signature: None,
+    })];
+    let messages = vec![Message::User(UserMessage {
+      visibility: None,
+      content: UserContent::Text("a".repeat(400)),
+      timestamp: 0,
+    })];
+    let expected_current =
+      ra_core::message::estimate_prompt_tokens(&system_prompt)
+        + ra_core::message::estimate_context_tokens(&messages);
+    assert_eq!(expected_current, 10 + 100 + 4);
+
+    session.record_request_view(&system_prompt, &messages);
+    let initial = session.compaction_stats().expect("统计应新建");
+    assert_eq!(initial.total_tokens, 0);
+    assert_eq!(initial.compressed_tokens, 0);
+    assert_eq!(initial.current_tokens, expected_current);
+
+    session.set_compaction_stats(CompactionStats {
+      total_tokens: 999,
+      compressed_tokens: 333,
+      current_tokens: 1,
+    });
+    session.record_request_view(&system_prompt, &messages);
+    let updated = session.compaction_stats().expect("统计仍在");
+    assert_eq!(updated.total_tokens, 999);
+    assert_eq!(updated.compressed_tokens, 333);
+    assert_eq!(updated.current_tokens, expected_current);
   }
 }
