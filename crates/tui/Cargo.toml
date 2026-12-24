@@ -15,6 +15,7 @@ path = "src/main.rs"
 
 [dependencies]
 ra-core = { workspace = true }
+ra-config = { workspace = true }
 ra-agent = { workspace = true }
 ra-cli = { workspace = true }
 ra-tools = { workspace = true }

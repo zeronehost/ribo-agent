@@ -27,7 +27,7 @@ fn auth_error(code: &'static str, message: impl Into<String>) -> RiboError {
 /// # Examples
 ///
 /// ```
-/// use ra_cli::config::credentials::ProviderCredential;
+/// use ra_config::credentials::ProviderCredential;
 ///
 /// let cred = ProviderCredential::default();
 /// assert!(cred.api_key.is_none());
@@ -53,7 +53,7 @@ pub struct ProviderCredential {
 /// # Examples
 ///
 /// ```
-/// use ra_cli::config::credentials::AuthConfig;
+/// use ra_config::credentials::AuthConfig;
 ///
 /// let cfg = AuthConfig::empty();
 /// assert!(cfg.provider_ids().is_empty());

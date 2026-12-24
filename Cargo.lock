@@ -2893,6 +2893,7 @@ dependencies = [
  "jiff",
  "ra-agent",
  "ra-builtin-plugins",
+ "ra-config",
  "ra-core",
  "ra-harness",
  "ra-plugins",
@@ -2916,6 +2917,21 @@ dependencies = [
  "tracing-appender",
  "tracing-subscriber",
  "wit-component 0.261.0",
+]
+
+[[package]]
+name = "ra-config"
+version = "0.0.17"
+dependencies = [
+ "dirs",
+ "jiff",
+ "ra-core",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "toml",
+ "toml_edit",
+ "tracing",
 ]
 
 [[package]]
@@ -3078,6 +3094,7 @@ dependencies = [
  "portable-pty",
  "ra-agent",
  "ra-cli",
+ "ra-config",
  "ra-core",
  "ra-harness",
  "ra-tools",

@@ -13,6 +13,7 @@
 ### 新增（Added）
 
 - **`NativePluginContext` 与 `ra-builtin-plugins`**：`ra-sdk` 新增带 `#[non_exhaustive]` 与私有字段的 `NativePluginContext`（`Option<Arc<FsRoot>>` / `Option<Arc<SkillIndex>>`，`pub fn new` 与两个 `Option<&Arc<...>>` getter），并重导出 `FsRoot` / `SkillIndex`；上下文只由 `ra-cli` 构造并注入三个内置插件，`NativePlugin::register` 不接收上下文，外部插件拿不到宿主受控能力实例。新 crate `ra-builtin-plugins` 提供 `BuiltinCorePlugin` / `BuiltinFsPlugin` / `BuiltinSkillsPlugin` 及其单测（含 `None` 上下文的 panic 语义与 Arc 共享断言）。
+- **新增 `ra-config` 统一配置层**：配置模型、分层加载与合并、字段级来源追踪、配置文件与全局域目录发现、`auth.toml` 凭据与项目代码信任数据从 `ra-cli` 拆到新 crate `ra-config`，使配置读写不再牵入 REPL 与运行时装配。`ra-cli::config` 保留为兼容门面并重导出全部配置 API，现有 `ra_cli::config::*` 路径继续有效，`ra-tui` 的纯配置引用已直接切到 `ra_config`（仅装配入口仍走 `ra_cli::config::assemble`）；运行时装配（`assemble.rs`）与授权钩子、审计日志（`grants.rs`、`audit.rs`）仍留在 `ra-cli`，保证配置层不反向依赖运行时 crate。跨层共享的重试、会话轮次与 checkpoint 默认值下沉到 `ra_core::defaults`，由 `ra-config`、`ra-provider`、`ra-agent` 共用同一真值，消除常量漂移。配置字段、加载优先级、错误码与密钥不落日志、文件权限、原子保存、信任边界等安全语义均不变。同步更新 `README.md`、`README.en.md` 与 `docs/src/configuration.md`、`docs/src/development.md`、`docs/src/SUMMARY.md`。
 
 ## \[0.0.16] — 2026-12-23
 

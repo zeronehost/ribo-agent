@@ -39,7 +39,7 @@ pub struct ProjectTrust {
 /// # Examples
 ///
 /// ```
-/// use ra_cli::config::trust::TrustedProjects;
+/// use ra_config::trust::TrustedProjects;
 ///
 /// let cfg = TrustedProjects::empty();
 /// assert!(cfg.projects().is_empty());

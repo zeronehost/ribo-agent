@@ -16,7 +16,7 @@ use crossterm::{
   terminal::{disable_raw_mode, enable_raw_mode},
 };
 
-use ra_cli::config::trust::TrustedProjects;
+use ra_config::trust::TrustedProjects;
 
 /// 确认结果。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,7 +28,7 @@ pub enum TrustDecision {
 }
 
 /// 是否需要弹确认：项目声明了插件但代码未信任。
-pub fn needs_prompt(outcome: &ra_cli::config::LoadOutcome) -> bool {
+pub fn needs_prompt(outcome: &ra_config::LoadOutcome) -> bool {
   outcome.plugins.enabled
     && outcome
       .code_trust

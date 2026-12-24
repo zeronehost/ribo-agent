@@ -12,6 +12,15 @@ cargo run -p ra-tui            # 运行 TUI
 
 工具链由仓库根目录的 `rust-toolchain.toml` 固定为 **1.100.0**（edition 2024）。
 
+## 代码分层与 crate 归属
+
+- **基础层**：`ra-core`（错误、对话消息、脱敏判定与跨层共享默认值 `defaults`）、`ra-tools`（`AgentTool`、注册表、Schema 校验与受控能力 `FsRoot` / `SkillIndex`）、`ra-provider`（provider 抽象与网关）、`ra-sdk`（原生插件 API：`NativePlugin` / `NativePluginRegistry` / `NativePluginContext`）。
+- **配置与内置能力**：`ra-config`（仅依赖 `ra-core` 与基础库，负责配置模型、分层加载、来源追踪、`auth.toml` 凭据与项目代码信任）；`ra-builtin-plugins`（目录 `crates/builtin`，以 `builtin.core` / `builtin.fs` / `builtin.skills` 三个原生插件提供内置工具）。
+- **运行层**：`ra-agent`（agent loop 与会话）、`ra-harness`（会话容器、压缩、系统提示与技能）、`ra-plugins`（WASM 插件宿主与组件运行时）。
+- **应用层**：`ra-cli`（运行时装配 `config/assemble.rs`、授权钩子 `config/grants.rs`、审计 `audit.rs`，并以 `ra-cli::config` 重导出 `ra-config` 作为兼容门面）、`ra-tui`（纯配置引用直接用 `ra_config`，装配入口仍走 `ra_cli::config::assemble`）、`ra-server`（HTTP 服务）。
+
+新增跨层共享默认值时放进 `ra_core::defaults`，避免配置层反向依赖 `ra-provider` 或 `ra-agent`。
+
 ## Mock 模式（仅 debug 构建）
 
 未指定 `--config` 且当前目录不存在 `ribo.toml` 时，debug 构建会把整个请求链路回退为本地模拟器（`mock-model`），无需密钥即可体验交互、工具调用与会话流程；启动横幅会打印当前模式（real / mock）与降级原因。发布包为 release 构建，此降级被禁止：无 provider 或配置仍为模板占位会直接报错退出（`config.no_providers_in_release` / `config.placeholder_in_release`）。

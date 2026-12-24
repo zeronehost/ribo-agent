@@ -1008,8 +1008,8 @@ mod tests {
   use std::time::Instant;
 
   use ra_agent::turn_state::{TurnPhase, TurnProgress, TurnSnapshot};
-  use ra_cli::config::LoadOutcome;
   use ra_cli::config::assemble::assemble_with_steps;
+  use ra_config::LoadOutcome;
   use ra_core::message::{
     AssistantMessage, Content, Message, StopReason, TextContent,
     ToolResultMessage, Usage, UserContent, UserMessage,
@@ -1465,7 +1465,7 @@ mod tests {
   #[test]
   fn chat_clear_resets_streaming_and_invalidated() {
     let mut state = AppState::new(
-      ra_cli::config::ConfigMode::Mock,
+      ra_config::ConfigMode::Mock,
       "mock".into(),
       "m".into(),
       Vec::new(),

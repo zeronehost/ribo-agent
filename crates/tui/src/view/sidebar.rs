@@ -44,8 +44,8 @@ impl View for SidebarView {
   fn render(&self, frame: &mut Frame, area: Rect, state: &AppState) {
     let s = &state.status;
     let mode = match s.mode {
-      ra_cli::config::ConfigMode::Real => "real",
-      ra_cli::config::ConfigMode::Mock => "mock",
+      ra_config::ConfigMode::Real => "real",
+      ra_config::ConfigMode::Mock => "mock",
     };
     let mode_color = if mode == "mock" {
       Color::Yellow
@@ -175,7 +175,7 @@ mod tests {
     use ratatui::backend::TestBackend;
 
     let mut state = AppState::new(
-      ra_cli::config::ConfigMode::Mock,
+      ra_config::ConfigMode::Mock,
       "p".into(),
       "m".into(),
       Vec::new(),

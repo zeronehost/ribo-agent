@@ -274,7 +274,7 @@ pub fn split_markdown_fences(text: &str) -> Vec<(&str, &str, bool)> {
 #[cfg(test)]
 mod tests {
   use super::*;
-  use ra_cli::config::ConfigMode;
+  use ra_config::ConfigMode;
 
   fn bubble(body: ChatBubbleBody) -> ChatBubble {
     ChatBubble { id: 0, body }

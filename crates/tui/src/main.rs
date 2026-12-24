@@ -17,7 +17,7 @@ use clap::Parser;
 use ra_cli::config::assemble::{
   AssembleOptions, CliSession, assemble_with_options,
 };
-use ra_cli::config::{LoadOutcome, resolve_config_path};
+use ra_config::{LoadOutcome, resolve_config_path};
 use ra_core::error::for_error;
 
 mod app;
@@ -37,7 +37,7 @@ use crate::lifecycle::RawModeGuard;
 #[command(name = "ribo-tui", version, about = "Ribo Agent 终端 TUI")]
 pub struct TuiArgs {
   /// 配置文件路径；未指定时自动探测 ribo.toml
-  ///（与 ra-cli 共用 `resolve_config_path`）。
+  ///（与 ra-cli 共用 `ra_config::resolve_config_path`）。
   #[arg(short, long, value_name = "PATH")]
   pub config: Option<PathBuf>,
 

@@ -11,7 +11,9 @@
 //! - 熔断器：[`circuit`] 模块提供无锁三态熔断器（闭合 / 打开 / 半开），
 //!   供网关（每提供方）与工具管理器（每工具）等调用方复用；
 //! - 敏感字段脱敏：[`redact`] 模块提供按键名的脱敏纯函数，审计摘要
-//!   与输入侧脱敏共用同一判定口径。
+//!   与输入侧脱敏共用同一判定口径；
+//! - 共享默认值：[`defaults`] 模块提供配置层与运行时组件共用的默认参数，
+//!   避免配置层反向依赖运行时 crate。
 //!
 //! 各模块的原始路径为稳定公开路径，上层 crate（例如 `ra-provider`、
 //! `ra-tools`）直接从对应模块引入即可，例如 `use ra_core::error::RiboError`。
@@ -30,6 +32,7 @@
 //! ```
 
 pub mod circuit;
+pub mod defaults;
 pub mod error;
 pub mod message;
 pub mod path;

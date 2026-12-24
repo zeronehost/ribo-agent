@@ -147,9 +147,9 @@ impl CheckpointPolicy {
   /// 默认字节阈值：关闭字节触发。
   ///
   /// 可由配置 `[session]` 段覆盖（经装配层注入 [`BaseAgent`](crate::agent::BaseAgent)）。
-  pub const DEFAULT_MAX_BYTES: usize = 0;
+  pub const DEFAULT_MAX_BYTES: usize = ra_core::defaults::CHECKPOINT_MAX_BYTES;
   /// 默认轮次阈值：每轮落盘。
-  pub const DEFAULT_MAX_TURNS: usize = 1;
+  pub const DEFAULT_MAX_TURNS: usize = ra_core::defaults::CHECKPOINT_MAX_TURNS;
 }
 
 impl Default for CheckpointPolicy {
@@ -223,7 +223,7 @@ impl LoopConfig {
   ///
   /// 150 轮为经验值：覆盖「读十几个文件 + 分析 + 总结」这类中等任务，
   /// 同时保留循环保护。可由配置 `[session] max_iterations` 覆盖。
-  pub const DEFAULT_MAX_ITERATIONS: usize = 150;
+  pub const DEFAULT_MAX_ITERATIONS: usize = ra_core::defaults::MAX_ITERATIONS;
 
   /// 由会话构造配置：复用会话内聚的队列与取消根。
   ///

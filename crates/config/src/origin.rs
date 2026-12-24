@@ -18,7 +18,7 @@ use std::collections::BTreeMap;
 /// # Examples
 ///
 /// ```
-/// use ra_cli::config::origin::ConfigOrigin;
+/// use ra_config::origin::ConfigOrigin;
 ///
 /// assert_eq!(ConfigOrigin::Default.to_string(), "default");
 /// assert_eq!(ConfigOrigin::Global.to_string(), "global");
@@ -59,7 +59,7 @@ impl core::fmt::Display for ConfigOrigin {
 /// # Examples
 ///
 /// ```
-/// use ra_cli::config::origin::{ConfigOrigin, ConfigOrigins};
+/// use ra_config::origin::{ConfigOrigin, ConfigOrigins};
 ///
 /// let mut origins = ConfigOrigins::new();
 /// origins.set("retry.max_retries", ConfigOrigin::Global);

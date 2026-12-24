@@ -683,3 +683,9 @@ ribo config --explain
 ```
 
 来源标记同时用于技能清单的 `origin` 属性与 `/skills` 输出，两处保持一致。
+
+## 代码归属
+
+配置模型（`schema`）、分层加载与合并、字段级来源追踪（`origin`）、`auth.toml` 凭据（`credentials`）与项目代码信任读写（`trust`、`code_trust`）位于 `ra-config`，只依赖 `ra-core` 与序列化 / TOML 等基础库；重试、会话轮次与 checkpoint 的共享默认值定义在 `ra_core::defaults`，由 `ra-config`、`ra-provider`、`ra-agent` 共用同一真值。
+
+`ra-cli::config` 重导出 `ra-config` 的全部配置 API 作为兼容门面；运行时装配（`assemble.rs`）、授权钩子（`grants.rs`）与审计日志（`audit.rs`）仍留在 `ra-cli`，配置层不反向依赖运行时 crate。`ra-tui` 的纯配置引用直接使用 `ra_config`，装配入口仍经 `ra_cli::config::assemble`。

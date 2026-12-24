@@ -10,8 +10,8 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use ra_agent::turn_state::{TurnPhase, TurnProgress};
-use ra_cli::config::ConfigMode;
 use ra_cli::config::assemble::TurnHandle;
+use ra_config::ConfigMode;
 use ratatui_textarea::TextArea;
 
 /// 全局可变状态树：所有事件与按键的最终落点。

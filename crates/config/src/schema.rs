@@ -260,14 +260,14 @@ fn default_context_window() -> u32 {
 
 /// 带来源标记的 provider 声明（内部类型）。
 ///
-/// `pub(crate)` 当前足够（只在 `ra-cli::config` 内部使用）；若未来需跨
+/// `pub(crate)` 当前足够（只在 `ra-config` 内部使用）；若未来需跨
 /// crate 暴露（如插件系统需知道 provider 来源），再升为 `pub`。
 #[derive(Debug, Clone)]
 pub(crate) struct ProviderWithOrigin {
   /// provider 声明本体。
   pub entry: ProviderEntry,
   /// 来源域（Global / Project）。
-  pub origin: crate::config::origin::ConfigOrigin,
+  pub origin: crate::origin::ConfigOrigin,
 }
 
 /// 从 TOML 表解析 `[[providers]]` 数组（新增辅助函数）。
@@ -361,11 +361,10 @@ pub struct RetrySchema {
 
 impl Default for RetrySchema {
   fn default() -> Self {
-    let p = ra_provider::retry::RetryPolicy::default();
     Self {
-      max_retries: p.max_retries,
-      initial_backoff_ms: p.initial_backoff.as_millis() as u64,
-      jitter_ratio: p.jitter_ratio,
+      max_retries: ra_core::defaults::RETRY_MAX_RETRIES,
+      initial_backoff_ms: ra_core::defaults::RETRY_INITIAL_BACKOFF_MS,
+      jitter_ratio: ra_core::defaults::RETRY_JITTER_RATIO,
     }
   }
 }
@@ -441,11 +440,9 @@ impl Default for SessionSchema {
   fn default() -> Self {
     Self {
       default_key: "default".to_string(),
-      max_iterations: ra_agent::types::LoopConfig::DEFAULT_MAX_ITERATIONS,
-      checkpoint_max_bytes:
-        ra_agent::types::CheckpointPolicy::DEFAULT_MAX_BYTES,
-      checkpoint_max_turns:
-        ra_agent::types::CheckpointPolicy::DEFAULT_MAX_TURNS,
+      max_iterations: ra_core::defaults::MAX_ITERATIONS,
+      checkpoint_max_bytes: ra_core::defaults::CHECKPOINT_MAX_BYTES,
+      checkpoint_max_turns: ra_core::defaults::CHECKPOINT_MAX_TURNS,
       planning: false,
     }
   }
@@ -660,7 +657,7 @@ impl Default for HarnessLayerSchema {
 /// plugins 层：WASM 插件装配声明。
 ///
 /// 层间零交叉纪律：本层只描述「加载什么文件、授予什么能力」，与
-/// [`ra_plugins::acl::PluginAcl`] 的运行时转换在装配层（assemble）完成；
+/// `ra_plugins::acl::PluginAcl` 的运行时转换在装配层（assemble）完成；
 /// 能力语义保持一致——ACL 由宿主注入，不信任 guest 自述。
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
@@ -1066,11 +1063,11 @@ id = "m"
     let session = SessionSchema::default();
     assert_eq!(
       session.checkpoint_max_bytes,
-      ra_agent::types::CheckpointPolicy::DEFAULT_MAX_BYTES
+      ra_core::defaults::CHECKPOINT_MAX_BYTES
     );
     assert_eq!(
       session.checkpoint_max_turns,
-      ra_agent::types::CheckpointPolicy::DEFAULT_MAX_TURNS
+      ra_core::defaults::CHECKPOINT_MAX_TURNS
     );
   }
 
@@ -1087,11 +1084,11 @@ max_iterations = 150
     assert_eq!(session.max_iterations, 150);
     assert_eq!(
       session.checkpoint_max_bytes,
-      ra_agent::types::CheckpointPolicy::DEFAULT_MAX_BYTES
+      ra_core::defaults::CHECKPOINT_MAX_BYTES
     );
     assert_eq!(
       session.checkpoint_max_turns,
-      ra_agent::types::CheckpointPolicy::DEFAULT_MAX_TURNS
+      ra_core::defaults::CHECKPOINT_MAX_TURNS
     );
   }
 
