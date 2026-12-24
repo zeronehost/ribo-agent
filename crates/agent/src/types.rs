@@ -216,6 +216,12 @@ pub struct LoopConfig {
   /// 回合前的显式规划开关。默认关闭；开启后每个回合先
   /// 按 schema 产出结构化计划再进工具循环，失败或超预算自动降级。
   pub planning: bool,
+  /// 失败触发的反思阶段开关。默认关闭；开启后连续工具批次失败或
+  /// 接近迭代上限时插入一次结构化反思，失败或超预算自动降级。
+  pub reflection: bool,
+  /// 本会话工具失败经验注入开关。默认关闭；开启后记录脱敏的失败
+  /// 摘要，由上下文装配器在请求末尾追加临时经验段（不进转录）。
+  pub tool_notes: bool,
 }
 
 impl LoopConfig {
@@ -243,6 +249,9 @@ impl LoopConfig {
       approval: None,
       // 规划层默认关闭：装配层按 `[session] planning` 注入
       planning: false,
+      // 反思与工具失败经验默认关闭：装配层按对应 `[session]` 字段注入
+      reflection: false,
+      tool_notes: false,
     }
   }
 
@@ -284,6 +293,24 @@ impl LoopConfig {
   /// 整体短路，行为与未引入本字段前完全一致。
   pub fn with_planning(mut self, planning: bool) -> Self {
     self.planning = planning;
+    self
+  }
+
+  /// 开启失败触发的反思阶段（builder 风格，消费并返回自身）。
+  ///
+  /// 由装配层按 `[session] reflection` 注入；默认关闭。关闭时反思阶段
+  /// 整体短路，行为与未引入本字段前完全一致。
+  pub fn with_reflection(mut self, reflection: bool) -> Self {
+    self.reflection = reflection;
+    self
+  }
+
+  /// 开启本会话工具失败经验注入（builder 风格，消费并返回自身）。
+  ///
+  /// 由装配层按 `[session] tool_notes` 注入；默认关闭。关闭时不记录
+  /// 笔记、上下文不追加经验段。
+  pub fn with_tool_notes(mut self, tool_notes: bool) -> Self {
+    self.tool_notes = tool_notes;
     self
   }
 
@@ -348,6 +375,8 @@ pub struct LoopReport {
   pub new_messages: Vec<Message>,
   /// 回合阶段诊断（转换历史 / 运行级指标与总计）；错误路径为 `None`。
   pub turn: Option<TurnFinish>,
+  /// 本回合实际执行的反思次数（上限单回合 2 次）。
+  pub reflections: usize,
 }
 
 /// 循环依赖集合：LLM 边界、工具边界与上下文构建边界。
@@ -517,11 +546,13 @@ mod tests {
       outcome: LoopOutcome::Completed,
       new_messages: vec![crate::traits::user_text_message("hi")],
       turn: None,
+      reflections: 1,
     };
     let clone = report.clone();
 
     assert_eq!(clone.outcome, LoopOutcome::Completed);
     assert_eq!(clone.new_messages, report.new_messages);
     assert!(clone.turn.is_none());
+    assert_eq!(clone.reflections, 1);
   }
 }

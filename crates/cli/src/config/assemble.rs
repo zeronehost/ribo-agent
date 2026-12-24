@@ -1957,7 +1957,9 @@ fn assemble_impl(
   .with_input_guard(ra_harness::input_check::InputGuardConfig {
     redaction: outcome.input_guard.redaction,
     injection: outcome.input_guard.injection,
-  });
+  })
+  // 推理临时注入段开关：与 BaseAgent 共享同一个 `[session]` 配置来源
+  .with_reasoning(outcome.session.planning, outcome.session.tool_notes);
   if let Some(memory) = &memory_store {
     context = context.with_memory(memory.clone(), memory_config.clone());
   }
@@ -2164,6 +2166,8 @@ fn assemble_impl(
     .with_max_iterations(outcome.session.max_iterations)
     .with_budget(budget.clone())
     .with_planning(outcome.session.planning)
+    .with_reflection(outcome.session.reflection)
+    .with_tool_notes(outcome.session.tool_notes)
     .with_webhook_egress(webhook_egress);
   // 审批通道：交互形态（REPL / TUI）装配桥、serve 模式装配 HTTP 路由，
   // 两者互斥；其余非交互形态不注入——Ask 维持 fail-closed 拒绝。
@@ -2728,6 +2732,40 @@ context_window = 131072
     let outcome = LoadOutcome::load(None, Some(dir.path()));
     let session = assemble_with_steps(&outcome, Vec::new()).expect("assemble");
     assert_eq!(session.context_window, 8192);
+  }
+
+  // 场景：[session] 三开关全开，装配层把同一份 outcome.session 同时
+  // 传给 HarnessContext::with_reasoning 与 BaseAgent 的三个 builder。
+  // 预期：配置解析与装配成功，无降级告警；同源接线不反向依赖配置层。
+  #[test]
+  fn reasoning_flags_assemble_from_single_session_schema() {
+    let dir = tempfile::tempdir().expect("temp");
+    let path = dir.path().join("ribo.toml");
+    std::fs::write(
+      &path,
+      r#"
+[session]
+planning = true
+reflection = true
+tool_notes = true
+"#,
+    )
+    .expect("write");
+    let outcome = LoadOutcome::load(Some(&path), None);
+    assert!(outcome.session.planning);
+    assert!(outcome.session.reflection);
+    assert!(outcome.session.tool_notes);
+    let session = assemble_with_steps(&outcome, Vec::new())
+      .expect("assemble with reasoning");
+    assert!(
+      !session.warnings.iter().any(|w| {
+        w.contains("planning")
+          || w.contains("reflection")
+          || w.contains("tool_notes")
+      }),
+      "推理开关本身不应产生降级告警：{:?}",
+      session.warnings
+    );
   }
 }
 

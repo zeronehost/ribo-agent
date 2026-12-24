@@ -33,6 +33,7 @@ pub mod events;
 pub mod events_json;
 mod planning;
 pub mod queue;
+mod reflection;
 pub mod session;
 pub mod session_meta;
 pub mod subagent;

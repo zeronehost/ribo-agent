@@ -60,6 +60,59 @@ pub(crate) enum PlanOutcome {
   Failed,
 }
 
+/// 结构化增强路径的公共预算判定：任一受限 token 维度剩余低于
+/// [`PLAN_BUDGET_RESERVE_TOKENS`] 时跳过（不限额维度不参与判定）。
+///
+/// 规划与反思共用同一真值；读与轮首熔断相同的 usage 快照，但轮首查
+/// 「已超」，此处查「剩余不足」。预算不足只记录英文 warn，不中断回合。
+pub(crate) fn budget_below_reserve(
+  deps: &LoopDeps,
+  config: &LoopConfig,
+) -> bool {
+  if config.budget.is_unlimited() {
+    return false;
+  }
+  let snapshot = config.usage.snapshot();
+  let session_tokens = snapshot.total.context_tokens();
+  let session_short = config.budget.session_max_tokens > 0
+    && config.budget.session_max_tokens - session_tokens
+      < PLAN_BUDGET_RESERVE_TOKENS;
+  let model_used = snapshot
+    .by_model
+    .get(deps.model.as_str())
+    .map(ra_core::message::Usage::context_tokens)
+    .unwrap_or(0);
+  let model_short = config.budget.model_max_tokens > 0
+    && config.budget.model_max_tokens - model_used < PLAN_BUDGET_RESERVE_TOKENS;
+  if session_short || model_short {
+    tracing::warn!(
+      model = %deps.model.as_str(),
+      session_max_tokens = config.budget.session_max_tokens,
+      session_tokens,
+      model_max_tokens = config.budget.model_max_tokens,
+      model_used,
+      "structured enhancement skipped: budget below reserve threshold"
+    );
+    return true;
+  }
+  false
+}
+
+/// 把结构化输出的助手消息重写为单文本块纯文本消息。
+///
+/// 规划与反思消息均为纯文本：schema 不约束消息结构，`message` 可能携带
+/// 工具调用块，残留会让工具循环把它当待执行调用处理。
+pub(crate) fn into_plain_assistant_message(
+  mut message: ra_core::message::AssistantMessage,
+  rendered: String,
+) -> Message {
+  message.content = vec![Content::Text(TextContent {
+    content: rendered,
+    signature: None,
+  })];
+  Message::Assistant(message)
+}
+
 /// 回合开始前的显式规划阶段。
 ///
 /// 职责边界：本函数负责预算判定、构建请求、调 `structured_call`、渲染
@@ -77,34 +130,8 @@ pub(crate) async fn plan_phase(
   context: &AgentContext,
   config: &LoopConfig,
 ) -> RiboResult<PlanOutcome> {
-  // 预算检查：读与轮首熔断相同的 usage 快照与限额配置，但判定条件
-  // 不同——轮首查「已超」，此处查「任一 token 维度剩余 < 预留常量」。
-  // 限额为 0（不限额）的维度不进入跳过判定：不限额即不跳过。
-  if !config.budget.is_unlimited() {
-    let snapshot = config.usage.snapshot();
-    let session_tokens = snapshot.total.context_tokens();
-    let session_short = config.budget.session_max_tokens > 0
-      && config.budget.session_max_tokens - session_tokens
-        < PLAN_BUDGET_RESERVE_TOKENS;
-    let model_used = snapshot
-      .by_model
-      .get(deps.model.as_str())
-      .map(ra_core::message::Usage::context_tokens)
-      .unwrap_or(0);
-    let model_short = config.budget.model_max_tokens > 0
-      && config.budget.model_max_tokens - model_used
-        < PLAN_BUDGET_RESERVE_TOKENS;
-    if session_short || model_short {
-      tracing::warn!(
-        model = %deps.model.as_str(),
-        session_max_tokens = config.budget.session_max_tokens,
-        session_tokens,
-        model_max_tokens = config.budget.model_max_tokens,
-        model_used,
-        "planning skipped: budget below reserve threshold"
-      );
-      return Ok(PlanOutcome::Skipped);
-    }
+  if budget_below_reserve(deps, config) {
+    return Ok(PlanOutcome::Skipped);
   }
 
   // 请求前取消检查：令牌已触发就不发请求（兜底判据；权威判据是
@@ -162,15 +189,9 @@ pub(crate) async fn plan_phase(
         );
         serde_json::to_string(&value).unwrap_or_default()
       });
-      let mut message = out.message;
-      // 规划消息必须是纯文本：重写内容块为单个文本块（schema 不约束
-      // 消息结构，message 可能携带工具调用块，残留会让工具循环把它
-      // 当待执行调用处理）。
-      message.content = vec![Content::Text(TextContent {
-        content: rendered,
-        signature: None,
-      })];
-      Ok(PlanOutcome::Planned(Box::new(Message::Assistant(message))))
+      Ok(PlanOutcome::Planned(Box::new(
+        into_plain_assistant_message(out.message, rendered),
+      )))
     }
     Err(err) => {
       // 错误分类：取消透传，其余降级。错误码是权威判据，令牌检查兜底。
@@ -192,20 +213,30 @@ pub(crate) async fn plan_phase(
 ///
 /// 转录里留裸 JSON 对人和模型都不友好；还原后的文本下一轮次同样能读到。
 /// `goal` 或 `steps` 缺失时返回 `None`（调用方退化为原始 JSON）。
-fn render_plan_markdown(value: &serde_json::Value) -> Option<String> {
+pub(crate) fn render_plan_markdown(
+  value: &serde_json::Value,
+) -> Option<String> {
   let goal = value.get("goal")?.as_str()?;
   let steps = value.get("steps")?.as_array()?;
   if steps.is_empty() {
     return None;
   }
+  let steps: Vec<String> = steps
+    .iter()
+    .map(|step| step.as_str().map(str::to_string))
+    .collect::<Option<Vec<_>>>()?;
+  Some(render_plan_steps(goal, &steps))
+}
+
+/// 按计划的既定格式渲染目标与编号步骤列表（A1 进度判定依赖该标记）。
+pub(crate) fn render_plan_steps(goal: &str, steps: &[String]) -> String {
   let mut out = String::from("## 目标\n\n");
   out.push_str(goal);
   out.push_str("\n\n## 步骤\n\n");
   for (index, step) in steps.iter().enumerate() {
-    let text = step.as_str()?;
-    out.push_str(&format!("{}. {text}\n", index + 1));
+    out.push_str(&format!("{}. {step}\n", index + 1));
   }
-  Some(out)
+  out
 }
 
 #[cfg(test)]

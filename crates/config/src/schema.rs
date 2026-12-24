@@ -434,6 +434,14 @@ pub struct SessionSchema {
   /// 规划失败或预算剩余不足时自动降级为直接循环，会话不中断。
   /// 注意：开启后每个回合多一次 LLM 调用，适合多步骤长任务。
   pub planning: bool,
+  /// 失败触发的反思阶段开关；默认 `false`。
+  /// 连续 3 个失败工具批次或剩余轮数不足 10 且本回合已有失败批次时，
+  /// 在下一轮 LLM 调用前插入一次结构化反思；预算不足或调用失败自动降级。
+  pub reflection: bool,
+  /// 本会话工具失败经验注入开关；默认 `false`。
+  /// 记录脱敏后的失败摘要并在请求上下文末尾追加临时经验段，
+  /// 不进转录、不落盘、不跨会话。
+  pub tool_notes: bool,
 }
 
 impl Default for SessionSchema {
@@ -444,6 +452,8 @@ impl Default for SessionSchema {
       checkpoint_max_bytes: ra_core::defaults::CHECKPOINT_MAX_BYTES,
       checkpoint_max_turns: ra_core::defaults::CHECKPOINT_MAX_TURNS,
       planning: false,
+      reflection: false,
+      tool_notes: false,
     }
   }
 }
@@ -1168,5 +1178,23 @@ model_max_tokens = 300000
     assert_eq!(explicit.session_max_tokens, 500000);
     assert_eq!(explicit.session_max_cost, 10.5);
     assert_eq!(explicit.model_max_tokens, 300000);
+  }
+
+  /// 场景：推理增强两开关默认关闭，可在 `[session]` 段独立开启。
+  /// 预期：默认值全 false；显式配置逐项生效，不受其他开关影响。
+  #[test]
+  fn session_reasoning_flags_default_off_and_parse_independently() {
+    let default = SessionSchema::default();
+    assert!(!default.planning && !default.reflection && !default.tool_notes);
+
+    let explicit: SessionSchema = toml::from_str(
+      r#"
+planning = true
+reflection = true
+tool_notes = false
+"#,
+    )
+    .expect("session reasoning flags are valid");
+    assert!(explicit.planning && explicit.reflection && !explicit.tool_notes);
   }
 }

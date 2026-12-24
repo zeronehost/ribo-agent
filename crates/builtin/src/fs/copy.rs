@@ -178,7 +178,7 @@ async fn create_backup(to: &Path, base: &Path) -> std::io::Result<Backup> {
     base.join(format!("ribo-copy-backup-{}-{nanos}", std::process::id()));
   #[cfg(unix)]
   {
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::DirBuilderExt;
     std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
   }
   #[cfg(not(unix))]

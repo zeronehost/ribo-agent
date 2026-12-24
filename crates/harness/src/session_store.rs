@@ -1260,13 +1260,13 @@ impl JsonlSessionStore {
 
   /// 确保会话首行 meta 为指定形态（子代理会话标记的落盘入口）。
   ///
-  /// 持 `write_lock(hash)` 调 [`Self::create_session`]：目标不存在时
+  /// 持 `write_lock(hash)` 调 `Self::create_session`：目标不存在时
   /// 写入 `meta`；已存在且首行 meta 的 key 一致时幂等成功（不覆盖，
   /// 既有 kind 保持不变）；key 不一致报 hash 碰撞、meta 损坏报创建失败。
   ///
   /// # Errors
   ///
-  /// 同 [`Self::create_session`] 的错误语义。
+  /// 同 `Self::create_session` 的错误语义。
   pub async fn ensure_meta(
     &self,
     key: &str,

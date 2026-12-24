@@ -2939,6 +2939,7 @@ name = "ra-core"
 version = "0.0.17"
 dependencies = [
  "jiff",
+ "regex",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -2958,7 +2959,6 @@ dependencies = [
  "ra-core",
  "ra-provider",
  "ra-tools",
- "regex",
  "reqwest",
  "serde",
  "serde_json",
