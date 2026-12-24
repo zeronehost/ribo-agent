@@ -2629,7 +2629,7 @@ mod tests {
     // 真实工具边界：ToolManager + echo 工具
     let manager = ToolManager::new();
     manager
-      .register(ra_tools::builtin::create_echo_tool())
+      .register(ra_builtin_plugins::core::create_echo_tool())
       .expect("echo 工具注册成功");
     let deps = LoopDeps {
       gateway,

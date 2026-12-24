@@ -455,7 +455,7 @@ impl Default for SessionSchema {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct ToolsSchema {
-  /// 是否注册内置工具（calculator/echo/time + fs 六件）。
+  /// 是否注册内置原生插件（`builtin.core` / `builtin.fs` / `builtin.skills`）。
   pub builtin_enabled: bool,
   /// 工具输出进入模型上下文前的统一截断配置（`[tools.output]`）。
   pub output: ToolOutputLimitsSchema,

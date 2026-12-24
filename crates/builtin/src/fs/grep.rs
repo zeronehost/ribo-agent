@@ -8,17 +8,16 @@ use ra_core::{
   message::{Schema, TextContent, ToolSchema},
 };
 
-use crate::{
+use ra_tools::{
   context::ToolContext,
   error::{exec_failed, invalid_arguments},
   traits::AgentTool,
   types::{ToolExecutionResult, ToolOutput},
 };
 
-use super::{
-  FsRoot, check_cancel,
-  constants::{GREP_MAX_DEPTH, GREP_MAX_FILE_BYTES},
-};
+use ra_tools::fs::{FsRoot, check_cancel};
+
+use super::constants::{GREP_MAX_DEPTH, GREP_MAX_FILE_BYTES};
 
 /// grep 工具：正则搜索。
 pub struct GrepTool {
@@ -280,7 +279,8 @@ mod tests {
   use serde_json::json;
 
   use super::*;
-  use crate::{builtin::fs::test_support::TempRoot, error::INVALID_ARGUMENTS};
+  use crate::test_support::TempRoot;
+  use ra_tools::error::INVALID_ARGUMENTS;
 
   /// 在唯一临时沙箱根上构造 grep 工具（返回句柄以维持目录存活）。
   fn grep_tool(tag: &str) -> (TempRoot, Arc<dyn AgentTool>) {

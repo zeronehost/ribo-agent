@@ -4,6 +4,8 @@
 
 `[tools] builtin_enabled = true`（默认）时注册以下 13 个工具。其中 `echo` 仅在开发环境（`#[cfg(debug_assertions)]`，即 debug 构建）注册，用于工具调用链路自检；发布构建（release）中不存在该工具，模型无法调用。
 
+内置工具按域拆为 `builtin.core`、`builtin.fs`、`builtin.skills` 三个原生插件（实现见 `ra-builtin-plugins`），由 `ra-cli` 装配层构造 `NativePluginContext` 后经 `register_host_extensions` 与外置原生插件统一注册。内置插件排在宿主列表首位先占名；外部插件与内置工具同名时装配失败并报 `sdk.extension_failed`，原始 `tool.already_registered` 保留在 source 链。工具名、参数 schema、错误码与沙箱语义不变。
+
 | 工具 | 用途 |
 | :--- | :--- |
 | `calculator` | 表达式计算 |

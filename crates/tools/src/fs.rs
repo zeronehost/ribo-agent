@@ -1,19 +1,8 @@
-//! 文件系统工具族（read/write/edit/ls/glob/grep + mkdir/rm/move/copy）的共享设施。
+//! 文件系统沙箱与受控路径解析能力。
 //!
-//! [`FsRoot`] 提供以工作区根为基准的路径解析与越界防护；其余为
-//! 图片魔数探测与取消检查的公共辅助函数。
-
-mod constants;
-mod copy;
-mod edit;
-mod glob;
-mod grep;
-mod ls;
-mod mkdir;
-mod move_;
-mod read;
-mod rm;
-mod write;
+//! [`FsRoot`] 提供以工作区根为基准的路径解析、具名挂载域与越界防护，
+//! 由宿主装配层构造后注入内置文件系统插件；其余为图片魔数探测与
+//! 取消检查的公共辅助函数。
 
 use std::{
   collections::HashMap,
@@ -29,13 +18,6 @@ use ra_core::{
 use crate::{
   context::ToolContext,
   error::{cancelled, invalid_arguments, plugin_forbidden},
-};
-
-pub use self::{
-  copy::create_copy_tool, edit::create_edit_tool, glob::create_glob_tool,
-  grep::create_grep_tool, ls::create_ls_tool, mkdir::create_mkdir_tool,
-  move_::create_move_tool, read::create_read_tool, rm::create_rm_tool,
-  write::create_write_tool,
 };
 
 /// 文件系统沙箱根：fs 工具族共用的路径解析基准。
@@ -206,7 +188,18 @@ impl FsRoot {
   /// # Errors
   ///
   /// 只读域、词法越界或父目录逃出沙箱时返回错误，同 [`Self::resolve_for_write`]。
-  pub(crate) fn resolve_source_no_follow(
+  ///
+  /// # Examples
+  ///
+  /// ```
+  /// use ra_tools::fs::FsRoot;
+  ///
+  /// let root = FsRoot::new(std::path::Path::new("."))?;
+  /// let resolved = root.resolve_source_no_follow("Cargo.toml", "copy")?;
+  /// assert!(resolved.ends_with("Cargo.toml"));
+  /// # Ok::<(), ra_core::error::RiboError>(())
+  /// ```
+  pub fn resolve_source_no_follow(
     &self,
     raw: &str,
     tool_name: &str,
@@ -378,7 +371,16 @@ fn split_scheme(raw: &str) -> Option<(&str, &str)> {
 }
 
 /// 按魔数探测图片 MIME（PNG/JPEG/GIF/WebP）；未识别返回 `None`。
-pub(crate) fn detect_image_mime(bytes: &[u8]) -> Option<&'static str> {
+///
+/// # Examples
+///
+/// ```
+/// use ra_tools::fs::detect_image_mime;
+///
+/// assert_eq!(detect_image_mime(b"\x89PNG\r\n\x1a\n"), Some("image/png"));
+/// assert_eq!(detect_image_mime(b"plain text"), None);
+/// ```
+pub fn detect_image_mime(bytes: &[u8]) -> Option<&'static str> {
   if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
     return Some("image/png");
   }
@@ -395,10 +397,15 @@ pub(crate) fn detect_image_mime(bytes: &[u8]) -> Option<&'static str> {
 }
 
 /// 取消检查：信号已取消时返回 `tool.cancelled` 错误。
-pub(crate) fn check_cancel(
-  ctx: &ToolContext,
-  tool_name: &str,
-) -> RiboResult<()> {
+///
+/// # Examples
+///
+/// ```
+/// use ra_tools::{context::ToolContext, fs::check_cancel};
+///
+/// assert!(check_cancel(&ToolContext::detached(), "read").is_ok());
+/// ```
+pub fn check_cancel(ctx: &ToolContext, tool_name: &str) -> RiboResult<()> {
   if ctx.signal().is_cancelled() {
     return Err(cancelled(tool_name));
   }

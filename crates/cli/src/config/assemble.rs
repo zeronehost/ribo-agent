@@ -62,7 +62,10 @@ use crate::config::schema::{
   FallbackTargetSchema, MemoryExtractorSchema, ProviderEntry,
 };
 
-use ra_tools::builtin::FsRoot;
+use ra_tools::{
+  fs::FsRoot,
+  skill::{SkillEntry, SkillIndex},
+};
 
 /// CLI 内置系统提示模板（不提供配置入口）。
 const DEFAULT_CLI_TEMPLATE: &str = "\
@@ -1680,7 +1683,7 @@ pub fn assemble_with_steps(
 /// 因此 `/model`（[`Harness::set_session_model`]）可以切到自定义
 /// provider 的模型。
 ///
-/// `host_extensions` 为宿主侧原生扩展（[`ra_sdk::Extension`]）：
+/// `host_extensions` 为宿主侧原生扩展（[`ra_sdk::NativePlugin`]）：
 /// 装配期逐个执行注册，扩展提供的工具与钩子接进 `ToolManager`。
 /// 任一扩展注册失败 → 启动致命，错误带扩展 id 归因。
 ///
@@ -1696,7 +1699,7 @@ pub fn assemble_with_extensions(
   steps: Vec<MockStep>,
   options: AssembleOptions,
   custom_providers: Vec<Arc<dyn ra_provider::traits::Provider>>,
-  host_extensions: Vec<Arc<dyn ra_sdk::Extension>>,
+  host_extensions: Vec<Arc<dyn ra_sdk::NativePlugin>>,
 ) -> RiboResult<CliSession> {
   assemble_impl(outcome, steps, options, custom_providers, host_extensions)
 }
@@ -1715,11 +1718,11 @@ pub fn assemble_with_extensions(
 /// 原始错误经 source 链保留。
 fn register_host_extensions(
   manager: &ToolManager,
-  extensions: &[Arc<dyn ra_sdk::Extension>],
+  extensions: &[Arc<dyn ra_sdk::NativePlugin>],
 ) -> RiboResult<()> {
   // ===== 逐扩展注册阶段 =====
   for extension in extensions {
-    let mut registry = ra_sdk::ExtensionRegistry::default();
+    let mut registry = ra_sdk::NativePluginRegistry::default();
     extension.register(&mut registry).map_err(|err| {
       tracing::warn!(
         extension = extension.id(),
@@ -1785,7 +1788,7 @@ fn assemble_impl(
   steps: Vec<MockStep>,
   options: AssembleOptions,
   custom_providers: Vec<Arc<dyn ra_provider::traits::Provider>>,
-  host_extensions: Vec<Arc<dyn ra_sdk::Extension>>,
+  mut host_extensions: Vec<Arc<dyn ra_sdk::NativePlugin>>,
 ) -> RiboResult<CliSession> {
   // 用户配置模型 ID 合法性校验（手误 → 结构化错误而非装配期 panic）
   validate_model_ids(outcome)?;
@@ -1859,17 +1862,17 @@ fn assemble_impl(
   let skill_origins: Vec<String> =
     skills.iter().map(|s| s.origin.clone()).collect();
 
-  // 技能索引快照（懒加载）：loader 成功集合 → skill_read 工具
-  // 的内存快照；诊断技能不进索引（诊断责任在 loader）。运行期不重读盘。
-  let skill_index = Arc::new(ra_tools::builtin::SkillIndex::from_entries(
-    skills.iter().map(|s| {
-      ra_tools::builtin::SkillEntry::new(
+  // 技能索引快照（懒加载）：loader 成功集合 → skill_read 工具的
+  // 内存快照；诊断技能不进索引（诊断责任在 loader）。运行期不重读盘。
+  // skills 随后移交 HarnessContext，索引须在此之前构造。
+  let skill_index =
+    Arc::new(SkillIndex::from_entries(skills.iter().map(|s| {
+      SkillEntry::new(
         s.name.clone(),
         s.location.display().to_string(),
         s.content.clone(),
       )
-    }),
-  ));
+    })));
 
   // 域内 AGENTS.md 拼接
   // 顺序 Global → Project → Plugin[* prompts/all]（后写更具体）；
@@ -1983,9 +1986,6 @@ fn assemble_impl(
     );
     manager.set_risk_policy(policy);
   }
-  // 宿主原生扩展：装配期一次性注册，扩展提供的工具与钩子接进
-  // manager；任一扩展失败 → 启动致命（错误带扩展 id 归因）。
-  register_host_extensions(&manager, &host_extensions)?;
   // 审计与授权基座：Global 域启用时生效，目录来源与
   // 日志根目录一致。审计写入不走 tracing，写失败不中断。
   let audit_logger: Option<Arc<AuditLogger>> = outcome
@@ -2060,14 +2060,21 @@ fn assemble_impl(
         "read-only mounts injected into fs"
       );
     }
-    // 懒加载：skill_read 随内置工具族注册（索引恒可构造，
-    // 空技能集时工具仍存在、执行报 skill_not_found）
-    ra_tools::builtin::register_builtin_with_root_and_skills(
-      &manager,
-      fs_root,
+    let ctx = ra_sdk::NativePluginContext::new(
+      Some(Arc::new(fs_root)),
       Some(skill_index),
-    )?;
+    );
+    let builtin_plugins: Vec<Arc<dyn ra_sdk::NativePlugin>> = vec![
+      Arc::new(ra_builtin_plugins::BuiltinCorePlugin::new(&ctx)),
+      Arc::new(ra_builtin_plugins::BuiltinFsPlugin::new(&ctx)),
+      Arc::new(ra_builtin_plugins::BuiltinSkillsPlugin::new(&ctx)),
+    ];
+    // 内置插件排在宿主列表首位：内置先占名，外部插件随后注册
+    host_extensions.splice(0..0, builtin_plugins);
   }
+  // 内置与外部插件统一经 register_host_extensions 注册：
+  // GrantHook 已在链首，wasm 插件仍在最末；任一插件失败 → 启动致命。
+  register_host_extensions(&manager, &host_extensions)?;
   // 代码信任闸门
   // Project 插件须显式 code_trust 才加载；无 Global 域（code_trust=None）
   // 时退化为自动加载（回滚开关）。未信任不致命——只弃加载 + warning，
@@ -2998,7 +3005,7 @@ mod host_extension_tests {
 
   use async_trait::async_trait;
   use ra_core::message::{ToolCall, ToolSchema};
-  use ra_sdk::ExtensionRegistry;
+  use ra_sdk::NativePluginRegistry;
   use ra_tools::context::ToolContext;
   use ra_tools::hook::{AfterDecision, BeforeDecision, ToolHook};
   use ra_tools::manager::ToolManager;
@@ -3056,8 +3063,9 @@ mod host_extension_tests {
     }
   }
 
-  /// 测试桩钩子：before 相位把工具名追加进共享记录，其余放行。
+  /// 测试桩钩子：before 相位把标签与工具名追加进共享记录，其余放行。
   struct RecordingHook {
+    tag: &'static str,
     seen: Arc<Mutex<Vec<String>>>,
   }
 
@@ -3072,7 +3080,7 @@ mod host_extension_tests {
         .seen
         .lock()
         .expect("lock poisoned")
-        .push(call.name.clone());
+        .push(format!("{}:{}", self.tag, call.name));
       BeforeDecision::Allow { args: None }
     }
 
@@ -3086,19 +3094,34 @@ mod host_extension_tests {
     }
   }
 
-  /// 测试桩扩展：登记给定工具集与一个记录钩子。
-  struct StubExtension {
+  /// 测试桩插件：登记给定工具集与一个记录钩子。
+  struct StubPlugin {
     id: &'static str,
     tools: Vec<Arc<EchoTool>>,
     fail: bool,
+    seen: Option<Arc<Mutex<Vec<String>>>>,
   }
 
-  impl StubExtension {
+  impl StubPlugin {
     fn with_tools(id: &'static str, tools: Vec<Arc<EchoTool>>) -> Arc<Self> {
       Arc::new(Self {
         id,
         tools,
         fail: false,
+        seen: None,
+      })
+    }
+
+    fn with_tools_recording(
+      id: &'static str,
+      tools: Vec<Arc<EchoTool>>,
+      seen: Arc<Mutex<Vec<String>>>,
+    ) -> Arc<Self> {
+      Arc::new(Self {
+        id,
+        tools,
+        fail: false,
+        seen: Some(seen),
       })
     }
 
@@ -3107,16 +3130,17 @@ mod host_extension_tests {
         id,
         tools: Vec::new(),
         fail: true,
+        seen: None,
       })
     }
   }
 
-  impl ra_sdk::Extension for StubExtension {
+  impl ra_sdk::NativePlugin for StubPlugin {
     fn id(&self) -> &'static str {
       self.id
     }
 
-    fn register(&self, registry: &mut ExtensionRegistry) -> RiboResult<()> {
+    fn register(&self, registry: &mut NativePluginRegistry) -> RiboResult<()> {
       // fail = true 时模拟扩展自身初始化失败（如配置缺失）
       if self.fail {
         return Err(ra_core::error::RiboError::new(
@@ -3129,7 +3153,11 @@ mod host_extension_tests {
         registry.add_tool(Arc::clone(tool) as Arc<dyn AgentTool>)?;
       }
       registry.add_hook(Arc::new(RecordingHook {
-        seen: Arc::new(Mutex::new(Vec::new())),
+        tag: "ext",
+        seen: self
+          .seen
+          .clone()
+          .unwrap_or_else(|| Arc::new(Mutex::new(Vec::new()))),
       }))?;
       Ok(())
     }
@@ -3139,8 +3167,7 @@ mod host_extension_tests {
   #[tokio::test]
   async fn extension_tool_is_registered_and_hook_receives_audit() {
     let manager = ToolManager::new();
-    let ext =
-      StubExtension::with_tools("ext-a", vec![EchoTool::new("demo.echo")]);
+    let ext = StubPlugin::with_tools("ext-a", vec![EchoTool::new("demo.echo")]);
     register_host_extensions(&manager, &[ext]).expect("register");
 
     // 工具可检索：与既有检索口径一致（schema().name）
@@ -3180,9 +3207,9 @@ mod host_extension_tests {
   fn duplicate_tool_across_extensions_is_attributed() {
     let manager = ToolManager::new();
     let first =
-      StubExtension::with_tools("ext-1", vec![EchoTool::new("demo.same")]);
+      StubPlugin::with_tools("ext-1", vec![EchoTool::new("demo.same")]);
     let second =
-      StubExtension::with_tools("ext-2", vec![EchoTool::new("demo.same")]);
+      StubPlugin::with_tools("ext-2", vec![EchoTool::new("demo.same")]);
     let err = register_host_extensions(&manager, &[first, second])
       .expect_err("duplicate tool must fail");
     assert_eq!(err.code(), "extension_failed");
@@ -3200,7 +3227,7 @@ mod host_extension_tests {
   fn failing_extension_register_is_attributed() {
     let manager = ToolManager::new();
     let err =
-      register_host_extensions(&manager, &[StubExtension::failing("bad-ext")])
+      register_host_extensions(&manager, &[StubPlugin::failing("bad-ext")])
         .expect_err("failing extension must fail");
     assert_eq!(err.code(), "extension_failed");
     assert!(
@@ -3223,14 +3250,79 @@ mod host_extension_tests {
   fn extension_registration_order_is_stable() {
     for _ in 0..3 {
       let manager = ToolManager::new();
-      let exts: Vec<Arc<dyn ra_sdk::Extension>> = vec![
-        StubExtension::with_tools("ext-1", vec![EchoTool::new("demo.one")]),
-        StubExtension::with_tools("ext-2", vec![EchoTool::new("demo.two")]),
+      let exts: Vec<Arc<dyn ra_sdk::NativePlugin>> = vec![
+        StubPlugin::with_tools("ext-1", vec![EchoTool::new("demo.one")]),
+        StubPlugin::with_tools("ext-2", vec![EchoTool::new("demo.two")]),
       ];
       register_host_extensions(&manager, &exts).expect("register");
       assert!(manager.get("demo.one").is_some());
       assert!(manager.get("demo.two").is_some());
     }
+  }
+
+  // 场景：外部原生插件与内置工具同名。
+  // 预期：内置插件排在首位先占名，外部插件随后注册撞名并被统一包装为
+  // sdk.extension_failed，错误文本含外部插件 id 与工具名，原错误在 source 链。
+  #[test]
+  fn external_plugin_colliding_with_builtin_tool_is_attributed() {
+    let ctx = ra_sdk::NativePluginContext::new(None, None);
+    let builtin: Arc<dyn ra_sdk::NativePlugin> =
+      Arc::new(ra_builtin_plugins::BuiltinCorePlugin::new(&ctx));
+    let colliding =
+      StubPlugin::with_tools("ext-collide", vec![EchoTool::new("calculator")]);
+    let manager = ToolManager::new();
+    let err = register_host_extensions(&manager, &[builtin, colliding])
+      .expect_err("collision with builtin tool must fail");
+    assert_eq!(err.code(), "extension_failed");
+    assert!(err.message().contains("ext-collide"));
+    assert!(err.message().contains("calculator"));
+    assert!(
+      err
+        .source()
+        .map(|s| s.to_string().contains("already_registered"))
+        .unwrap_or(false),
+      "original tool.already_registered should be chained as source"
+    );
+  }
+
+  // 场景：钩子链顺序为 GrantHook → 内置插件 → 外部插件。
+  // 预期：第一版内置插件不注册钩子，故可观测顺序为 GrantHook 位置钩子先于
+  // 外部插件钩子；两者都在工具执行前触发。
+  #[tokio::test]
+  async fn grant_hook_before_builtin_before_external() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let manager = ToolManager::new();
+    // GrantHook 在 register_host_extensions 之前注册在链首；此处用同位置
+    // 的记录钩子固定相对顺序，内置插件列表插在 GrantHook 与外部插件之间。
+    manager.register_hook(Arc::new(RecordingHook {
+      tag: "grant",
+      seen: Arc::clone(&seen),
+    }));
+    let ctx = ra_sdk::NativePluginContext::new(None, None);
+    let builtin: Arc<dyn ra_sdk::NativePlugin> =
+      Arc::new(ra_builtin_plugins::BuiltinCorePlugin::new(&ctx));
+    let external = StubPlugin::with_tools_recording(
+      "ext-order",
+      vec![EchoTool::new("demo.echo")],
+      Arc::clone(&seen),
+    );
+    register_host_extensions(&manager, &[builtin, external]).expect("register");
+
+    let call = ToolCall {
+      id: "call-1".to_string(),
+      name: "demo.echo".to_string(),
+      arguments: serde_json::json!({ "text": "hi" }),
+      signature: None,
+      namespace: None,
+    };
+    manager
+      .execute(&call, &ToolContext::detached())
+      .await
+      .expect("execute");
+    assert_eq!(
+      *seen.lock().expect("lock poisoned"),
+      vec!["grant:demo.echo".to_string(), "ext:demo.echo".to_string()]
+    );
   }
 }
 

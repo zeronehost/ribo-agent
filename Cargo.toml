@@ -7,7 +7,7 @@ members = [
 resolver = "3"
 
 [workspace.package]
-version = "0.0.16"
+version = "0.0.17"
 authors = ["jinbin <1447281971@qq.com>"]
 edition = "2024"
 publish = false
@@ -120,6 +120,7 @@ ra-core = { path = "./crates/core" }
 ra-provider = { path = "./crates/provider" }
 ra-tools = { path = "./crates/tools" }
 ra-sdk = { path = "./crates/sdk" }
+ra-builtin-plugins = { path = "./crates/builtin" }
 ra-agent = { path = "./crates/agent" }
 ra-harness = { path = "./crates/harness" }
 ra-cli = { path = "./crates/cli" }
@@ -140,3 +141,6 @@ strip = true          # 剥离 debuginfo 与符号表（等价 strip symbols）
 # poisoned_module_cache 测试的注释）；abort 会把它升级为进程级崩溃。
 # 构建命令：cargo build --release --locked -p ra-cli -p ra-tui
 # 产物：target/release/ribo 与 ribo-tui
+
+[profile.dev.package."*"]
+debug = 0

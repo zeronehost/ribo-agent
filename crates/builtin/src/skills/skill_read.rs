@@ -15,89 +15,13 @@ use ra_core::{
   message::{Schema, TextContent, ToolSchema},
 };
 
-use crate::{
+use ra_tools::{
   context::ToolContext,
   error::{invalid_arguments, skill_not_found},
+  skill::SkillIndex,
   traits::AgentTool,
   types::{ToolExecutionResult, ToolOutput},
 };
-
-/// 技能索引条目（装配期从 loader 结果投影）。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SkillEntry {
-  /// 技能名（索引键）。
-  pub name: String,
-  /// 来源文件路径（只读展示信息）。
-  pub location: String,
-  /// 技能正文。
-  pub content: String,
-}
-
-impl SkillEntry {
-  /// 从字段构造条目。
-  pub fn new(
-    name: impl Into<String>,
-    location: impl Into<String>,
-    content: impl Into<String>,
-  ) -> Self {
-    Self {
-      name: name.into(),
-      location: location.into(),
-      content: content.into(),
-    }
-  }
-}
-
-/// 技能索引快照（name → 条目的只读映射）。
-///
-/// 装配层从 `SkillsLoader::load()` 的成功集合构造；诊断技能不进
-/// 索引（诊断责任在 loader）。构造后不可变——技能正文更新不热
-/// 加载，重启生效。
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct SkillIndex {
-  entries: std::collections::BTreeMap<String, SkillEntry>,
-}
-
-impl SkillIndex {
-  /// 创建空索引。
-  pub fn new() -> Self {
-    Self::default()
-  }
-
-  /// 插入一条技能（同名后写覆盖前写）。
-  pub fn insert(&mut self, entry: SkillEntry) {
-    self.entries.insert(entry.name.clone(), entry);
-  }
-
-  /// 从条目迭代构造索引。
-  pub fn from_entries(entries: impl IntoIterator<Item = SkillEntry>) -> Self {
-    let mut index = Self::new();
-    for entry in entries {
-      index.insert(entry);
-    }
-    index
-  }
-
-  /// 按名取条目。
-  pub fn get(&self, name: &str) -> Option<&SkillEntry> {
-    self.entries.get(name)
-  }
-
-  /// 索引内技能数。
-  pub fn len(&self) -> usize {
-    self.entries.len()
-  }
-
-  /// 索引是否为空。
-  pub fn is_empty(&self) -> bool {
-    self.entries.is_empty()
-  }
-
-  /// 全部技能名（name 升序）。
-  pub fn names(&self) -> Vec<String> {
-    self.entries.keys().cloned().collect()
-  }
-}
 
 /// `skill_read` 工具：按 name 返回技能正文。
 pub struct SkillReadTool {
@@ -148,8 +72,8 @@ impl AgentTool for SkillReadTool {
   }
 
   /// 执行模式：轻量内存读，串行执行。
-  fn execution_mode(&self) -> crate::types::ToolExecutionMode {
-    crate::types::ToolExecutionMode::Sequential
+  fn execution_mode(&self) -> ra_tools::types::ToolExecutionMode {
+    ra_tools::types::ToolExecutionMode::Sequential
   }
 
   /// 按名取正文；未知名返回 `tool.skill_not_found`。
@@ -194,7 +118,10 @@ mod tests {
   use serde_json::json;
 
   use super::*;
-  use crate::error::{INVALID_ARGUMENTS, SKILL_NOT_FOUND};
+  use ra_tools::{
+    error::{INVALID_ARGUMENTS, SKILL_NOT_FOUND},
+    skill::SkillEntry,
+  };
 
   /// 取结果首个文本块内容。
   fn first_text(result: &ToolExecutionResult) -> &str {
@@ -270,7 +197,7 @@ mod tests {
     let tool = create_skill_read_tool(sample_index());
     assert!(matches!(
       tool.execution_mode(),
-      crate::types::ToolExecutionMode::Sequential
+      ra_tools::types::ToolExecutionMode::Sequential
     ));
   }
 }

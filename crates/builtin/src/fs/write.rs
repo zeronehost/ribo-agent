@@ -5,14 +5,14 @@ use ra_core::{
   message::{Schema, TextContent, ToolSchema},
 };
 
-use crate::{
+use ra_tools::{
   context::ToolContext,
   error::{exec_failed, invalid_arguments},
   traits::AgentTool,
   types::{ToolExecutionResult, ToolOutput},
 };
 
-use super::{FsRoot, check_cancel};
+use ra_tools::fs::{FsRoot, check_cancel};
 
 /// write 工具：写入文件（覆盖）。
 pub struct WriteTool {
@@ -117,7 +117,8 @@ mod tests {
   use serde_json::json;
 
   use super::*;
-  use crate::{builtin::fs::test_support::TempRoot, error::EXEC_FAILED};
+  use crate::test_support::TempRoot;
+  use ra_tools::error::EXEC_FAILED;
 
   /// 在唯一临时沙箱根上构造 write 工具（返回句柄以维持目录存活）。
   fn write_tool(tag: &str) -> (TempRoot, Arc<dyn AgentTool>) {

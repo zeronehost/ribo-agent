@@ -6,3 +6,7 @@ pre-commit:
 pre-push:
   commands:
     - cargo test
+
+post-push:
+  commands:
+    - cargo clean

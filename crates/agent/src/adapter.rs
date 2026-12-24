@@ -128,10 +128,10 @@ impl ToolProvider for FilteringToolProvider {
 mod tests {
   use std::sync::Arc;
 
+  use ra_builtin_plugins::core::create_echo_tool;
   use ra_core::message::ToolCall;
   use ra_tools::{
-    builtin::create_echo_tool, context::ToolContext, manager::ToolManager,
-    types::ToolOutput,
+    context::ToolContext, manager::ToolManager, types::ToolOutput,
   };
   use serde_json::json;
 

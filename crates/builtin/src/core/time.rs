@@ -7,7 +7,7 @@ use ra_core::{
   message::{Schema, TextContent, ToolSchema},
 };
 
-use crate::{
+use ra_tools::{
   context::ToolContext,
   error::invalid_arguments,
   traits::AgentTool,
@@ -110,7 +110,7 @@ mod tests {
   use serde_json::json;
 
   use super::*;
-  use crate::error::INVALID_ARGUMENTS;
+  use ra_tools::error::INVALID_ARGUMENTS;
 
   /// 取结果首个文本块内容。
   fn first_text(result: &ToolExecutionResult) -> String {

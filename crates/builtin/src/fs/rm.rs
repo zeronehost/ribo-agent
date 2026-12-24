@@ -5,14 +5,14 @@ use ra_core::{
   message::{Schema, TextContent, ToolSchema},
 };
 
-use crate::{
+use ra_tools::{
   context::ToolContext,
   error::{exec_failed, invalid_arguments},
   traits::AgentTool,
   types::{ToolExecutionResult, ToolOutput},
 };
 
-use super::{FsRoot, check_cancel};
+use ra_tools::fs::{FsRoot, check_cancel};
 
 /// rm 工具：删除文件或目录（目录须显式 recursive=true）。
 pub struct RmTool {
@@ -122,10 +122,8 @@ mod tests {
   use serde_json::json;
 
   use super::*;
-  use crate::{
-    builtin::fs::test_support::TempRoot,
-    error::{EXEC_FAILED, PLUGIN_FORBIDDEN},
-  };
+  use crate::test_support::TempRoot;
+  use ra_tools::error::{EXEC_FAILED, PLUGIN_FORBIDDEN};
 
   fn rm_tool(tag: &str) -> (TempRoot, Arc<dyn AgentTool>) {
     let tmp = TempRoot::new(tag);

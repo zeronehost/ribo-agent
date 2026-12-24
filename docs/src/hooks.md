@@ -36,7 +36,7 @@ impl ToolHook for MyHook {
 manager.register_hook(Arc::new(MyHook));
 ```
 
-以上是宿主内部视角的注册方式。外部 crate 不经手内部模块，通过 `ra-sdk` 的 `Extension` 在装配期声明式注册工具与钩子，见[原生扩展](./sdk-extensions.md)。
+以上是宿主内部视角的注册方式。外部 crate 不经手内部模块，通过 `ra-sdk` 的 `NativePlugin` 在装配期声明式注册工具与钩子，见[原生插件](./sdk-extensions.md)。
 
 ## 执行时机
 

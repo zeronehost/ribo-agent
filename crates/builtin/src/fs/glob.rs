@@ -5,14 +5,14 @@ use ra_core::{
   message::{Schema, TextContent, ToolSchema},
 };
 
-use crate::{
+use ra_tools::{
   context::ToolContext,
   error::invalid_arguments,
   traits::AgentTool,
   types::{ToolExecutionResult, ToolOutput},
 };
 
-use super::{FsRoot, check_cancel};
+use ra_tools::fs::{FsRoot, check_cancel};
 
 /// glob 工具：模式匹配文件清单。
 pub struct GlobTool {
@@ -134,7 +134,8 @@ mod tests {
   use serde_json::json;
 
   use super::*;
-  use crate::{builtin::fs::test_support::TempRoot, error::INVALID_ARGUMENTS};
+  use crate::test_support::TempRoot;
+  use ra_tools::error::INVALID_ARGUMENTS;
 
   /// 在唯一临时沙箱根上构造 glob 工具（返回句柄以维持目录存活）。
   fn glob_tool(tag: &str) -> (TempRoot, Arc<dyn AgentTool>) {

@@ -7,14 +7,14 @@ use ra_core::{
   path::path_invalid,
 };
 
-use crate::{
+use ra_tools::{
   context::ToolContext,
   error::{exec_failed, invalid_arguments},
   traits::AgentTool,
   types::{ToolExecutionResult, ToolOutput},
 };
 
-use super::{FsRoot, check_cancel};
+use ra_tools::fs::{FsRoot, check_cancel};
 
 /// copy 递归深度上限（与 grep 目录递归同口径）。
 const MAX_COPY_DEPTH: usize = 10;
@@ -451,10 +451,8 @@ mod tests {
   use serde_json::json;
 
   use super::*;
-  use crate::{
-    builtin::fs::test_support::TempRoot,
-    error::{EXEC_FAILED, PLUGIN_FORBIDDEN},
-  };
+  use crate::test_support::TempRoot;
+  use ra_tools::error::{EXEC_FAILED, PLUGIN_FORBIDDEN};
 
   fn copy_tool(tag: &str) -> (TempRoot, Arc<dyn AgentTool>) {
     let tmp = TempRoot::new(tag);

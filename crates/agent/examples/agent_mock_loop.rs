@@ -24,6 +24,7 @@ use ra_agent::{
   traits::{Agent, SessionProvider, user_text_message},
   types::LoopDeps,
 };
+use ra_builtin_plugins::core::{create_calculator_tool, create_echo_tool};
 use ra_core::error::{RiboError, RiboResult};
 use ra_core::message::{
   AssistantMessage, Content, Message, Schema, StopReason, TextContent,
@@ -37,7 +38,6 @@ use ra_provider::{
   model::Model,
 };
 use ra_tools::{
-  builtin::{create_calculator_tool, create_echo_tool},
   context::ToolContext,
   error::CANCELLED,
   manager::ToolManager,

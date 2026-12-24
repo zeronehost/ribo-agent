@@ -56,7 +56,7 @@
   cargo run -p ra-harness --example harness_fallback
   ```
 
-- **sdk-demo**：原生扩展示例（外部 crate 视角）：实现 `ra_sdk::Extension` 注册回显工具与记录钩子，测试覆盖注册表语义与经 `ToolManager` 的全链路执行。详见[原生扩展](./sdk-extensions.md)。
+- **sdk-demo**：原生插件示例（外部 crate 视角）：实现 `ra_sdk::NativePlugin` 注册回显工具与记录钩子，测试覆盖注册表语义与经 `ToolManager` 的全链路执行。详见[原生插件](./sdk-extensions.md)。
 
   ```bash
   cargo test -p sdk-demo

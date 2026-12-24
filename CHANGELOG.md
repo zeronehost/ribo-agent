@@ -3,6 +3,17 @@
 > 本项目所有值得注意的变更都会记录在本文件中。
 > 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## \[0.0.17] — 2026-12-24
+
+### 变更（Changed）
+
+- **破坏性变更：宿主原生扩展 API 改名为原生插件，内置工具迁出 `ra-tools`**：`ra-sdk` 的 `Extension` / `ExtensionRegistry` / `RegistryParts` 改名为 `NativePlugin` / `NativePluginRegistry` / `NativePluginParts`（`Send + Sync`、`id()` / `register()` 与注册表方法签名不变，错误码仍为 `sdk.duplicate_tool` / `sdk.extension_failed`）；`examples/sdk-demo` 的 `DemoExtension` 同步改名为 `DemoPlugin`。`ra-tools` 删除 `builtin` 模块与 `register_builtin*` / `builtin_tools*` 入口，受控能力上提为 `ra_tools::fs::FsRoot`（含 `resolve_source_no_follow`、`detect_image_mime`、`check_cancel` 公开）与 `ra_tools::skill::{SkillIndex, SkillEntry}`；内置工具按 `builtin.core` / `builtin.fs` / `builtin.skills` 拆到新 crate `ra-builtin-plugins`（目录 `crates/builtin`）；`ra-agent` 的示例与单测同步把工具工厂引用从 `ra_tools::builtin` 改为 `ra_builtin_plugins::core`，并新增对应 dev-dependency。装配层改为先由内置插件占名、再与外置插件统一经 `register_host_extensions` 注册，钩子链为 `GrantHook` → 内置 → 外部 → wasm；外部插件与内置工具同名时的错误从 `tool.already_registered` 变为 `sdk.extension_failed`（原错误在 source 链）。`[tools].builtin_enabled` 默认值与语义、内置工具名称、schema、错误码、沙箱与备份边界均不变。同步更新 `docs/src/sdk-extensions.md`、`docs/src/tools.md`、`docs/src/hooks.md`、`docs/src/examples.md`。
+- **开发构建提速与推送后清理**：根 `Cargo.toml` 新增 `[profile.dev.package."*"] debug = 0`，dev 构建不再为第三方依赖生成 debuginfo，缩短增量编译与链接耗时、降低 `target` 占用，工作区 crate 与 release 构建不受影响；`monk.yaml` 新增 `post-push` 钩子执行 `cargo clean`，推送后自动清理本地构建产物以释放磁盘空间，下次构建需重新编译依赖。
+
+### 新增（Added）
+
+- **`NativePluginContext` 与 `ra-builtin-plugins`**：`ra-sdk` 新增带 `#[non_exhaustive]` 与私有字段的 `NativePluginContext`（`Option<Arc<FsRoot>>` / `Option<Arc<SkillIndex>>`，`pub fn new` 与两个 `Option<&Arc<...>>` getter），并重导出 `FsRoot` / `SkillIndex`；上下文只由 `ra-cli` 构造并注入三个内置插件，`NativePlugin::register` 不接收上下文，外部插件拿不到宿主受控能力实例。新 crate `ra-builtin-plugins` 提供 `BuiltinCorePlugin` / `BuiltinFsPlugin` / `BuiltinSkillsPlugin` 及其单测（含 `None` 上下文的 panic 语义与 Arc 共享断言）。
+
 ## \[0.0.16] — 2026-12-23
 
 ### 变更（Changed）

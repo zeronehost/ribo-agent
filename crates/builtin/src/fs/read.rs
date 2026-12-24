@@ -5,18 +5,16 @@ use ra_core::{
   message::{Schema, TextContent, ToolSchema},
 };
 
-use crate::{
+use ra_tools::{
   context::ToolContext,
   error::{exec_failed, invalid_arguments},
   traits::AgentTool,
   types::{ToolExecutionResult, ToolOutput},
 };
 
-use super::{
-  FsRoot, check_cancel,
-  constants::{MAX_BYTES, MAX_LINES},
-  detect_image_mime,
-};
+use ra_tools::fs::{FsRoot, check_cancel, detect_image_mime};
+
+use super::constants::{MAX_BYTES, MAX_LINES};
 
 /// read 工具：按行窗口读取 UTF-8 文本文件。
 pub struct ReadTool {
@@ -174,7 +172,8 @@ mod tests {
   use serde_json::json;
 
   use super::*;
-  use crate::{builtin::fs::test_support::TempRoot, error::EXEC_FAILED};
+  use crate::test_support::TempRoot;
+  use ra_tools::error::EXEC_FAILED;
 
   /// 在唯一临时沙箱根上构造 read 工具（返回句柄以维持目录存活）。
   fn read_tool(tag: &str) -> (TempRoot, Arc<dyn AgentTool>) {
