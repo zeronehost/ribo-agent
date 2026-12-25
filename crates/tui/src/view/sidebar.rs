@@ -52,14 +52,15 @@ impl View for SidebarView {
     } else {
       Color::Green
     };
-    // 上下文三态：总量 token / 已压缩占总量百分比 /
-    // 当前使用 token + 占窗口百分比；未装配过统一显示「—」。
+    // 上下文三态：压缩前消息估算 token（不含 system prompt）/ 已压缩占其比例 /
+    // 当前请求估算 token（system prompt + 压缩后消息）+ 占窗口百分比；
+    // 未装配过统一显示「—」。
     let ctx_stats = s.compaction;
     let total_text = match ctx_stats {
       Some(stats) => format_compact_tokens(stats.total_tokens),
       None => "—".into(),
     };
-    // 已压缩量 ÷ 使用总量（反映"多大比例的历史已被摘要替代"）
+    // 已压缩量 ÷ 压缩前消息估算（反映"多大比例的历史已被摘要替代"）
     let compressed_text = match ctx_stats {
       Some(stats) if stats.total_tokens > 0 => {
         format!(
@@ -119,7 +120,7 @@ impl View for SidebarView {
       Line::from(""),
       Line::from(Span::styled("上下文", bold)),
       Line::from(vec![
-        Span::styled("总量  ", Style::default().fg(Color::DarkGray)),
+        Span::styled("压缩前 ", Style::default().fg(Color::DarkGray)),
         Span::raw(total_text),
       ]),
       Line::from(vec![
@@ -127,7 +128,7 @@ impl View for SidebarView {
         Span::raw(compressed_text),
       ]),
       Line::from(vec![
-        Span::styled("当前  ", Style::default().fg(Color::DarkGray)),
+        Span::styled("当前   ", Style::default().fg(Color::DarkGray)),
         Span::raw(current_text),
       ]),
       Line::from(Span::styled(bar, bar_style)),

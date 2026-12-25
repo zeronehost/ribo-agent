@@ -579,7 +579,7 @@ impl<S: LineSource + Send + 'static> Repl<S> {
 
   /// `/status`：状态摘要（会话键 / 模式 / 在途回合 / 上下文三态）。
   ///
-  /// 上下文三态（总量 / 已压缩 / 当前）读自最近一次
+  /// 上下文三态（压缩前消息估算 / 已压缩占比 / 当前请求估算）读自最近一次
   /// 上下文装配写入会话的统计；未装配过显示 ctx: —。
   async fn print_status(&mut self) {
     let in_flight = matches!(self.turn, TurnState::Running { .. });
@@ -598,7 +598,8 @@ impl<S: LineSource + Send + 'static> Repl<S> {
       self.current_key,
       self.session.warnings.len()
     );
-    // 三态：总量 token；已压缩占总量百分比；当前 token + 占窗口百分比
+    // 三态：压缩前可见消息估算 token（不含 system prompt）；已压缩占其百分比；
+    // 当前请求估算 token（system prompt + 压缩后消息）+ 占窗口百分比
     match self
       .session
       .harness
@@ -621,7 +622,7 @@ impl<S: LineSource + Send + 'static> Repl<S> {
           String::new()
         };
         println!(
-          "ctx: total={} tokens | compressed={:.0}% | current={}{}",
+          "ctx: messages={} tokens | compressed={:.0}% | current={}{}",
           stats.total_tokens,
           compressed_pct,
           stats.current_tokens,

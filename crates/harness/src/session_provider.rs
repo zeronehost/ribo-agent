@@ -28,7 +28,7 @@ use crate::session_store::JsonlSessionStore;
 /// 转录做一次「不压缩」估算并写回会话，使 TUI 侧栏与 CLI `/status` 在
 /// 首次对话前即可显示。
 pub trait SessionStatsEstimator: Send + Sync {
-  /// 按给定转录估算压缩三态（总量 / 已压缩 / 当前）。
+  /// 按给定转录估算压缩三态（压缩前消息估算 / 已压缩 / 当前）。
   ///
   /// 冷启动场景下不发生压缩：`compressed_tokens` 为 0；`current_tokens`
   /// 为 0（本次进程尚未发起请求，窗口未被占用）——首次装配后由真实请求

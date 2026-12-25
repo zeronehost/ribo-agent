@@ -62,21 +62,23 @@ initial_backoff_ms = 500       # 默认 500，首次重试基础退避
 jitter_ratio = 0.25            # 默认 0.25，延迟 ±25% 随机抖动
 
 # ── compression 层 ──────────────────────────────────────────
-# enabled = false 时本段其余参数全部不生效；summarizer_model 缺省时压缩
-# 退化为纯滑窗，max_summary_input_tokens 也不参与计算。
+# enabled = false 时本段其余参数全部不生效；summarizer_model 缺省时使用
+# 主模型生成摘要（默认同模型），显式指定的模型必须已在 providers 注册。
 [compression]
 enabled = false                # 默认 false：未显式开启绝不丢弃历史
 trigger_ratio = 0.75           # 默认 0.75，估算 token 超过 context_window × 比例触发
-keep_recent_turns = 4          # 默认 4，保留最近 4 个 user 轮
-# summarizer_model = "..."     # Option 字段：注释掉即 None（默认），无摘要模型时
-#                              # 压缩退化为纯滑窗；填写则用该模型生成摘要
+keep_recent_ratio = 0.25       # 默认 0.25，recent 保留预算占可用输入预算比例（范围 0.05–0.90）
+# summarizer_model = "..."     # Option 字段：注释掉即 None（默认），使用主模型生成摘要；
+#                              # 填写则用该模型生成摘要，未注册拒绝启动
 max_summary_chars = 2048       # 默认 2048，摘要按字符截断
 hysteresis_ratio = 1.10        # 默认 1.10，估算需达到上次触发的该倍数才重摘要（范围 1–10）
-cooldown_turns = 2             # 默认 2，触发后冷却轮数（冷却期复用摘要、不调 LLM，≤100）
+cooldown_checks = 2            # 默认 2，最小判定次数间隔（冷却期复用摘要、不调 LLM，≤100）
 enable_incremental = true      # 默认 true，增量压缩（false = 每次全量摘要）
 incremental_rebuild_every = 8  # 默认 8，每 N 次增量强制全量重建（范围 1–32；
                                 # 仅增量开启时生效；1 = 每次全量，与 false 等价）
-# max_summary_input_tokens = 0 # 默认 0 = 自动取摘要模型窗口 70%；>0 手动指定摘要输入上限
+# max_summary_input_tokens = 0 # 默认 0 = 自动取 min(摘要模型窗口 70%, 可用输入预算)；
+#                              # >0 手动指定摘要输入上限，超过自动上限启动即报错
+summary_timeout_secs = 120     # 默认 120，摘要链路总截止秒数（范围 5–600），超时走降级链
 
 # ── session 层 ──────────────────────────────────────────────
 [session]

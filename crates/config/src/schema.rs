@@ -377,22 +377,24 @@ pub struct CompressionSchema {
   pub enabled: bool,
   /// 触发比例。
   pub trigger_ratio: f64,
-  /// 保留最近多少个 user 轮。
-  pub keep_recent_turns: usize,
-  /// 摘要模型；None 时压缩退化为纯滑窗。
+  /// recent 保留预算占可用输入预算的比例（默认 0.25）。
+  pub keep_recent_ratio: f64,
+  /// 摘要模型；None 时使用当前主模型摘要。
   pub summarizer_model: Option<String>,
   /// 摘要最大字符数。
   pub max_summary_chars: usize,
   /// 滞回比率（默认 1.10）：估算需达到上次触发的该倍数才重算。
   pub hysteresis_ratio: f64,
-  /// 触发压缩后的冷却轮数（默认 2）：冷却期复用摘要、不调用 LLM。
-  pub cooldown_turns: u32,
+  /// 两次有效压缩动作之间的最小判定间隔（默认 2）：冷却期复用摘要、不调用 LLM。
+  pub cooldown_checks: u32,
   /// 是否启用增量压缩（默认 true）；关闭则每次全量摘要。
   pub enable_incremental: bool,
   /// 每 N 次增量后强制全量重建（默认 8，范围 `[1,32]`；1 = 每次全量）。
   pub incremental_rebuild_every: u32,
-  /// 摘要输入 token 上限（默认 0 = 自动取模型窗口 70%）。
+  /// 摘要输入 token 上限（默认 0 = 自动取 `min(模型窗口 70%, 可用输入预算)`）。
   pub max_summary_input_tokens: usize,
+  /// 摘要链路总截止时间（秒，默认 120，范围 `[5, 600]`）。
+  pub summary_timeout_secs: u64,
 }
 
 impl Default for CompressionSchema {
@@ -400,14 +402,15 @@ impl Default for CompressionSchema {
     Self {
       enabled: false,
       trigger_ratio: 0.75,
-      keep_recent_turns: 4,
+      keep_recent_ratio: 0.25,
       summarizer_model: None,
       max_summary_chars: 2048,
       hysteresis_ratio: 1.10,
-      cooldown_turns: 2,
+      cooldown_checks: 2,
       enable_incremental: true,
       incremental_rebuild_every: 8,
       max_summary_input_tokens: 0,
+      summary_timeout_secs: 120,
     }
   }
 }

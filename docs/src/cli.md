@@ -214,6 +214,16 @@ ribo replay --session <KEY> [--run RUN_ID] [--leaf NODE_ID]
 
 压缩对比视图：原始视图 = 该 run 结束前的全部消息；压缩视图 = 摘要文本 + 保留的近期消息。压缩记录带保留集节点 id 时精确重建；旧记录（无该字段）按「界标之后的消息」近似重建，标注 `reconstructed (approximate)`。
 
+### 失败请求体落盘（排障）
+
+提供方返回非 2xx 时，如需核对发出去的原始请求 JSON，可在启动前设置 `RIBO_DUMP_FAILED_REQUEST_DIR` 指向一个本地目录：
+
+```bash
+RIBO_DUMP_FAILED_REQUEST_DIR=.ribo/logs/request-dumps CUSTOM_API_KEY=... cargo run -- print "继续"
+```
+
+未设置或为空时完全关闭，不产生额外写盘。开启后仅当响应非 2xx 时，把该次请求的原始 body 以 `failed-<毫秒时间戳>-<进程号>-<状态码>-<模型>.json` 写入指定目录，日志记下文件路径；请求头（含鉴权密钥）与成功请求一律不落盘。3xx/超时等场景不落盘，落盘失败只记告警、不改原有错误语义。目录内容可能包含会话正文，排障结束请自行清理。
+
 ## 退出码
 
 成功为 0；参数解析失败、装配失败或子命令执行失败为非 0（通常为 1 或 2），错误信息打印到 stderr。

@@ -90,7 +90,7 @@ impl App {
     }
   }
 
-  /// 刷新状态行上下文三态（总量 / 已压缩 / 当前）。
+  /// 刷新状态行上下文三态（压缩前 / 已压缩 / 当前）。
   ///
   /// 数据源为会话内 `CompactionStats`——`HarnessContext::build` 每轮
   /// 维护，冷启动由 `SessionStatsEstimator` 回放后回填（total=转录估算 /
@@ -101,6 +101,16 @@ impl App {
     self.state.status.compaction =
       self.session.harness.session_compaction_stats(&key).await;
     self.state.status.context_window = self.session.context_window;
+  }
+
+  /// 应用一批事件并读回统计：批内已排队的全部事件一次应用，统计每批
+  /// 只读回一次（统计在上下文装配与每次请求前写入，批后读回即最新值）。
+  async fn process_event_batch(&mut self, first: AgentEvent) {
+    self.apply_event(&first);
+    while let Ok(next) = self.session.events.try_recv() {
+      self.apply_event(&next);
+    }
+    self.refresh_context_stats().await;
   }
 
   /// 切换会话后重建对话区：清空当前气泡，从会话转录回放历史气泡。
@@ -223,16 +233,7 @@ impl App {
         event = self.session.events.recv() => {
           need_draw = true;
           match event {
-          Ok(event) => {
-            // 批处理：把当前已排队的全部事件一次性应用
-            self.apply_event(&event);
-            while let Ok(next) = self.session.events.try_recv() {
-              self.apply_event(&next);
-            }
-            // 统计在上下文装配与每次请求前写入：每批事件后读回最新值，
-            // 一批只刷一次，不额外触发绘制。
-            self.refresh_context_stats().await;
-          }
+          Ok(event) => self.process_event_batch(event).await,
           Err(broadcast::error::RecvError::Lagged(n)) => self.on_lagged(n),
           Err(broadcast::error::RecvError::Closed) => self.state.exiting = true,
           }
@@ -1010,6 +1011,7 @@ mod tests {
     AssistantMessage, Content, Message, StopReason, TextContent,
     ToolResultMessage, Usage, UserContent, UserMessage,
   };
+  use ra_provider::adapters::mock::MockStep;
   use ratatui::backend::TestBackend;
 
   use super::*;
@@ -1017,13 +1019,36 @@ mod tests {
 
   /// 构造测试用 App（mock 模式 + 空脚本 + 隔离工作空间）。
   fn test_app() -> (App, tempfile::TempDir) {
+    let (app, dir) = test_app_with_steps(Vec::new());
+    (app, dir)
+  }
+
+  /// 构造测试用 App（mock 模式 + 注入脚本步骤 + 隔离工作空间）。
+  fn test_app_with_steps(steps: Vec<MockStep>) -> (App, tempfile::TempDir) {
     let dir = tempfile::tempdir().expect("temp dir");
     let outcome = LoadOutcome::load(None, Some(dir.path()));
-    let session =
-      assemble_with_steps(&outcome, Vec::new()).expect("mock 装配成功");
+    let session = assemble_with_steps(&outcome, steps).expect("mock 装配成功");
     let (_tx, rx) = mpsc::channel(64);
     drop(_tx);
     (App::new(session, rx), dir)
+  }
+
+  /// 带 usage 的完成步骤（驱动真实请求视图写入 `current_tokens`）。
+  fn usage_step(input: i64, output: i64) -> MockStep {
+    MockStep::Complete(Arc::new(move |_| {
+      let mut message = AssistantMessage::empty("mock", "mock-model", 0);
+      message.content = vec![Content::Text(TextContent {
+        content: "done".to_string(),
+        signature: None,
+      })];
+      message.usage = Usage {
+        input,
+        output,
+        ..Usage::default()
+      };
+      message.stop_reason = StopReason::Stop;
+      (StopReason::Stop, message)
+    }))
   }
 
   /// 用户消息。
@@ -1311,6 +1336,78 @@ mod tests {
     assert_eq!(stats.current_tokens, 0);
     // 窗口分母同步自装配期真值
     assert_eq!(app.state.status.context_window, 8192);
+  }
+
+  // 场景：请求结束后统计已写入会话，TUI 下一批事件处理时读回最新值。
+  // 预期：真实 mock 回合结束后 current_tokens 为请求视图估算（>0），
+  // 一次批处理 + 刷新即与 harness 读数一致，冷启动零值不再残留。
+  #[tokio::test]
+  async fn stats_update_visible_in_next_event_batch() {
+    let (mut app, _dir) = test_app_with_steps(vec![usage_step(120, 30)]);
+    let key = app.state.status.session_key.clone();
+    // 冷启动：尚无请求视图，current_tokens 为 0
+    app.refresh_context_stats().await;
+    assert_eq!(
+      app
+        .state
+        .status
+        .compaction
+        .expect("冷启动统计")
+        .current_tokens,
+      0
+    );
+
+    // 真实 mock 回合：统计在事件之外按请求视图独立更新
+    app
+      .session
+      .harness
+      .prompt(&key, "hi")
+      .await
+      .expect("mock 回合成功");
+    let truth = app
+      .session
+      .harness
+      .session_compaction_stats(&key)
+      .await
+      .expect("回合后统计存在");
+    assert!(truth.current_tokens > 0, "请求视图应已写入");
+
+    // 下一批事件处理（一批只刷一次）：读回即为最新统计
+    let first = app.session.events.recv().await.expect("事件流开启");
+    app.process_event_batch(first).await;
+    assert_eq!(app.state.status.compaction, Some(truth));
+  }
+
+  // 场景：一个事件批次包含回合全程多类事件。
+  // 预期：一次批处理全部应用（气泡齐全、AgentEnd 复位 Idle），统计只
+  // 读回一次且为最新请求视图，无事件遗漏。
+  #[tokio::test]
+  async fn event_batch_applies_all_and_refreshes_stats_once() {
+    let (mut app, _dir) = test_app_with_steps(vec![usage_step(120, 30)]);
+    let key = app.state.status.session_key.clone();
+    app
+      .session
+      .harness
+      .prompt(&key, "hi")
+      .await
+      .expect("mock 回合成功");
+
+    // 一批：取首个事件后整批排空并刷新一次
+    let first = app.session.events.recv().await.expect("事件流开启");
+    app.process_event_batch(first).await;
+
+    // 事件无遗漏：气泡为 User + Assistant，回合复位 Idle
+    assert_eq!(app.state.chat.messages.len(), 2);
+    assert!(matches!(app.state.turn, TurnState::Idle));
+    // 统计一次刷新即为最新请求视图
+    let truth = app
+      .session
+      .harness
+      .session_compaction_stats(&key)
+      .await
+      .expect("回合后统计存在");
+    assert_eq!(app.state.status.compaction, Some(truth));
+    assert!(truth.current_tokens > 0);
   }
 
   // 场景（新布局）：侧栏渲染 provider/model/token，对话底部 loading

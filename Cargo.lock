@@ -3097,6 +3097,7 @@ dependencies = [
  "ra-config",
  "ra-core",
  "ra-harness",
+ "ra-provider",
  "ra-tools",
  "ratatui",
  "ratatui-textarea",

@@ -31,8 +31,8 @@ impl ReadTool {
       schema: ToolSchema {
         name: "read".to_string(),
         description: "Read a text file as UTF-8. Supports line-window paging \
-  via 1-indexed offset and limit. Large files return a truncated preview with \
-  a continuation hint."
+  via 1-indexed offset and limit. Each call returns at most 400 lines / 32 \
+  KiB; use offset to continue reading larger files."
           .to_string(),
         input_schema: Schema(serde_json::json!({
           "type": "object",
@@ -251,5 +251,75 @@ mod tests {
       .await
       .unwrap_err();
     assert_eq!(err.code(), EXEC_FAILED);
+  }
+
+  /// 场景：文件超过单次字节上限。
+  ///
+  /// 预期：按 MAX_BYTES 截断并附续读提示，提示的 offset 指向下一段起始行。
+  #[tokio::test]
+  async fn byte_limit_truncates_with_continuation_hint() {
+    let (tmp, tool) = read_tool("read-bytes");
+    let long_line = "x".repeat(1024);
+    let total = MAX_BYTES / 1024 + 40;
+    std::fs::write(
+      tmp.path().join("big.txt"),
+      vec![long_line.as_str(); total].join("\n") + "\n",
+    )
+    .expect("seed file");
+
+    let result = tool
+      .execute(
+        "call-1",
+        json!({ "path": "big.txt" }),
+        &ToolContext::detached(),
+      )
+      .await
+      .expect("existing text file should read");
+    let text = first_text(&result);
+    let shown = result.details.as_ref().expect("details")["showing_lines"]
+      .as_array()
+      .expect("array");
+    let end = shown[1].as_u64().expect("end line") as usize;
+    assert!(end < total, "must not read whole file in one call");
+    // 正文按字节上限截断；续读提示另附在尾部。
+    assert!(end * 1024 <= MAX_BYTES);
+    assert!(
+      text.contains(&format!("Use offset={} to continue.", end + 1)),
+      "continuation hint must point to next line"
+    );
+  }
+
+  /// 场景：文件超过单次行数上限（每行很短，字节未超限）。
+  ///
+  /// 预期：按 MAX_LINES 截断，details 与续读提示一致。
+  #[tokio::test]
+  async fn line_limit_truncates_with_continuation_hint() {
+    let (tmp, tool) = read_tool("read-lines");
+    let total = MAX_LINES + 50;
+    std::fs::write(
+      tmp.path().join("many.txt"),
+      (1..=total)
+        .map(|i| format!("line{i}"))
+        .collect::<Vec<_>>()
+        .join("\n"),
+    )
+    .expect("seed file");
+
+    let result = tool
+      .execute(
+        "call-1",
+        json!({ "path": "many.txt" }),
+        &ToolContext::detached(),
+      )
+      .await
+      .expect("existing text file should read");
+    assert_eq!(
+      result.details.as_ref().unwrap(),
+      &json!({ "total_lines": total, "showing_lines": [1, MAX_LINES] })
+    );
+    assert!(
+      first_text(&result)
+        .contains(&format!("Use offset={} to continue.", MAX_LINES + 1))
+    );
   }
 }

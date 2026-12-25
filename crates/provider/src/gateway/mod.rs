@@ -45,8 +45,8 @@ use tokio::sync::Semaphore;
 use crate::{
   context::Context,
   error::{
-    CANCELLED, CIRCUIT_OPEN, DUPLICATE_PROVIDER, MODEL_NOT_FOUND, OVERLOADED,
-    RETRY_PROVIDER_REFUSED, TIMEOUT, pre_stream,
+    CANCELLED, CIRCUIT_OPEN, DUPLICATE_PROVIDER, INVALID_REQUEST,
+    MODEL_NOT_FOUND, OVERLOADED, RETRY_PROVIDER_REFUSED, TIMEOUT, pre_stream,
   },
   ids::{ModelId, ProviderId},
   options::{ProviderOptions, StreamOptions},
@@ -56,6 +56,63 @@ use crate::{
 };
 
 use self::{router::CatalogIndex, utils::validate_provider};
+
+/// 硬预算门禁的安全余量（token）：覆盖估算误差与 provider 请求体固定
+/// 开销（消息包裹、适配器转换膨胀）中估算函数不可见的部分。
+const HARD_BUDGET_MARGIN_TOKENS: usize = 1024;
+
+/// 按候选模型窗口做发送前硬预算校验（最终门禁）。
+///
+/// 完整请求估算 = 消息序列 + system prompt + 工具 schema + 输出预留 +
+/// 安全余量；超限候选不得建流。primary 与 fallback 候选一律同检——
+/// 不可只过滤 fallback 而让 primary 超限请求直发。错误信息只含模型
+/// ID、估算量与预算，不含 prompt 正文。窗口未声明（0）的候选跳过校验。
+fn check_hard_budget(
+  candidate: &crate::model::Model,
+  context: &Context,
+  max_tokens: Option<u64>,
+) -> RiboResult<()> {
+  let window = candidate.context_window as usize;
+  if window == 0 {
+    return Ok(());
+  }
+  let output_reserve = max_tokens
+    .map(|value| value as usize)
+    .unwrap_or(candidate.max_tokens as usize);
+  let tools_estimate: usize = context
+    .tools
+    .iter()
+    .map(|schema| {
+      serde_json::to_string(schema)
+        .map(|text| text.chars().count() / 4)
+        .unwrap_or(0)
+    })
+    .sum();
+  let projected = ra_core::message::estimate_context_tokens(&context.message)
+    .saturating_add(ra_core::message::estimate_prompt_tokens(
+      &context.system_prompt,
+    ))
+    .saturating_add(tools_estimate)
+    .saturating_add(output_reserve)
+    .saturating_add(HARD_BUDGET_MARGIN_TOKENS);
+  if projected > window {
+    tracing::warn!(
+      model = %candidate.id,
+      projected,
+      window,
+      "request exceeds candidate context window; refusing to build stream"
+    );
+    return Err(pre_stream(
+      INVALID_REQUEST,
+      format!(
+        "estimated request size {projected} (input + tools + output \
+         reserve + margin) exceeds context window {window} of model '{}'",
+        candidate.id
+      ),
+    ));
+  }
+  Ok(())
+}
 
 /// 多提供方网关：统一入口，负责路由、熔断、重试与降级。
 ///
@@ -271,6 +328,13 @@ impl Gateway {
         chain_summary.push(format!("{} circuit-open", candidate.provider));
         continue;
       }
+      // 硬预算门禁（最终裁决）：完整 Provider Context 与输出预留必须
+      // 容纳于候选窗口；primary 与 fallback 一律同检，超限不建流。
+      check_hard_budget(
+        &candidate.model,
+        context,
+        effective_options.max_tokens,
+      )?;
       let is_probe = admission == Admission::AllowProbe;
       let mut accounted = false;
       let mut attempt: u32 = 0;
@@ -746,6 +810,47 @@ mod tests {
       .err()
       .expect("无配额应被拒绝");
     assert_eq!(err.code(), OVERLOADED);
+  }
+
+  /// 场景：请求估算超过候选模型窗口。
+  ///
+  /// 预期：硬预算门禁返回 INVALID_REQUEST，不发起任何建流；错误信息
+  /// 只含模型 ID 与量值，不含 prompt 正文。
+  #[tokio::test]
+  async fn rejects_request_exceeding_candidate_window() {
+    let stub = Arc::new(StubProvider::new(
+      "p1",
+      vec![model("p1", "m1")],
+      vec![Ok(ok_stream())],
+    ));
+    let mut gateway = Gateway::new(config(0));
+    gateway.register(stub.clone()).expect("注册应成功");
+
+    // ~30K ASCII 字符 ≈ 7500 token；加输出预留 1024 与余量 1024 后
+    // 超过 8192 窗口
+    let big = "x".repeat(30_000);
+    let context = Context {
+      message: vec![ra_core::message::Message::User(
+        ra_core::message::UserMessage {
+          visibility: None,
+          content: ra_core::message::UserContent::Text(big.clone()),
+          timestamp: 0,
+        },
+      )],
+      ..Context::default()
+    };
+
+    let err = gateway
+      .stream(&model_id("m1"), &context, StreamOptions::default())
+      .await
+      .err()
+      .expect("超限请求应被门禁拒绝");
+    assert_eq!(err.code(), INVALID_REQUEST);
+    assert_eq!(stub.calls(), 0, "超限候选不得建流");
+    assert!(
+      !err.to_string().contains("xxxx"),
+      "错误信息不得携带 prompt 正文"
+    );
   }
 
   /// 场景：首次建流失败、重试后成功。

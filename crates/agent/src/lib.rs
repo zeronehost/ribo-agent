@@ -31,7 +31,7 @@ pub mod emit;
 pub mod error;
 pub mod events;
 pub mod events_json;
-mod planning;
+pub mod planning;
 pub mod queue;
 mod reflection;
 pub mod session;

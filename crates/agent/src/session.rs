@@ -47,7 +47,7 @@ pub struct Session {
   pub running: AtomicBool,
   /// 创建时间（Unix 毫秒）。
   pub created_at: i64,
-  /// 最近一次上下文装配的压缩三态统计（用户需求：总量 / 已压缩 / 当前）；
+  /// 最近一次上下文装配的压缩三态统计（压缩前 / 已压缩 / 当前）；
   /// `None` 表示本进程内既未装配也未被 estimator 回填——绑定估算器的
   /// provider 在冷启动回放后即为 `Some`（total=转录估算 / compressed=0 /
   /// current=0，表示本次进程尚未发起请求）。
@@ -157,12 +157,14 @@ impl ToolNotes {
 /// 估算口径统一走 `estimate_context_tokens` / `estimate_prompt_tokens`（唯一真值）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct CompactionStats {
-  /// 使用总量：压缩前完整历史（含本轮输入）的估算 token。
+  /// 压缩前消息估算：会话转录 + 本轮输入中对模型可见消息的 token 估算，
+  /// 不含 system prompt 与工具 schema。
   pub total_tokens: usize,
   /// 已压缩量：本轮被摘要替代移出视图的 prefix 估算 token
   ///（未触发压缩 / 未切分为 0）。
   pub compressed_tokens: usize,
-  /// 当前使用量：最近一次实际请求视图（system prompt + 请求消息）的估算 token。
+  /// 当前请求估算：最近一次装配的 system prompt（含摘要注入）+ 压缩后
+  /// 请求消息的 token 估算。
   pub current_tokens: usize,
 }
 

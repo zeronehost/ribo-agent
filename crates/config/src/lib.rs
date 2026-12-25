@@ -206,6 +206,35 @@ fn load_layer<T: DeserializeOwned + Default>(
   }
 }
 
+/// 检测 `[compression]` 层的废弃配置键并记警告。
+///
+/// serde 会静默忽略未知的旧字段名，用户可能以为旧配置仍然生效；
+/// 此处在原始合并表上显式检测并提示迁移目标。仅作用于 compression
+/// 层，不对其他层的同名键误报。
+fn warn_deprecated_compression_keys(
+  table: Option<&toml::Table>,
+  warnings: &mut Vec<String>,
+) {
+  const DEPRECATED: &[(&str, &str)] = &[
+    ("keep_recent_turns", "keep_recent_ratio"),
+    ("cooldown_turns", "cooldown_checks"),
+  ];
+  let Some(sub) = table
+    .and_then(|t| t.get("compression"))
+    .and_then(|v| v.as_table())
+  else {
+    return;
+  };
+  for (old, new) in DEPRECATED {
+    if sub.contains_key(*old) {
+      let message =
+        format!("compression.{old} is deprecated and ignored; use {new}");
+      warnings.push(message.clone());
+      tracing::warn!(warning = %message, "deprecated compression config key");
+    }
+  }
+}
+
 /// 解析 TOML 文本 → 表；解析失败返回 `None`（调用方按降级处理）。
 fn parse_table(text: Option<String>) -> Option<toml::Table> {
   text.and_then(|t| match toml::from_str::<toml::Table>(&t) {
@@ -689,6 +718,7 @@ impl LoadOutcome {
     let retry: RetrySchema = load_layer(table.as_ref(), "retry", &mut warnings);
     let compression: CompressionSchema =
       load_layer(table.as_ref(), "compression", &mut warnings);
+    warn_deprecated_compression_keys(table.as_ref(), &mut warnings);
     let session: SessionSchema =
       load_layer(table.as_ref(), "session", &mut warnings);
     let budget: BudgetSchema =
@@ -882,6 +912,66 @@ impl LoadOutcome {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  /// 场景：`[compression]` 废弃键检测——仅 compression 层触发，其他层
+  /// 同名键不误报。
+  #[test]
+  fn deprecated_compression_keys_warned() {
+    let table: toml::Table = r#"
+[compression]
+enabled = true
+keep_recent_turns = 4
+cooldown_turns = 2
+
+[session]
+keep_recent_turns = 4
+"#
+    .parse()
+    .expect("parse");
+
+    let mut warnings = Vec::new();
+    warn_deprecated_compression_keys(Some(&table), &mut warnings);
+    assert_eq!(warnings.len(), 2, "two deprecated keys in compression only");
+    assert!(warnings[0].contains("keep_recent_turns is deprecated"));
+    assert!(warnings[0].contains("keep_recent_ratio"));
+    assert!(warnings[1].contains("cooldown_turns is deprecated"));
+    assert!(warnings[1].contains("cooldown_checks"));
+  }
+
+  /// 场景：无 compression 层或无废弃键时不产生警告。
+  #[test]
+  fn deprecated_keys_absent_no_warning() {
+    let table: toml::Table =
+      "[compression]\nenabled = true\n".parse().expect("parse");
+    let mut warnings = Vec::new();
+    warn_deprecated_compression_keys(Some(&table), &mut warnings);
+    assert!(warnings.is_empty());
+    warn_deprecated_compression_keys(None, &mut warnings);
+    assert!(warnings.is_empty());
+  }
+
+  /// 场景：含废弃键的旧配置仍可加载（serde 忽略未知字段），行为按新默认。
+  #[test]
+  fn old_config_with_deprecated_keys_loads() {
+    let dir = tempfile::tempdir().expect("temp");
+    let file = dir.path().join("ribo.toml");
+    std::fs::write(
+      &file,
+      "[compression]\nenabled = true\nkeep_recent_turns = 4\n",
+    )
+    .expect("write");
+    let outcome = LoadOutcome::load(Some(&file), None);
+    assert!(
+      outcome
+        .warnings
+        .iter()
+        .any(|w| w.contains("keep_recent_turns is deprecated"))
+    );
+    assert!(outcome.compression.enabled);
+    assert!(
+      (outcome.compression.keep_recent_ratio - 0.25).abs() < f64::EPSILON
+    );
+  }
 
   /// 场景：配置路径解析（显式 --config 缺失报错 + 向上探测）。
   #[test]

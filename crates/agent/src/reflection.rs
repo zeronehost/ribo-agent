@@ -8,7 +8,7 @@
 
 use ra_core::{
   error::RiboResult,
-  message::{Content, Message, Usage},
+  message::{Message, Usage},
 };
 use ra_provider::{
   options::{CancelToken, ResponseFormat, StreamOptions},
@@ -17,7 +17,8 @@ use ra_provider::{
 
 use crate::{
   planning::{
-    budget_below_reserve, into_plain_assistant_message, render_plan_steps,
+    budget_below_reserve, into_plain_assistant_message, plan_markdown_text,
+    render_plan_steps,
   },
   session::Session,
   types::{AgentContext, LoopConfig, LoopDeps},
@@ -39,7 +40,7 @@ const REFLECTION_SCHEMA: &str = r#"{
 }"#;
 
 /// 反思阶段的固定指令文本，作为临时 user 消息追加到请求上下文末尾
-///（与 `PLAN_INSTRUCTION` 同源，不进会话转录）。
+///（不进会话转录）。
 const REFLECTION_INSTRUCTION: &str = "回顾上方转录中连续失败的工具调用，先诊断失败原因，再判断当前计划是否仍然成立。按以下 JSON schema 输出：{\"diagnosis\": \"<不超过300字符的原因诊断>\", \"plan_ok\": <布尔值，计划是否仍然成立>, \"revised_steps\": [\"<仅当 plan_ok 为 false 时给出的有序修订步骤，每条不超过200字符>\"]}。只输出 JSON，不要输出其他内容，不要使用 Markdown 围栏。";
 
 /// 反思诊断的字符上限（与 schema `maxLength` 对齐，防御性截断）。
@@ -102,25 +103,12 @@ pub(crate) fn should_reflect(
       && had_failed_batch_in_turn)
 }
 
-/// 从给定消息视图中找到最近一条计划消息的目标文本（`## 目标` 段）。
-/// 调用方传入当前请求上下文（含本回合已产出、尚未写回转录的计划消息）；
-/// 修订计划沿用该目标，与旧计划形成对照；找不到时返回 `None`。
+/// 从给定消息视图中找到最近一条计划的目标文本（`## 目标` 段）。
+/// 调用方传入当前请求上下文（含本回合已产出、尚未写回转录的计划）；
+/// 计划可来自 `plan` 工具结果或旧转录中的纯文本助手消息；修订计划沿用
+/// 该目标，与旧计划形成对照；找不到时返回 `None`。
 pub(crate) fn latest_plan_goal(snapshot: &[Message]) -> Option<String> {
-  let text = snapshot.iter().rev().find_map(|message| match message {
-    Message::Assistant(assistant) => {
-      let joined: String = assistant
-        .content
-        .iter()
-        .filter_map(|block| match block {
-          Content::Text(text) => Some(text.content.as_str()),
-          _ => None,
-        })
-        .collect();
-      (joined.contains("## 目标\n\n") && joined.contains("## 步骤\n\n"))
-        .then_some(joined)
-    }
-    _ => None,
-  })?;
+  let text = snapshot.iter().rev().find_map(plan_markdown_text)?;
   let after = text.split_once("## 目标\n\n")?.1;
   let goal = after.split_once("\n\n## 步骤\n\n")?.0;
   (!goal.trim().is_empty()).then(|| goal.to_string())
@@ -307,11 +295,13 @@ mod tests {
     assert_eq!(value["revised_goal"], "x-token=[REDACTED]");
   }
 
-  // 场景：最近一条计划消息的 goal 提取。
+  // 场景：最近一条计划的 goal 提取（助手历史计划与 plan 工具结果）。
   // 预期：取 `## 目标` 段文本；无计划时返回 None。
   #[test]
   fn latest_plan_goal_extracts_goal_section() {
-    use ra_core::message::{AssistantMessage, TextContent};
+    use ra_core::message::{
+      AssistantMessage, Content, TextContent, ToolResultMessage,
+    };
 
     let plan = Message::Assistant(AssistantMessage {
       content: vec![Content::Text(TextContent {
@@ -320,7 +310,28 @@ mod tests {
       })],
       ..AssistantMessage::empty("mock-model", "mock-model", 0)
     });
-    assert_eq!(latest_plan_goal(&[plan]), Some("整理目录".to_string()));
+    assert_eq!(
+      latest_plan_goal(std::slice::from_ref(&plan)),
+      Some("整理目录".to_string())
+    );
+    let tool_plan = Message::ToolResult(ToolResultMessage {
+      tool_call_id: "c1".into(),
+      tool_name: crate::planning::PLAN_TOOL_NAME.into(),
+      is_error: false,
+      timestamp: 0,
+      content: vec![Content::Text(TextContent {
+        content: "## 目标\n\n工具计划\n\n## 步骤\n\n1. ls\n".into(),
+        signature: None,
+      })],
+      details: None,
+      usage: None,
+      added_tool_names: Vec::new(),
+      visibility: None,
+    });
+    assert_eq!(
+      latest_plan_goal(&[plan, tool_plan]),
+      Some("工具计划".to_string())
+    );
     assert_eq!(latest_plan_goal(&[]), None);
   }
 

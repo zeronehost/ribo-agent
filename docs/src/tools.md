@@ -11,7 +11,7 @@
 | `calculator` | 表达式计算 |
 | `echo` | 回显输入；**仅限开发环境**（debug 构建），发布构建不注册 |
 | `current_time` | 获取当前时间 |
-| `read` | 按行窗口读取 UTF-8 文本文件（支持 offset / limit 分页） |
+| `read` | 按行窗口读取 UTF-8 文本文件（支持 offset / limit 分页；单次最多 400 行 / 32 KiB，先到者生效，未及文末时附续读 offset） |
 | `write` | 写入文件（覆盖语义，`create_dirs` 控制是否创建父目录） |
 | `edit` | 精确文本替换（`old` 唯一匹配或 `replace_all=true`） |
 | `ls` | 列出目录 |

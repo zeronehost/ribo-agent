@@ -42,7 +42,6 @@ use crate::{
     tool_exec_error,
   },
   events::AgentEvent,
-  planning::{PlanOutcome, plan_phase},
   reflection::{
     ReflectionOutcome, latest_plan_goal, reflect_phase, should_reflect,
   },
@@ -195,71 +194,7 @@ pub async fn run_agent_loop(
     msgs.push(message.clone());
   }
 
-  // 规划阶段：开关开启时在进入工具循环前先产出结构化计划。
-  // 计划与普通助手消息走同一 MessageStart / MessageEnd 事件对，UI 无需
-  // 新增处理；追加进 msgs（收尾统一写回转录）与 context.messages（下一
-  // 轮 LLM 请求自然包含）。取消经 Err 透传：与循环内取消同一出口，终止
-  // 整个回合——此时在统一收尾之前，需与上下文构建失败路径同样手动清理。
-  if config.planning {
-    match plan_phase(session, deps, &context, config).await {
-      Ok(PlanOutcome::Planned(plan)) => {
-        let plan = *plan;
-        if let Message::Assistant(assistant) = &plan {
-          // 规划消耗计入预算：第一轮轮首检查自然包含规划成本。
-          // usage 取自 plan.message.usage；compat 关 usage 的 provider
-          // 该字段为全 0，与既有路径「0 记账」同口径。
-          config
-            .usage
-            .record_assistant(&assistant.usage, &assistant.model);
-        }
-        emitter
-          .emit(AgentEvent::MessageStart {
-            message: plan.clone(),
-          })
-          .await;
-        emitter
-          .emit(AgentEvent::MessageEnd {
-            message: plan.clone(),
-          })
-          .await;
-        msgs.push(plan.clone());
-        context.messages.push(plan);
-        tracing::info!(
-          session_key = %session.key,
-          run_id = %config.attribution.run_id,
-          "planning phase completed; plan message appended"
-        );
-      }
-      Ok(PlanOutcome::Skipped | PlanOutcome::Failed) => {
-        // 降级直通循环：warn 已由 plan_phase 记录（含错误码或维度数值），
-        // 回合不失败、错误不上抛。
-      }
-      Err(err) => {
-        drop(run_guard);
-        session.running.store(false, Ordering::Release);
-        // 本次调用已持有运行权：换发取消根（上一次运行的 stop 可能已 abort 旧根）
-        session.refresh_cancel();
-        // 补发终态事件：规划取消发生在 AgentStart 之后、run_loop 之前，
-        // 缺发会让 TUI 的 turn 永久停留在 InFlight（app.rs 靠 AgentEnd
-        // 复位 Idle），webhook 的 starts 条目也会滞留。规划 Err 仅由
-        // 取消透传产生（其余错误已降级），故终态为 Aborted。
-        emitter
-          .emit(AgentEvent::AgentEnd {
-            messages: Vec::new(),
-            outcome: LoopOutcome::Aborted,
-          })
-          .await;
-        tracing::info!(
-          session_key = %session.key,
-          run_id = %config.attribution.run_id,
-          error_code = %err.code(),
-          "planning phase cancelled; terminating turn"
-        );
-        return Err(err);
-      }
-    }
-  }
-
+  // 规划由模型按需调用 plan 工具，不再于回合前强制发起额外请求。
   let outcome =
     run_loop(session, &mut context, &mut msgs, deps, config, &emitter).await;
 
@@ -574,6 +509,51 @@ async fn run_loop(
               Some(LoopOutcome::Aborted),
             );
             return Err(err);
+          }
+        }
+      }
+
+      // 回合内压缩判定（3.7）：首次 build 只发生在 run 入口，工具循环
+      // 期间的上下文增长（工具结果、steering 注入、反思产物）完全不走
+      // 压缩判定。每次请求装配前以「session 快照 + 完整回合缓冲」重建
+      // 上下文——session 收尾前不含本回合消息（缓冲在 run 收尾统一写
+      // 回），合并后视图完整且无重复；压缩可能改写消息序列并重建
+      // system prompt。首轮跳过：入口 build 刚完成、缓冲尚无新增。
+      if turns > 1 {
+        match deps
+          .context_provider
+          .build(session, new_messages.clone())
+          .await
+        {
+          Ok(rebuilt) => {
+            // 压缩事件随重建点发射：摘要成功 / 失败各留痕一次，
+            // 冷却与滞回复用不发射（与入口 build 同口径）。
+            if rebuilt.compaction_triggered {
+              tracing::info!(
+                session_key = %session_key,
+                turn = turns,
+                "compaction succeeded mid-turn; emitting completion event"
+              );
+              emitter.emit(AgentEvent::Compaction { failed: false }).await;
+            } else if rebuilt.compaction_failed {
+              tracing::warn!(
+                session_key = %session_key,
+                turn = turns,
+                "compaction failed mid-turn; emitting failure event"
+              );
+              emitter.emit(AgentEvent::Compaction { failed: true }).await;
+            }
+            *context = rebuilt;
+          }
+          Err(err) => {
+            // 重建失败不中止会话：保留上一轮视图继续（压缩判定失败的
+            // 损失小于丢弃进行中的回合），详情留痕。
+            tracing::warn!(
+              session_key = %session_key,
+              turn = turns,
+              error = %err,
+              "mid-turn context rebuild failed; keeping previous view"
+            );
           }
         }
       }
@@ -3486,11 +3466,7 @@ mod tests {
     assert_eq!(report.outcome, LoopOutcome::Completed);
   }
 
-  // ===== 规划层集成测试 =====
-
-  /// 合法计划 JSON 文本（mock 文本步骤返回体）。
-  const PLAN_JSON: &str =
-    r#"{"goal":"整理目录","steps":["列出文件","归类移动"]}"#;
+  // ===== 规划开关与反思集成测试 =====
 
   /// 取助手消息的文本内容（非助手消息返回空串，便于遍历断言）。
   fn assistant_text(message: &Message) -> String {
@@ -3508,189 +3484,40 @@ mod tests {
       .join("\n")
   }
 
-  // 场景：开关默认关闭。
-  // 预期：规划请求从未发出，行为与现状一致（单次 LLM 调用）。
+  // 场景：planning 开关开启但模型未调用 plan 工具。
+  // 预期：不额外发起前置规划请求，单次 LLM 调用即完成回合。
   #[tokio::test]
-  async fn planning_disabled_by_default() {
-    let run = test_run(
+  async fn planning_flag_does_not_force_extra_llm_call() {
+    let run = test_run_tuned(
       vec![complete_step(StopReason::Stop, text_assistant("ok"))],
-      ToolBehavior::Ok,
+      |session| MockTools::new(ToolBehavior::Ok).with_session(session),
+      |config| config.with_planning(true),
     );
     let report = drive(&run, input()).await.expect("正常完成");
     assert_eq!(report.outcome, LoopOutcome::Completed);
     assert_eq!(
       run.provider.record().len(),
       1,
-      "关闭时只应有循环本身的 LLM 调用"
+      "开启 planning 只提供 plan 工具，不强制额外 LLM 调用"
     );
     assert_eq!(report.new_messages.len(), 2, "仅输入回显 + 循环终答");
   }
 
-  // 场景：规划成功。
-  // 预期：转录新增计划消息（new_messages 中输入回显之后的第一条助手
-  // 消息），正文为还原后的 Markdown，回合正常完成。
-  #[tokio::test]
-  async fn plan_success_appends_message() {
-    let run = test_run_tuned(
-      vec![
-        complete_step(StopReason::Stop, text_assistant(PLAN_JSON)),
-        complete_step(StopReason::Stop, text_assistant("done")),
-      ],
-      |session| MockTools::new(ToolBehavior::Ok).with_session(session),
-      |config| config.with_planning(true),
-    );
-
-    let report = drive(&run, input()).await.expect("规划成功后正常完成");
-    assert_eq!(report.outcome, LoopOutcome::Completed);
-    // new_messages = [输入回显, 计划, 循环终答]；计划是第一条助手消息。
-    assert_eq!(report.new_messages.len(), 3);
-    let plan_text = assistant_text(&report.new_messages[1]);
-    assert!(plan_text.contains("## 目标"), "计划应还原为 Markdown");
-    assert!(plan_text.contains("整理目录"));
-    assert!(plan_text.contains("1. 列出文件"));
-    // 转录（收尾统一写回）同样包含计划。
-    let snapshot = run.session.snapshot();
-    assert!(snapshot.len() >= 3, "转录应包含输入、计划与终答");
-  }
-
-  // 场景：规划成功后进入工具循环。
-  // 预期：循环首次 LLM 调用（mock 网关注册的第二次调用——第一次是
-  // 规划本身的 structured_call）的请求上下文包含渲染后的计划文本。
-  #[tokio::test]
-  async fn plan_message_in_loop_context() {
-    let captured: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-    let sink = captured.clone();
-    let run = test_run_tuned(
-      vec![
-        complete_step(StopReason::Stop, text_assistant(PLAN_JSON)),
-        complete_with(move |ctx: &ProviderContext| {
-          // 记录本次请求的完整消息序列（JSON 序列化，覆盖全部变体）。
-          let dump = serde_json::to_string(&ctx.message).expect("可序列化");
-          sink.lock().expect("捕获锁有效").push(dump);
-          (StopReason::Stop, text_assistant("done"))
-        }),
-      ],
-      |session| MockTools::new(ToolBehavior::Ok).with_session(session),
-      |config| config.with_planning(true),
-    );
-
-    drive(&run, input()).await.expect("正常完成");
-    let calls = captured.lock().expect("捕获锁有效").clone();
-    assert_eq!(calls.len(), 1, "闭包只应捕获循环首次调用");
-    assert!(
-      calls[0].contains("## 目标") && calls[0].contains("整理目录"),
-      "循环请求上下文应包含渲染后的计划文本"
-    );
-  }
-
-  // 场景：模型输出始终不合规（缺 steps，修复重试额度耗尽）。
-  // 预期：回合正常完成（降级直通循环）、转录无计划消息；默认修复
-  // 重试 2 次 → 规划期 3 次调用 + 循环 1 次 = 4 次。
-  #[tokio::test]
-  async fn plan_failure_falls_back_to_loop() {
-    let run = test_run_tuned(
-      vec![
-        complete_step(
-          StopReason::Stop,
-          text_assistant(r#"{"goal":"整理目录"}"#),
-        ),
-        complete_step(
-          StopReason::Stop,
-          text_assistant(r#"{"goal":"整理目录"}"#),
-        ),
-        complete_step(
-          StopReason::Stop,
-          text_assistant(r#"{"goal":"整理目录"}"#),
-        ),
-        complete_step(StopReason::Stop, text_assistant("done")),
-      ],
-      |session| MockTools::new(ToolBehavior::Ok).with_session(session),
-      |config| config.with_planning(true),
-    );
-
-    let report = drive(&run, input()).await.expect("降级后正常完成");
-    assert_eq!(report.outcome, LoopOutcome::Completed);
-    assert_eq!(run.provider.record().len(), 4, "3 次规划 + 1 次循环");
-    assert!(
-      !report
-        .new_messages
-        .iter()
-        .any(|m| assistant_text(m).contains("## 目标")),
-      "转录不应有计划消息"
-    );
-  }
-
-  // 场景：预算恰好只够规划调用（规划上报 5000 token，上限 5000）。
-  // 预期：规划成功落库后循环轮首检查立即 agent.budget_exceeded 熔断，
-  // 计划消息保留在转录，这是预算语义的直接结果，属预期行为。
-  #[tokio::test]
-  async fn budget_exhausted_after_plan_trips_fuse() {
-    let mut plan_message = text_assistant(PLAN_JSON);
-    plan_message.usage.total_tokens = 5000;
-    let run = test_run_tuned(
-      vec![
-        complete_step(StopReason::Stop, plan_message),
-        complete_step(StopReason::Stop, text_assistant("ok")),
-      ],
-      |session| MockTools::new(ToolBehavior::Ok).with_session(session),
-      |config| {
-        config.with_planning(true).with_budget(BudgetConfig {
-          session_max_tokens: 5000,
-          ..BudgetConfig::default()
-        })
-      },
-    );
-
-    let err = drive(&run, input()).await.expect_err("规划后应立即熔断");
-    assert_eq!(err.code(), BUDGET_EXCEEDED);
-    // 计划消息保留在转录（收尾统一写回）。
-    let snapshot = run.session.snapshot();
-    assert!(
-      snapshot
-        .iter()
-        .any(|m| assistant_text(m).contains("## 目标")),
-      "计划消息应保留在转录"
-    );
-  }
-
-  // 场景：规划成功（mock 上报 usage.total_tokens = 123）。
-  // 预期：UsageLedger 收到规划记账，第一轮轮首检查能看到规划消耗。
-  #[tokio::test]
-  async fn plan_usage_recorded() {
-    let mut plan_message = text_assistant(PLAN_JSON);
-    plan_message.usage.total_tokens = 123;
-    let run = test_run_tuned(
-      vec![
-        complete_step(StopReason::Stop, plan_message),
-        complete_step(StopReason::Stop, text_assistant("done")),
-      ],
-      |session| MockTools::new(ToolBehavior::Ok).with_session(session),
-      |config| config.with_planning(true),
-    );
-
-    drive(&run, input()).await.expect("正常完成");
-    let snapshot = run.config.usage.snapshot();
-    assert_eq!(
-      snapshot.total.total_tokens, 123,
-      "规划的 token 应记入会话账本"
-    );
-  }
-
-  // 场景：规划期触发取消令牌（请求前检查命中）。
-  // 预期：回合以取消语义终止（Err 透传）而非降级，请求未发出，
-  // 会话运行状态已复位；AgentStart 之后补发 AgentEnd（Aborted、
-  // 无产出消息），TUI 靠它复位 InFlight，webhook 靠它配对计时。
+  // 场景：循环内触发取消令牌。
+  // 预期：回合以 Aborted 收敛，不发出实际 LLM 请求，
+  // 会话运行状态已复位；AgentStart 之后补发 AgentEnd（Aborted），
+  // TUI 靠它复位 InFlight，webhook 靠它配对计时。
   #[tokio::test]
   async fn cancel_stops_whole_turn() {
     let run = test_run_tuned(
-      vec![complete_step(StopReason::Stop, text_assistant(PLAN_JSON))],
+      vec![complete_step(StopReason::Stop, text_assistant("ok"))],
       |session| MockTools::new(ToolBehavior::Ok).with_session(session),
       |config| config.with_planning(true),
     );
     run.config.signal.cancel();
 
-    let err = drive(&run, input()).await.expect_err("取消应终止回合");
-    assert_eq!(err.code(), ra_provider::error::CANCELLED);
+    let report = drive(&run, input()).await.expect("取消按 Aborted 收敛");
+    assert_eq!(report.outcome, LoopOutcome::Aborted);
     assert_eq!(
       run.provider.record().len(),
       0,
@@ -3703,7 +3530,7 @@ mod tests {
         .load(std::sync::atomic::Ordering::Acquire),
       "运行状态应已复位"
     );
-    // 事件序列以 AgentEnd 收敛：规划取消不得让回合停在 InFlight
+    // 事件序列以 AgentEnd 收敛：取消不得让回合停在 InFlight
     let events = run.collector.snapshot();
     assert!(
       events.iter().any(|e| matches!(e, AgentEvent::AgentStart)),
@@ -3713,7 +3540,10 @@ mod tests {
       panic!("事件序列应以 AgentEnd 收敛，实际末尾: {:?}", events.last());
     };
     assert_eq!(*outcome, LoopOutcome::Aborted);
-    assert!(messages.is_empty(), "规划取消无产出消息");
+    assert!(
+      messages.iter().all(|m| assistant_text(m).is_empty()),
+      "取消后不应有助手文本产出"
+    );
   }
 
   /// 构造结构化步骤的文本助手响应（反思 / 规划共用）。
@@ -3937,14 +3767,13 @@ mod tests {
     assert_eq!(*outcome, LoopOutcome::Aborted);
   }
 
-  // 场景：A2 失败重规划（planning + reflection 全开）。
+  // 场景：A2 失败重规划（历史转录有计划 + planning 与 reflection 全开）。
   // 预期：反思产出新计划消息追加到转录、旧计划保留；诊断与修订步骤
   // 中的凭据值全部替换；修订计划沿用旧目标并套用既定 Markdown 格式。
   #[tokio::test]
   async fn a2_revised_plan_appended_and_redacted() {
     let run = test_run_tuned(
       vec![
-        structured_step(PLAN_JSON),
         tool_use_step("c1"),
         tool_use_step("c2"),
         tool_use_step("c3"),
@@ -3956,6 +3785,12 @@ mod tests {
       |session| MockTools::new(ToolBehavior::Err("e1")).with_session(session),
       |config| config.with_planning(true).with_reflection(true),
     );
+    // 预置历史计划（由模型此前按需调用 plan 工具或旧转录保留）
+    run
+      .session
+      .append_messages(&[Message::Assistant(text_assistant(
+        "## 目标\n\n整理目录\n\n## 步骤\n\n1. 列出文件\n2. 归类移动\n",
+      ))]);
     let report = drive(&run, input()).await.expect("回合完成");
     assert_eq!(report.reflections, 1);
 
@@ -3980,12 +3815,12 @@ mod tests {
     assert!(found[0].contains("token=[REDACTED]"));
   }
 
-  // 场景：planning 开而 reflection 关时只有 A1 前置计划，不发生反思与重规划。
+  // 场景：历史转录有计划，planning 开而 reflection 关。
+  // 预期：不发生反思与重规划，旧计划保持一条。
   #[tokio::test]
   async fn planning_without_reflection_has_no_replan() {
     let run = test_run_tuned(
       vec![
-        structured_step(PLAN_JSON),
         tool_use_step("c1"),
         tool_use_step("c2"),
         tool_use_step("c3"),
@@ -3994,6 +3829,11 @@ mod tests {
       |session| MockTools::new(ToolBehavior::Err("e1")).with_session(session),
       |config| config.with_planning(true),
     );
+    run
+      .session
+      .append_messages(&[Message::Assistant(text_assistant(
+        "## 目标\n\n整理目录\n\n## 步骤\n\n1. 列出文件\n",
+      ))]);
     let report = drive(&run, input()).await.expect("回合完成");
     assert_eq!(report.reflections, 0);
     let plans = run

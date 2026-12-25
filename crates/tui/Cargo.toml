@@ -32,5 +32,6 @@ unicode-width = { workspace = true }
 
 [dev-dependencies]
 ra-harness = { workspace = true }
+ra-provider = { workspace = true }
 tempfile = { workspace = true }
 portable-pty = { workspace = true }

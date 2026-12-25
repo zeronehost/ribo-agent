@@ -222,7 +222,7 @@ pub struct StatusLine {
   pub total_output: u64,
   /// 是否有在途回合。
   pub in_flight: bool,
-  /// 上下文压缩三态统计（总量 / 已压缩 / 当前）。
+  /// 上下文压缩三态统计（压缩前 / 已压缩 / 当前）。
   /// `None` 仅在未绑定估算器 / 未回放时出现；冷启动回放后由
   /// `SessionStatsEstimator` 写入三态（当前量为 0，尚未发起请求），
   /// 侧栏显示数值而非「—」。

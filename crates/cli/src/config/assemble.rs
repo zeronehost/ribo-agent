@@ -444,10 +444,22 @@ fn validate_compression(outcome: &LoadOutcome) -> RiboResult<()> {
       compression.hysteresis_ratio
     )));
   }
-  if compression.cooldown_turns > 100 {
+  if compression.cooldown_checks > 100 {
     return Err(invalid(format!(
-      "cooldown_turns must be <= 100, got {}",
-      compression.cooldown_turns
+      "cooldown_checks must be <= 100, got {}",
+      compression.cooldown_checks
+    )));
+  }
+  if !(0.05..=0.90).contains(&compression.keep_recent_ratio) {
+    return Err(invalid(format!(
+      "keep_recent_ratio must be in [0.05, 0.90], got {}",
+      compression.keep_recent_ratio
+    )));
+  }
+  if !(5..=600).contains(&compression.summary_timeout_secs) {
+    return Err(invalid(format!(
+      "summary_timeout_secs must be in [5, 600], got {}",
+      compression.summary_timeout_secs
     )));
   }
   if !(1..=32).contains(&compression.incremental_rebuild_every) {
@@ -1900,7 +1912,7 @@ fn assemble_impl(
     compaction: CompactionConfig {
       enabled: outcome.compression.enabled,
       trigger_ratio: outcome.compression.trigger_ratio,
-      keep_recent_turns: outcome.compression.keep_recent_turns,
+      keep_recent_ratio: outcome.compression.keep_recent_ratio,
       summarizer_model: outcome
         .compression
         .summarizer_model
@@ -1908,16 +1920,21 @@ fn assemble_impl(
         .map(|m| mid(m)),
       max_summary_chars: outcome.compression.max_summary_chars,
       hysteresis_ratio: outcome.compression.hysteresis_ratio,
-      cooldown_turns: outcome.compression.cooldown_turns,
+      cooldown_checks: outcome.compression.cooldown_checks,
       enable_incremental: outcome.compression.enable_incremental,
       incremental_rebuild_every: outcome.compression.incremental_rebuild_every,
       max_summary_input_tokens: outcome.compression.max_summary_input_tokens,
+      summary_timeout_secs: outcome.compression.summary_timeout_secs,
     },
     include_environment: outcome.harness.include_environment,
   };
-  // 分支摘要复用同一 Compactor 与摘要模型；未配置摘要模型时
-  // 回滚降级占位文本（与摘要失败同路径）。
-  let branch_summary_model = ctx_cfg.compaction.summarizer_model.clone();
+  // 分支摘要复用同一 Compactor 与摘要模型；未配置摘要模型时跟随主模型
+  //（主模型 id 在装配期已构造可得）。
+  let branch_summary_model = ctx_cfg
+    .compaction
+    .summarizer_model
+    .clone()
+    .unwrap_or_else(|| model.id.clone());
   // 长期记忆：Store 在注入（HarnessContext）与
   // 写后投影（Harness）之间共享同一 Arc；默认关闭（`[memory] enabled`）。
   // Store 初始化失败只降级为禁用，不阻断启动。
@@ -1941,10 +1958,46 @@ fn assemble_impl(
   } else {
     None
   };
-  // 绑定 store，启用摘要记录写入与重启恢复（与 provider 共享同一 Arc）
+  // 绑定 store，启用摘要记录写入与重启恢复（与 provider 共享同一 Arc）。
+  // effective summarizer 的窗口元数据按配置解析：显式指定且注册表可查时
+  // 用该模型窗口（小窗口摘要模型的输入上限随之收紧）；None / 同 id /
+  // 查不到时回退主模型窗口并记 warn。装配期统一 max_tokens 基线。
+  let summarizer_window = match &ctx_cfg.compaction.summarizer_model {
+    Some(summarizer) if summarizer.as_str() != model.id.as_str() => {
+      match outcome
+        .provider
+        .providers
+        .iter()
+        .flat_map(|provider| provider.models.iter())
+        .find(|entry| entry.id == summarizer.as_str())
+      {
+        Some(entry) => entry.context_window,
+        None => {
+          tracing::warn!(
+            summarizer = %summarizer,
+            "summarizer model window not found in registry; using main model window"
+          );
+          model.context_window
+        }
+      }
+    }
+    _ => model.context_window,
+  };
   let compactor = Arc::new(
-    Compactor::new(gateway.clone(), model.clone()).with_store(store.clone()),
+    Compactor::new(gateway.clone(), model.clone())
+      .with_summarizer_model_meta(summarizer_window, model.max_tokens)
+      .with_store(store.clone()),
   );
+  // 手动摘要输入上限受 effective summarizer 可用输入预算约束（fail-fast）
+  if let Err(reason) =
+    compactor.validate_summary_input_config(&ctx_cfg.compaction)
+  {
+    return Err(ra_core::error::RiboError::new(
+      CONFIG_DOMAIN,
+      "compression_invalid",
+      reason,
+    ));
+  }
   let mut context = HarnessContext::new(
     SystemPromptBuilder::new()
       .with_template(DEFAULT_CLI_TEMPLATE)
@@ -2256,7 +2309,7 @@ fn assemble_impl(
       harness.with_memory_projection(memory.clone(), extractor, memory_config);
   }
   // 回滚分支摘要与上下文压缩共享同一 Compactor（仅消费渲染文本）。
-  harness = harness.with_compactor(compactor, branch_summary_model);
+  harness = harness.with_compactor(compactor, Some(branch_summary_model));
   // 可达模型集快照：注册表全部 (provider, model) 二元组，
   // 供 `set_session_model` 校验。Gateway 不提供运行期查询接口，
   // 装配期快照与路由实际可用集一致。
@@ -2345,6 +2398,14 @@ fn assemble_impl(
   manager
     .register(Arc::new(subagent_tool) as Arc<dyn ra_tools::traits::AgentTool>)?;
   tracing::info!("subagent runtime assembled and registered");
+
+  // plan 工具仅在 planning 开启时提供：由模型按任务自行决定是否调用，
+  // 不再每回合强制规划。注册在子代理白名单快照之后，子代理不暴露 plan。
+  if outcome.session.planning {
+    manager.register(Arc::new(ra_agent::planning::PlanTool::new())
+      as Arc<dyn ra_tools::traits::AgentTool>)?;
+    tracing::info!("plan tool registered");
+  }
 
   // 高危工具兜底留痕：观察事件源，无钩子注册也留痕。
   // 高危名单 = fs.write / fs.edit，与钩子审计通道互为补充，不共用过滤。
@@ -2478,11 +2539,33 @@ enabled = true
   }
 
   #[test]
-  fn cooldown_turns_over_limit_rejected() {
+  fn cooldown_checks_over_limit_rejected() {
     let outcome =
-      load_outcome("[compression]\nenabled = true\ncooldown_turns = 200\n");
+      load_outcome("[compression]\nenabled = true\ncooldown_checks = 200\n");
     let err = validate_compression(&outcome).expect_err("must reject");
     assert_eq!(err.code(), "compression_invalid");
+  }
+
+  #[test]
+  fn keep_recent_ratio_out_of_range_rejected() {
+    for value in ["0.01", "0.95"] {
+      let outcome = load_outcome(&format!(
+        "[compression]\nenabled = true\nkeep_recent_ratio = {value}\n"
+      ));
+      let err = validate_compression(&outcome).expect_err("must reject");
+      assert_eq!(err.code(), "compression_invalid");
+    }
+  }
+
+  #[test]
+  fn summary_timeout_out_of_range_rejected() {
+    for value in [4, 601] {
+      let outcome = load_outcome(&format!(
+        "[compression]\nenabled = true\nsummary_timeout_secs = {value}\n"
+      ));
+      let err = validate_compression(&outcome).expect_err("must reject");
+      assert_eq!(err.code(), "compression_invalid");
+    }
   }
 
   #[test]
@@ -2536,7 +2619,7 @@ enabled = true
     );
     validate_compression(&outcome).expect("legacy config must pass");
     assert!((outcome.compression.hysteresis_ratio - 1.10).abs() < f64::EPSILON);
-    assert_eq!(outcome.compression.cooldown_turns, 2);
+    assert_eq!(outcome.compression.cooldown_checks, 2);
     assert!(outcome.compression.enable_incremental);
     assert_eq!(outcome.compression.incremental_rebuild_every, 8);
     assert_eq!(outcome.compression.max_summary_input_tokens, 0);

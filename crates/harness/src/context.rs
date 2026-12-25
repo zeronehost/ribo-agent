@@ -17,7 +17,7 @@ use ra_agent::{
 };
 use ra_core::{
   error::RiboResult,
-  message::{Content, Message, UserContent, UserMessage},
+  message::{Message, UserContent, UserMessage},
   utils::time::now_ms,
 };
 use ra_provider::options::CancelToken;
@@ -39,12 +39,8 @@ const MEMORY_INJECT_KINDS: [MemoryKind; 2] =
   [MemoryKind::Episodic, MemoryKind::Semantic];
 
 /// A1 进度判断指令：作为临时 user 段追加到请求上下文末尾，
-/// 与 [`PROGRESS_PLAN_MARKER_GOAL`] / [`PROGRESS_PLAN_MARKER_STEPS`] 配合。
+/// 与 `ra_agent::planning::plan_markdown_text` 识别的计划格式配合。
 const PROGRESS_INSTRUCTION: &str = "当前任务有既定计划（见上方「## 步骤」）。先判断进度：已完成哪些步骤、正在执行哪一步、是否有步骤失败。按计划继续；若计划与现状明显不符，先说明原因再给出修订后的步骤。";
-
-/// 计划消息的目标 / 步骤标记（由 `ra_agent::planning` 的既定格式产出）。
-const PROGRESS_PLAN_MARKER_GOAL: &str = "## 目标\n\n";
-const PROGRESS_PLAN_MARKER_STEPS: &str = "## 步骤\n\n";
 
 /// Harness 上下文装配器。
 ///
@@ -320,10 +316,10 @@ impl ContextProvider for HarnessContext {
       );
     }
 
-    // 压缩三态统计（总量 / 已压缩 / 当前）
-    // 总量 = 压缩前完整历史（含本轮输入）；已压缩 = 被移出视图的 prefix；
-    // 当前 = 最近请求视图（outcome.messages）+ system prompt（含摘要注入）。
-    // 口径统一走 唯一真值估算函数。
+    // 压缩三态统计（压缩前 / 已压缩 / 当前）
+    // 压缩前 = 压缩时可见消息序列（含本轮输入，不含 system prompt）；
+    // 已压缩 = 被移出视图的 prefix；当前 = 最近请求视图（outcome.messages）
+    // + system prompt（含摘要注入）。口径统一走唯一真值估算函数。
     let stats = ra_agent::session::CompactionStats {
       total_tokens: ra_core::message::estimate_context_tokens(&messages),
       compressed_tokens: outcome.compressed_tokens,
@@ -371,16 +367,12 @@ impl ContextProvider for HarnessContext {
 
 /// 历史转录中是否存在「已落库计划 + 其后已有其他消息」。
 ///
-/// 计划消息以 `render_plan_markdown` 的固定标记识别，不新增消息元数据；
+/// 计划由 `ra_agent::planning::plan_markdown_text` 识别（`plan` 工具的
+/// 成功结果或旧转录中的纯文本助手计划），不新增消息元数据；
 /// 若计划被压缩摘要替代、转录里找不到标记，则本轮不注入 A1 进度指令。
 fn has_executed_plan(snapshot: &[Message]) -> bool {
-  let Some(pos) = snapshot.iter().rposition(|message| match message {
-    Message::Assistant(assistant) => assistant.content.iter().any(|block| {
-      matches!(block, Content::Text(text)
-        if text.content.contains(PROGRESS_PLAN_MARKER_GOAL)
-          && text.content.contains(PROGRESS_PLAN_MARKER_STEPS))
-    }),
-    _ => false,
+  let Some(pos) = snapshot.iter().rposition(|message| {
+    ra_agent::planning::plan_markdown_text(message).is_some()
   }) else {
     return false;
   };
@@ -399,8 +391,8 @@ fn push_temp_instruction(messages: &mut Vec<Message>, text: &str) {
 
 /// 冷启动统计估算（`SessionStatsEstimator` 实现）。
 ///
-/// 冷启动尚未发生压缩：总量 = 当前转录估算，已压缩 = 0。
-/// 「当前使用量」为 **0**——本次进程尚未发起任何请求，窗口尚未被占用；
+/// 冷启动尚未发生压缩：压缩前 = 当前转录中可见消息的估算，已压缩 = 0。
+/// 「当前请求估算」为 **0**——本次进程尚未发起任何请求，窗口尚未被占用；
 /// 首次 `build` 后由真实请求视图覆写（冷启动不预填当前量）。
 impl crate::session_provider::SessionStatsEstimator for HarnessContext {
   fn estimate_stats(
@@ -476,6 +468,29 @@ mod tests {
     make_compactor_with(Vec::new(), context_window)
   }
 
+  /// 摘要链路测试专用压缩器：窗口 16384、输出预留 64。
+  ///
+  /// 摘要请求与普通请求一样受 Gateway 硬预算门禁约束（输入估算 +
+  /// instruction + 输出预留 + 1024 余量 ≤ 窗口），窗口 64 的旧辅助会被
+  /// 门禁拒绝、摘要必然失败；本辅助与 [`summary_transcript`] 的消息
+  /// 体量配套，保证摘要链路真实可达。
+  fn make_summary_compactor_with(steps: Vec<MockStep>) -> Arc<Compactor> {
+    let provider_id = ProviderId::parse("mock").unwrap();
+    let model = Model::new(
+      provider_id.clone(),
+      ModelId::parse("mock-model").unwrap(),
+      "Mock Model",
+      "http://localhost",
+    )
+    .with_context_window(16384)
+    .with_max_tokens(64);
+    let mock =
+      Arc::new(MockProvider::new(provider_id, vec![model.clone()], steps));
+    let mut gateway = Gateway::new(GatewayConfig::default());
+    gateway.register(mock).unwrap();
+    Arc::new(Compactor::new(Arc::new(gateway), model))
+  }
+
   /// 产出固定文本增量的摘要步骤。
   ///
   /// `MockStep::Complete` 同步路径只推 `Start` + `Done`、不发
@@ -530,6 +545,23 @@ mod tests {
       .collect()
   }
 
+  /// 大体量转录（12 对大消息，全部 User 消息）：估算约 12650 token，
+  /// 超过触发预算（0.75 × 16384 − 200 = 12088）；prefix 约 10550，
+  /// 不超摘要输入上限（min(0.7 × 16384, usable) = 11468）且可通过
+  /// 硬预算门禁。
+  fn summary_transcript() -> Vec<Message> {
+    let pad =
+      "lorem ipsum dolor sit amet consectetur adipiscing elit ".repeat(38);
+    (0..12)
+      .flat_map(|i| {
+        vec![
+          user_text_message(format!("q{i} with padding {pad}")),
+          user_text_message(format!("a{i} with padding {pad}")),
+        ]
+      })
+      .collect()
+  }
+
   /// passthrough 退化为直通，snapshot + input 原样拼接。
   #[tokio::test]
   async fn passthrough_builds_transcript_plus_input() {
@@ -562,7 +594,7 @@ mod tests {
         compaction: CompactionConfig {
           enabled: true,
           trigger_ratio: 0.75,
-          keep_recent_turns: 2,
+          keep_recent_ratio: 0.25,
           summarizer_model: None,
           ..CompactionConfig::default()
         },
@@ -664,14 +696,13 @@ mod tests {
   #[tokio::test]
   async fn compaction_summary_flows_into_system_prompt() {
     let session = Session::new("s1");
-    let msgs = padded_transcript();
+    let msgs = summary_transcript();
     session.append_messages(&msgs);
 
     // 摘要步骤固定返回结构化 JSON，mock 网关按调用顺序消费
-    let compactor = make_compactor_with(
-      vec![text_step(&summary_text("kept decisions and paths"))],
-      64,
-    );
+    let compactor = make_summary_compactor_with(vec![text_step(
+      &summary_text("kept decisions and paths"),
+    )]);
     let provider = HarnessContext::new(
       builder("TPL"),
       Some(compactor),
@@ -680,7 +711,7 @@ mod tests {
         compaction: CompactionConfig {
           enabled: true,
           trigger_ratio: 0.75,
-          keep_recent_turns: 2,
+          keep_recent_ratio: 0.25,
           summarizer_model: Some(ModelId::parse("mock-model").unwrap()),
           ..CompactionConfig::default()
         },
@@ -717,13 +748,12 @@ mod tests {
   #[tokio::test]
   async fn compaction_triggered_flag_flows_into_agent_context() {
     let session = Session::new("s1");
-    let msgs = padded_transcript();
+    let msgs = summary_transcript();
     session.append_messages(&msgs);
 
-    let compactor = make_compactor_with(
-      vec![text_step(&summary_text("kept decisions and paths"))],
-      64,
-    );
+    let compactor = make_summary_compactor_with(vec![text_step(
+      &summary_text("kept decisions and paths"),
+    )]);
     let provider = HarnessContext::new(
       builder("TPL"),
       Some(compactor),
@@ -732,7 +762,7 @@ mod tests {
         compaction: CompactionConfig {
           enabled: true,
           trigger_ratio: 0.75,
-          keep_recent_turns: 2,
+          keep_recent_ratio: 0.25,
           summarizer_model: Some(ModelId::parse("mock-model").unwrap()),
           ..CompactionConfig::default()
         },
@@ -761,7 +791,7 @@ mod tests {
         compaction: CompactionConfig {
           enabled: true,
           trigger_ratio: 0.75,
-          keep_recent_turns: 2,
+          keep_recent_ratio: 0.25,
           summarizer_model: None,
           ..CompactionConfig::default()
         },
@@ -799,15 +829,14 @@ mod tests {
   #[tokio::test]
   async fn overhead_writeback_keeps_second_build_alive() {
     let session = Session::new("s1");
-    let msgs = padded_transcript();
+    let msgs = summary_transcript();
     session.append_messages(&msgs);
 
     // 只注入一步摘要：第二次 build 若再次调 LLM 会脚本耗尽失败回退——
     // 但只要状态正确，第二次要么被冷却/滞回抑制（不调 LLM），要么回退滑窗。
-    let compactor = make_compactor_with(
-      vec![text_step(&summary_text("kept decisions and paths"))],
-      64,
-    );
+    let compactor = make_summary_compactor_with(vec![text_step(
+      &summary_text("kept decisions and paths"),
+    )]);
     let provider = HarnessContext::new(
       builder("TPL"),
       Some(compactor),
@@ -816,9 +845,9 @@ mod tests {
         compaction: CompactionConfig {
           enabled: true,
           trigger_ratio: 0.75,
-          keep_recent_turns: 2,
+          keep_recent_ratio: 0.25,
           summarizer_model: Some(ModelId::parse("mock-model").unwrap()),
-          cooldown_turns: 2,
+          cooldown_checks: 2,
           ..CompactionConfig::default()
         },
         include_environment: false,
@@ -1283,6 +1312,52 @@ mod tests {
     let provider =
       HarnessContext::passthrough("system").with_reasoning(true, false);
     let ctx = provider.build(&session, Vec::new()).await.unwrap();
+    assert!(
+      !temp_instructions(&ctx)
+        .iter()
+        .any(|text| text.contains("先判断进度"))
+    );
+  }
+
+  // 场景：计划来自模型按需调用的 plan 工具结果。
+  // 预期：成功结果在后续消息存在时触发 A1；失败的 plan 结果不触发。
+  #[tokio::test]
+  async fn a1_progress_injection_recognizes_plan_tool_result() {
+    use ra_core::message::{Content, TextContent, ToolResultMessage};
+
+    let plan_result = |is_error: bool| {
+      Message::ToolResult(ToolResultMessage {
+        tool_call_id: "c1".into(),
+        tool_name: ra_agent::planning::PLAN_TOOL_NAME.into(),
+        is_error,
+        timestamp: 0,
+        content: vec![Content::Text(TextContent {
+          content: PLAN_MARKDOWN.into(),
+          signature: None,
+        })],
+        details: None,
+        usage: None,
+        added_tool_names: Vec::new(),
+        visibility: None,
+      })
+    };
+    let provider =
+      HarnessContext::passthrough("system").with_reasoning(true, false);
+
+    let session = Session::new("a1-tool-plan");
+    session
+      .append_messages(&[plan_result(false), user_text_message("执行第一步")]);
+    let ctx = provider.build(&session, Vec::new()).await.unwrap();
+    assert!(
+      temp_instructions(&ctx)
+        .iter()
+        .any(|text| text.contains("先判断进度"))
+    );
+
+    let failed = Session::new("a1-tool-plan-failed");
+    failed
+      .append_messages(&[plan_result(true), user_text_message("执行第一步")]);
+    let ctx = provider.build(&failed, Vec::new()).await.unwrap();
     assert!(
       !temp_instructions(&ctx)
         .iter()
