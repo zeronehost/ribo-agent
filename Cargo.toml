@@ -86,6 +86,9 @@ criterion = "0.5"
 ratatui = "0.30.2"
 crossterm = "0.29"
 ratatui-textarea = { version = "0.9.4", features = ["crossterm"] }
+# 声明式 TUI 组件框架（ra-tui 专用）：依赖 ratatui 0.30.1 / crossterm 0.29，
+# 与上面的版本三件套兼容；仅启用 atom（进程级共享状态）与 test-util（离屏测试）。
+ratatui-kit = { version = "0.12.0", features = ["atom"] }
 anyhow = "1"
 unicode-width = "0.2"
 portable-pty = "0.9"

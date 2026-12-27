@@ -1,0 +1,333 @@
+//! 纯状态映射：`AgentEvent` / 滚动 / 浮层 / 统计 → `AppState`。
+//!
+//! 全部为不依赖 `CliSession` 与终端的纯函数，供 ratatui-kit 运行时的
+//! `State<AppState>` 写入与既有 `App` 门面共用，保证两套驱动路径
+//! 行为逐字节一致（折行缓存失效、事件去重、统计口径共用同一实现）。
+
+use ra_agent::events::AgentEvent;
+use ra_agent::turn_state::TurnProgress;
+
+use crate::render_helpers;
+use crate::state::{AppState, ChatBubbleBody, TurnState};
+
+/// 装配警告浮层文本：非空返回带计数的逐条列表，空返回 `None`。
+pub fn warnings_overlay_text(warnings: &[String]) -> Option<String> {
+  if warnings.is_empty() {
+    return None;
+  }
+  let mut text =
+    format!("装配警告 {} 条（不影响运行，Esc 关闭）：\n", warnings.len());
+  for warning in warnings {
+    text.push_str(&format!("  - {warning}\n"));
+  }
+  Some(text)
+}
+
+/// 审批卡片正文：请求详情 + 键位提示（渲染与测试共用同一构造）。
+pub fn approval_card(req: &ra_tools::approval::ApprovalRequest) -> String {
+  let mut text =
+    format!("⛔ 待审批 {}（request_id: {}）\n", req.tool, req.request_id);
+  if !req.reason.is_empty() {
+    text.push_str(&format!("原因：{}\n", req.reason));
+  }
+  text.push_str(&format!("参数：{}\n", req.args_display));
+  if let Some(suggestion) = &req.suggested_edit {
+    text.push_str(&format!("改参建议：{suggestion}\n"));
+  }
+  text.push_str(
+    "\n[y] 批准  [n] 拒绝  [s] 批准并生成本会话授权  [e] 改参批准\n（↑↓ / PgUp / PgDn 滚动；挂起期间回合等待；/stop 取消回合，超时 fail-closed）",
+  );
+  text
+}
+
+/// 设置通用浮层文本。
+pub fn set_overlay(state: &mut AppState, text: impl Into<String>) {
+  state.overlay_text = Some(text.into());
+  state.overlay_scroll = 0;
+}
+
+/// 滚动 N 行（上滚脱离跟随，触底恢复跟随）。
+///
+/// 与绘制使用同一宽度（对话区有效宽），否则滚动上限错位。
+pub fn scroll_by(state: &mut AppState, delta: i32) {
+  let width = state.dialog_width;
+  let total = render_helpers::refresh_line_cache(state, width) as i32;
+  let scroll = &mut state.scroll;
+  if delta < 0 {
+    scroll.follow_end = false;
+    scroll.offset = scroll.offset.saturating_sub(delta.unsigned_abs() as u16);
+  } else {
+    let max = total.saturating_sub(1) as u16;
+    let next = scroll.offset.saturating_add(delta.unsigned_abs() as u16);
+    scroll.offset = next.min(max);
+    if next >= max {
+      scroll.follow_end = true;
+    }
+  }
+}
+
+/// 翻页（页高 10 行，简单够用）。
+pub fn scroll_page(state: &mut AppState, direction: i32) {
+  scroll_by(state, direction * 10);
+}
+
+/// 广播 Lagged：丢弃本地基线（清流式指针 + 行数缓存），等待 `MessageStart` 重同步。
+pub fn on_lagged(state: &mut AppState, skipped: u64) {
+  state.chat.streaming_id = None;
+  state.scroll.clear_cache();
+  state.chat.push(ChatBubbleBody::Assistant {
+    text: format!("(已跳过 {skipped} 条事件，等待重同步)"),
+    thinking: String::new(),
+    error: None,
+  });
+}
+
+/// `AgentEvent` → `AppState` 映射。
+pub fn apply_event(state: &mut AppState, event: &AgentEvent) {
+  match event {
+    // 压缩痕迹进对话流（持久气泡，不显示摘要内容 / 截断条数）；
+    // 失败回退同样留痕（黄色提示）。Compaction 与 AgentStart
+    // 同批到达，瞬时状态在即时渲染下不可见，气泡是唯一可见载体。
+    AgentEvent::Compaction { failed } => {
+      state
+        .chat
+        .push(ChatBubbleBody::Compaction { failed: *failed });
+    }
+    AgentEvent::AgentStart | AgentEvent::TurnStart => {
+      state.status.in_flight = true;
+      state.turn_progress = TurnProgress::default();
+    }
+    AgentEvent::MessageStart { message } => match message {
+      ra_core::message::Message::User(user) => {
+        let text = match &user.content {
+          ra_core::message::UserContent::Text(t) => t.clone(),
+          ra_core::message::UserContent::Blocks(blocks) => blocks
+            .iter()
+            .filter_map(|b| match b {
+              ra_core::message::Content::Text(t) => Some(t.content.clone()),
+              _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        };
+        state.chat.push(ChatBubbleBody::User(text));
+      }
+      ra_core::message::Message::Assistant(assistant) => {
+        let id = state.chat.push(ChatBubbleBody::Assistant {
+          text: String::new(),
+          thinking: String::new(),
+          error: None,
+        });
+        state.chat.streaming_id = Some(id);
+        apply_partial(state, id, assistant);
+      }
+      ra_core::message::Message::ToolResult(result) => {
+        // 回灌消息按源序到达。若 ToolExecutionStart/End 已按调用序
+        // 插入并更新了同名气泡，则此处只更新、不重复插入（按 call_id
+        // 关联）；无对应气泡才新建（兼容取消/脱敏回灌等边缘路径）。
+        let text = render_helpers::join_text(&result.content);
+        let bubble_id = state
+          .chat
+          .tool_bubble_index(&result.tool_call_id)
+          .and_then(|pos| {
+            let bubble = state.chat.messages.get_mut(pos)?;
+            if let ChatBubbleBody::ToolResult {
+              text: slot,
+              is_error,
+              running,
+              ..
+            } = &mut bubble.body
+            {
+              *slot = text.clone();
+              *is_error = result.is_error;
+              *running = false;
+            }
+            Some(bubble.id)
+          });
+        if let Some(id) = bubble_id {
+          state.chat.invalidate_cache(id);
+        } else {
+          state.chat.push(ChatBubbleBody::ToolResult {
+            call_id: Some(result.tool_call_id.clone()),
+            tool: result.tool_name.clone(),
+            text,
+            is_error: result.is_error,
+            running: false,
+          });
+        }
+      }
+    },
+    AgentEvent::MessageUpdate { partial } => {
+      // 自持快照直写流式气泡（不碰 CLI render.rs 的 MessageBaseline）
+      if let Some(id) = state.chat.streaming_id {
+        apply_partial(state, id, partial);
+      }
+    }
+    AgentEvent::MessageEnd { message } => {
+      if let ra_core::message::Message::Assistant(assistant) = message {
+        let id = state.chat.streaming_id.unwrap_or_else(|| {
+          state.chat.push(ChatBubbleBody::Assistant {
+            text: String::new(),
+            thinking: String::new(),
+            error: None,
+          })
+        });
+        // let-chains 合并双重判断
+        if let Some(bubble) = state.chat.bubble_mut(id)
+          && let ChatBubbleBody::Assistant {
+            text,
+            thinking,
+            error,
+            ..
+          } = &mut bubble.body
+        {
+          *text = render_helpers::join_text(&assistant.content);
+          *thinking = assistant
+            .content
+            .iter()
+            .filter_map(|b| match b {
+              ra_core::message::Content::Thinking(t) => Some(t.content.clone()),
+              _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+          *error = assistant.error_message.clone();
+        }
+        // 终态消息可能与最后一个流式快照不同：必须失效行数缓存，
+        // 否则新增行的高度按旧缓存算 → 末尾内容被截（回合结束丢失）
+        state.chat.invalidate_cache(id);
+      }
+      state.chat.streaming_id = None;
+    }
+    AgentEvent::ToolExecutionStart {
+      tool_call_id,
+      tool_name,
+      ..
+    } => {
+      // 工具调用按发生序内联到对话：插入「执行中」气泡，
+      // 后续 ToolExecutionEnd / 回灌消息按 call_id 更新同一气泡。
+      let _id = state.chat.push(ChatBubbleBody::ToolResult {
+        call_id: Some(tool_call_id.clone()),
+        tool: tool_name.clone(),
+        text: "执行中…".into(),
+        is_error: false,
+        running: true,
+      });
+    }
+    AgentEvent::ToolExecutionEnd {
+      tool_call_id,
+      is_error,
+      result,
+      ..
+    } => {
+      // 按 call_id 找到 Start 插入的气泡，填入结果并标记完成。
+      let contents: Vec<ra_core::message::Content> = result
+        .content
+        .iter()
+        .cloned()
+        .map(ra_core::message::Content::from)
+        .collect();
+      let bubble_id =
+        state.chat.tool_bubble_index(tool_call_id).and_then(|pos| {
+          let bubble = state.chat.messages.get_mut(pos)?;
+          if let ChatBubbleBody::ToolResult {
+            text,
+            is_error: slot_error,
+            running,
+            ..
+          } = &mut bubble.body
+          {
+            *text = render_helpers::join_text(&contents);
+            *slot_error = *is_error;
+            *running = false;
+          }
+          Some(bubble.id)
+        });
+      if let Some(id) = bubble_id {
+        state.chat.invalidate_cache(id);
+      }
+    }
+    // 部分结果通道预留（当前不发射）：无状态更新
+    AgentEvent::ToolExecutionUpdate { .. } => {}
+    AgentEvent::TurnEnd {
+      message,
+      tool_results,
+    } => {
+      if let ra_core::message::Message::Assistant(assistant) = &**message {
+        accumulate_usage(state, &assistant.usage);
+      }
+      for result in tool_results {
+        if let Some(usage) = &result.usage {
+          accumulate_usage(state, usage);
+        }
+      }
+    }
+    AgentEvent::TurnStateChanged(snapshot) => {
+      state.turn_phase = Some(snapshot.phase);
+      state.turn_progress = snapshot.progress.clone();
+    }
+    AgentEvent::AgentEnd { .. } => {
+      state.turn = TurnState::Idle;
+      state.turn_phase = None;
+      state.turn_progress = TurnProgress::default();
+      state.status.in_flight = false;
+      // 回合收敛即审批随之收敛（取消 / 超时已 fail-closed）：清挂起态，
+      // 浮层关闭；迟到决策经 bridge 静默忽略
+      state.pending_approval = None;
+      state.approval_editing = false;
+    }
+  }
+}
+
+/// 流式快照直写流式气泡（Text/Thinking 全量聚合）。
+fn apply_partial(
+  state: &mut AppState,
+  id: u64,
+  partial: &ra_core::message::AssistantMessage,
+) {
+  let text = render_helpers::join_text(&partial.content);
+  let thinking = partial
+    .content
+    .iter()
+    .filter_map(|b| match b {
+      ra_core::message::Content::Thinking(t) => Some(t.content.clone()),
+      _ => None,
+    })
+    .collect::<Vec<_>>()
+    .join("\n");
+  // let-chains 合并双重判断
+  if let Some(bubble) = state.chat.bubble_mut(id)
+    && let ChatBubbleBody::Assistant {
+      text: bubble_text,
+      thinking: bubble_thinking,
+      ..
+    } = &mut bubble.body
+  {
+    *bubble_text = text;
+    *bubble_thinking = thinking;
+  }
+  state.chat.invalidate_cache(id);
+}
+
+/// 累加真实 `Usage` 到状态行。
+pub fn accumulate_usage(state: &mut AppState, usage: &ra_core::message::Usage) {
+  state.status.total_input += usage.input.max(0) as u64;
+  state.status.total_output += usage.output.max(0) as u64;
+}
+
+/// 按转录内助手消息的真实 usage 汇总 token 累计（冷启动 / 切会话回填）。
+///
+/// 与 `accumulate_usage` 同口径（`usage.input` / `usage.output`，负值按 0 计），
+/// 但从历史转录整体重算而非逐事件累加——冷启动回放不产生 `TurnEnd` 事件，
+/// 累计只靠事件时会恒为 0。
+pub fn usage_totals(messages: &[ra_core::message::Message]) -> (u64, u64) {
+  let mut input = 0u64;
+  let mut output = 0u64;
+  for message in messages {
+    if let ra_core::message::Message::Assistant(assistant) = message {
+      input += assistant.usage.input.max(0) as u64;
+      output += assistant.usage.output.max(0) as u64;
+    }
+  }
+  (input, output)
+}

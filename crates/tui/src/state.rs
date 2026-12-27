@@ -1,12 +1,12 @@
 //! `AppState` 状态树。
 //!
 //! 集中式状态：所有键盘事件与 `AgentEvent` 的最终落点。`editor` 为
-//! [`RefCell`]\[`TextArea`\]（非 `Sync`）——`AppState` 整体由**单一主循环
-//! 任务独占持有**，绝不跨任务传递；键盘 task 只投喂
-//! `AppInput` 事件。
+//! [`Mutex`]\[`TextArea`\]，使 `AppState` 满足 `Send + Sync + Unpin + 'static`，
+//! 可直接挂入 ratatui-kit 的响应式 `State<AppState>` 由渲染循环与异步
+//! 事件任务共享（写时唤醒重绘，读时渲染视图）。
 
-use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use ra_agent::turn_state::{TurnPhase, TurnProgress};
@@ -20,8 +20,8 @@ pub struct AppState {
   pub chat: ChatState,
   /// 状态行数据。
   pub status: StatusLine,
-  /// 输入编辑器（`RefCell` 解决渲染需 `&mut self`）。
-  pub editor: RefCell<TextArea<'static>>,
+  /// 输入编辑器（`Mutex` 满足 `Sync`，内部可变性供渲染与输入共用）。
+  pub editor: Mutex<TextArea<'static>>,
   /// `/help` 帮助浮层开关。
   pub help_open: bool,
   /// 通用浮层正文（`/skills` `/sessions` `/history` `/status` 输出）。
@@ -50,9 +50,17 @@ pub struct AppState {
   pub ctrl_c_timeout: Duration,
   /// 第一次 Ctrl-C 已触发，进入退出等待态。
   pub exiting: bool,
-  /// 超时后「再按一次即强退」子状态。
-  pub force_ready: bool,
 }
+
+// 编译期断言：AppState 必须满足 ratatui-kit `State<T>` 的
+// `Unpin + Send + Sync + 'static` 约束（渲染循环与异步事件任务共享）。
+const _: () = {
+  fn assert_state_bounds<T: Unpin + Send + Sync + 'static>() {}
+  fn check() {
+    assert_state_bounds::<AppState>();
+  }
+  let _ = check;
+};
 
 impl AppState {
   /// 构造初始状态（编辑器为空、跟随滚动、Idle）。
@@ -77,7 +85,7 @@ impl AppState {
         compaction: None,
         context_window: 0,
       },
-      editor: RefCell::new(TextArea::new(vec![String::new()])),
+      editor: Mutex::new(TextArea::new(vec![String::new()])),
       help_open: false,
       overlay_text: None,
       overlay_scroll: 0,
@@ -91,12 +99,24 @@ impl AppState {
       scroll: ChatScrollState::default(),
       ctrl_c_timeout: Duration::from_secs(2),
       exiting: false,
-      force_ready: false,
+    }
+  }
+
+  /// 取走在途回合（仅退出流程使用）：返回 `(key, TurnHandle)` 并把
+  /// `turn` 置回 `Idle`。
+  ///
+  /// `TurnHandle` 含 `JoinHandle`（非 `Clone`），且 `State` 守卫不可跨
+  /// `.await` 持有（future 需 `Send`），退出前必须整体移出状态树。
+  pub fn take_running_turn(&mut self) -> Option<(String, TurnHandle)> {
+    if let TurnState::Running { key, handle } =
+      std::mem::replace(&mut self.turn, TurnState::Idle)
+    {
+      Some((key, handle))
+    } else {
+      None
     }
   }
 }
-
-/// 对话区状态：气泡队列 + 当前流式气泡指针。
 #[derive(Default)]
 pub struct ChatState {
   /// 气泡队列（prompt / assistant 流式 / tool_result）。

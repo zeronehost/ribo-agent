@@ -753,6 +753,15 @@ impl LoadOutcome {
       // 的 origins 恒空，表键检查对两条入口语义一致。
       harness.root = parent.to_path_buf();
       origins.set("harness.root", ConfigOrigin::Project);
+    } else if harness.root.is_relative()
+      && let Some(parent) = config_parent
+    {
+      // 配置文件显式写了相对 root（如 `root = "."`）：以配置文件所在
+      // 目录为基准解析，而非进程 cwd——配置探测支持从子目录向上命中，
+      // 工作目录若仍按 cwd 解析，子目录启动会把 .ribo/ 会话与技能目录
+      // 指向错误位置（静默空会话）。从项目根启动时 parent == cwd，行为
+      // 不变；cli_root 已在上分支转绝对路径，不进此分支。
+      harness.root = parent.join(&harness.root);
     }
 
     // 聚合 outcome（先按 Real 构造；各 mock 分支就地降级）
@@ -999,7 +1008,11 @@ keep_recent_turns = 4
     let resolved = resolve_with_default(None, &default_file).expect("ok");
     assert_eq!(resolved, Some(default_file.clone()));
     let outcome = LoadOutcome::load(resolved.as_deref(), None);
-    assert_eq!(outcome.harness.root, std::path::Path::new("probe-root"));
+    assert_eq!(
+      outcome.harness.root,
+      dir.path().join("probe-root"),
+      "显式相对 root 以配置文件所在目录为基准解析"
+    );
 
     // 默认路径是目录 → 不采用（is_file 语义）
     let dir_as_default = dir.path().join("a-dir");
@@ -1034,7 +1047,11 @@ keep_recent_turns = 4
     let cfg = proj.join("ribo.toml");
     std::fs::write(&cfg, "[harness]\nroot = \"./custom\"\n").expect("write");
     let outcome = LoadOutcome::load(Some(&cfg), None);
-    assert_eq!(outcome.harness.root, std::path::Path::new("./custom"));
+    assert_eq!(
+      outcome.harness.root,
+      proj.join("./custom"),
+      "文件显式相对 root 以配置文件目录为基准解析（父目录推导不覆盖键来源）"
+    );
   }
 
   /// 场景：向上探测命中 `ribo.toml` → 工作目录 = 命中目录
@@ -1051,6 +1068,27 @@ keep_recent_turns = 4
     assert_eq!(found, proj.join("ribo.toml"));
     let outcome = LoadOutcome::load(Some(&found), None);
     assert_eq!(outcome.harness.root, proj.as_path());
+  }
+
+  /// 场景：配置显式 `root = "."` 且从子目录探测命中（TUI/CLI 于
+  /// 项目子目录启动）→ 相对 root 以配置文件所在目录为基准解析，
+  /// 工作目录仍是项目根而非进程 cwd（回归：子目录启动静默空会话）。
+  #[test]
+  fn t1c_explicit_relative_root_resolves_against_config_dir() {
+    let dir = tempfile::tempdir().expect("temp");
+    let proj = dir.path().join("proj");
+    let src = proj.join("src");
+    std::fs::create_dir_all(&src).expect("mkdir src");
+    std::fs::write(proj.join("ribo.toml"), "[harness]\nroot = \".\"\n")
+      .expect("write");
+    let found =
+      find_config_upwards_from(&src, Path::new("ribo.toml")).expect("hit");
+    let outcome = LoadOutcome::load(Some(&found), None);
+    assert_eq!(
+      outcome.harness.root,
+      proj.as_path(),
+      "显式 root=\".\" 应解析到配置文件目录（项目根），而非进程 cwd"
+    );
   }
 
   /// 场景：零配置（无 --config、探测未命中）→ 工作目录
@@ -1128,7 +1166,11 @@ max_iterations = 200
     .expect("write");
     let outcome = LoadOutcome::load(Some(&path), None);
     assert_eq!(outcome.mode, ConfigMode::Real);
-    assert_eq!(outcome.harness.root, Path::new("custom-data"));
+    assert_eq!(
+      outcome.harness.root,
+      dir.path().join("custom-data"),
+      "显式相对 root 以配置文件所在目录为基准解析"
+    );
     assert!(!outcome.harness.include_environment);
     assert!(outcome.fs_mounts.mounts.is_empty());
     assert_eq!(outcome.session.default_key, "custom");
@@ -1363,8 +1405,8 @@ root = "./proj"
       outcome.origins.get("session.default_key"),
       ConfigOrigin::Global
     );
-    // 项目字段来源 project
-    assert_eq!(outcome.harness.root, Path::new("./proj"));
+    // 项目字段来源 project（相对 root 以项目文件目录为基准解析）
+    assert_eq!(outcome.harness.root, dir.path().join("./proj"));
     assert_eq!(outcome.origins.get("harness.root"), ConfigOrigin::Project);
   }
 
@@ -1388,7 +1430,7 @@ root = "./proj"
       Some(&missing_global),
     );
     assert_eq!(outcome.session.default_key, "project-session");
-    assert_eq!(outcome.harness.root, Path::new("./work"));
+    assert_eq!(outcome.harness.root, dir.path().join("./work"));
     assert_eq!(
       outcome.origins.get("session.default_key"),
       ConfigOrigin::Project

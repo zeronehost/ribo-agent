@@ -1,12 +1,15 @@
-//! 输入子系统：键盘 task（spawn_blocking）与键位表。
+//! 输入子系统：键位表 / 补全与 `to_app_input` 事件过滤。
+//!
+//! 键盘事件由 ratatui-kit 渲染循环读取（`terminal.next_event()`），经
+//! 根组件 Global handler 过滤后投喂 `Runtime` 输入通道——不再自建
+//! `spawn_blocking` 读取 task。
 
 pub mod completion;
 pub mod keybindings;
-pub mod keyboard;
 
 use crossterm::event::Event;
 
-/// 主循环输入事件（键盘 task 经 mpsc 投喂）。
+/// 运行时输入事件（根组件 handler 经 mpsc 投喂事件循环）。
 #[derive(Debug, Clone)]
 pub enum AppInput {
   /// 键盘按键（raw mode 下含 Ctrl-C 字节 0x03）。

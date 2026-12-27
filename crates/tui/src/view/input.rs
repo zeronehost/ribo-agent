@@ -1,4 +1,4 @@
-//! 输入编辑器视图：包裹 `RefCell<TextArea>`。
+//! 输入编辑器视图：包裹 `Mutex<TextArea>`。
 
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -19,7 +19,8 @@ pub fn wrapped_lines(state: &AppState, width: u16) -> Vec<String> {
   let width = usize::from(width.max(4));
   state
     .editor
-    .borrow()
+    .lock()
+    .expect("editor mutex poisoned")
     .lines()
     .iter()
     .flat_map(|line| crate::render_helpers::hard_wrap(line, width))
@@ -86,7 +87,7 @@ fn map_cursor(
 
 /// 当前光标在折行视图中的视觉坐标。
 fn visual_cursor(state: &AppState, width: u16) -> (u16, u16) {
-  let editor = state.editor.borrow();
+  let editor = state.editor.lock().expect("editor mutex poisoned");
   let DataCursor(row, col) = editor.cursor();
   map_cursor(editor.lines(), (row, col), width)
 }
@@ -118,17 +119,24 @@ impl View for InputView {
 
 /// 编辑器当前文本（多行 join）。
 pub fn editor_text(state: &AppState) -> String {
-  state.editor.borrow().lines().join("\n")
+  state
+    .editor
+    .lock()
+    .expect("editor mutex poisoned")
+    .lines()
+    .join("\n")
 }
 
-/// 清空编辑器（提交后调用；`replace` 整体替换，RefCell 语义）。
+/// 清空编辑器（提交后调用；整体替换）。
 pub fn clear_editor(state: &AppState) {
-  state.editor.replace(TextArea::new(vec![String::new()]));
+  *state.editor.lock().expect("editor mutex poisoned") =
+    TextArea::new(vec![String::new()]);
 }
 
 /// 设置编辑器文本（测试辅助 / 补全重建用；单行整体替换）。
 pub fn set_editor_text(state: &AppState, text: &str) {
-  state.editor.replace(TextArea::new(vec![text.to_string()]));
+  *state.editor.lock().expect("editor mutex poisoned") =
+    TextArea::new(vec![text.to_string()]);
 }
 
 #[cfg(test)]

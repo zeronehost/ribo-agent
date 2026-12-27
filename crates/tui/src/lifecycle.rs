@@ -1,48 +1,14 @@
-//! 生命周期管理：raw mode RAII guard、终端恢复单一入口与 panic hook。
+//! 生命周期管理：终端恢复单一入口与 panic hook。
 //!
-//!
-//! 核心约束：`std::process::exit` **不执行 Drop**——所有退出路径必须先
-//! 显式调用 [`restore_terminal`] 再 exit；[`finish_exit`] 是
+//! raw mode / 备用屏由 ratatui-kit 渲染循环接管（`RestoreGuard` 恢复）；
+//! 本模块只负责 `process::exit` 不执行 Drop 的兜底：所有退出路径先
+//! 显式调用 [`restore_terminal`] 再 exit，[`finish_exit`] 是
 //! 「正常退出 / 超时强退」两条路径的同源出口。
 
 use std::time::Duration;
 
-use anyhow::Context as _;
-
 /// Ctrl-C 超时默认值（2s，可被配置文件 `[tui] ctrl_c_timeout_ms` 覆盖）。
 pub const DEFAULT_CTRL_C_TIMEOUT: Duration = Duration::from_secs(2);
-
-/// raw mode + 备用屏 + 隐藏光标的 RAII guard。
-///
-/// Drop 逆序恢复——但**正常退出不依赖 Drop**（`process::exit` 不执行
-/// Drop），退出路径统一走 [`finish_exit`]。
-pub struct RawModeGuard;
-
-impl RawModeGuard {
-  /// 进入 raw mode + 备用屏 + 隐藏光标。
-  ///
-  /// # Errors
-  ///
-  /// 任一步骤失败时返回错误（调用方在构造 guard **之前**用 stderr
-  /// 报错退出）。
-  pub fn enter() -> anyhow::Result<Self> {
-    crossterm::terminal::enable_raw_mode().context("enable raw mode failed")?;
-    crossterm::execute!(
-      std::io::stdout(),
-      crossterm::terminal::EnterAlternateScreen,
-      crossterm::cursor::Hide
-    )
-    .context("enter alternate screen failed")?;
-    Ok(Self)
-  }
-}
-
-impl Drop for RawModeGuard {
-  fn drop(&mut self) {
-    // 兜底恢复（正常退出已由 finish_exit 显式恢复，此处幂等）
-    let _ = restore_terminal();
-  }
-}
 
 /// 显式恢复终端（单一清理入口）。
 ///

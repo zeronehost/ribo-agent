@@ -15,7 +15,7 @@ use crate::state::AppState;
 /// 组件视图：每帧由布局分配区域后调用，从 `AppState` 只读绘制
 ///（可变状态全部收敛在 AppState，组件不持有）。
 ///
-/// 例外：`InputView` 经 `RefCell<TextArea>` 获取内部可变借用渲染。
+/// 例外：`InputView` 经 `Mutex<TextArea>` 获取内部可变借用渲染。
 pub trait View {
   /// 在指定区域绘制自身当前状态。
   fn render(&self, frame: &mut Frame, area: Rect, state: &AppState);
@@ -135,21 +135,9 @@ impl RootLayout {
   }
 }
 
-/// 审批卡片正文：请求详情 + 键位提示（渲染与测试共用同一构造）。
+/// 审批卡片正文（委托纯函数 [`crate::event_reducer::approval_card`]）。
 fn approval_card(req: &ra_tools::approval::ApprovalRequest) -> String {
-  let mut text =
-    format!("⛔ 待审批 {}（request_id: {}）\n", req.tool, req.request_id);
-  if !req.reason.is_empty() {
-    text.push_str(&format!("原因：{}\n", req.reason));
-  }
-  text.push_str(&format!("参数：{}\n", req.args_display));
-  if let Some(suggestion) = &req.suggested_edit {
-    text.push_str(&format!("改参建议：{suggestion}\n"));
-  }
-  text.push_str(
-    "\n[y] 批准  [n] 拒绝  [s] 批准并生成本会话授权  [e] 改参批准\n（↑↓ / PgUp / PgDn 滚动；挂起期间回合等待；/stop 取消回合，超时 fail-closed）",
-  );
-  text
+  crate::event_reducer::approval_card(req)
 }
 
 impl Default for RootLayout {

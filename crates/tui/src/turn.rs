@@ -28,21 +28,6 @@ pub fn submit(
   true
 }
 
-/// `/stop`：请求取消在途回合（后续 `AgentEnd` 自然复位）。
-///
-/// 返回是否确有在途回合被请求取消。
-pub async fn request_stop(
-  app: &mut AppState,
-  session: &ra_cli::config::assemble::CliSession,
-) -> bool {
-  if let TurnState::Running { key, .. } = &app.turn {
-    let _ = session.harness.stop(key).await;
-    true
-  } else {
-    false
-  }
-}
-
 #[cfg(test)]
 mod tests {
   // （sessions 合并原 /new 后无本模块单测；命令解析见 ra-cli commands）
