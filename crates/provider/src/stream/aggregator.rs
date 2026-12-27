@@ -404,6 +404,10 @@ impl StreamAggregator {
         return;
       }
     }
+    // 参数 JSON 解析失败视为输出被长度上限截断的信号：
+    // 服务端可能仍返回 finish_reason=tool_calls 与 [DONE]，仅靠原始
+    // finish_reason 无法识别截断，需在此显式保留语义。
+    let mut arguments_truncated = false;
     for (_, state) in std::mem::take(&mut self.tools) {
       // 解构取所有权：content_index 需在 id / name 被移动后使用
       let ToolState {
@@ -412,10 +416,14 @@ impl StreamAggregator {
         name,
         arguments,
       } = state;
-      // 参数聚合结果非法 JSON 时按宽松解析兜底为空对象，不判错
+      // 参数聚合结果非法 JSON 时按宽松解析兜底为空对象，维持块纪律，
+      // 并标记截断以交由上层走截断失败回灌。
       let arguments = serde_json::from_str(&arguments).unwrap_or_else(|err| {
+        arguments_truncated = true;
         tracing::warn!(
           tool = %name,
+          args_len = arguments.len(),
+          raw_finish_reason = ?self.raw_finish_reason,
           error = %err,
           "tool call arguments is not valid json, fallback to empty object"
         );
@@ -452,6 +460,13 @@ impl StreamAggregator {
     if let Some(raw) = raw {
       self.output.raw_stop_reason = Some(raw);
     }
+    // 工具参数被截断时覆盖为 Length：阻断执行并让 agent_loop 回灌
+    // 缩短单次输出的引导，避免空参数反复触发 schema 校验失败。
+    let reason = if arguments_truncated {
+      StopReason::Length
+    } else {
+      reason
+    };
     // StopReason 不实现 Copy：落盘用克隆，原值留给 done 终结
     self.output.stop_reason = reason.clone();
     let message = self.output.clone();
@@ -629,6 +644,55 @@ mod tests {
         ));
       }
       other => panic!("expected Done event, got {other:?}"),
+    }
+  }
+
+  /// 场景：工具参数 JSON 在字符串中途被输出上限截断，但服务端仍返回
+  /// finish_reason=tool_calls 与 [DONE]。
+  ///
+  /// 预期：块纪律不破（ToolCallEnd 与 Done 均存在，arguments 兜底 {}），
+  /// 但最终停止原因为 Length，使上层按截断处理而非执行空参数工具。
+  #[tokio::test]
+  async fn finalize_marks_length_when_tool_arguments_json_truncated() {
+    let (producer, mut stream) = ProviderEventStreamProducer::build();
+    let mut producer = Some(producer);
+    let mut agg = test_aggregator();
+    if let Some(p) = producer.as_ref() {
+      p.push(ProviderEvent::Start {
+        partial: agg.snapshot(),
+      });
+    }
+
+    // 字符串未闭合：模拟输出在约 79k 字符处撞上限
+    agg.tool_delta(
+      producer.as_ref().expect("alive"),
+      0,
+      Some("call-truncated"),
+      Some("write"),
+      Some(r#"{"path": "/tmp/report.md", "content": "unterminated"#),
+    );
+    agg.mark_done_sentinel();
+    agg.set_finish_reason("tool_calls");
+    agg.finalize(&mut producer);
+
+    let events = collect_events(&mut stream).await;
+    assert!(
+      events
+        .iter()
+        .any(|e| matches!(e, ProviderEvent::ToolCallEnd { .. })),
+      "block discipline should keep ToolCallEnd event"
+    );
+    match events.last().expect("terminal event") {
+      ProviderEvent::Done { reason, message } => {
+        assert_eq!(*reason, StopReason::Length);
+        assert_eq!(message.stop_reason, StopReason::Length);
+        assert!(matches!(
+          message.content.first(),
+          Some(Content::ToolCall(call))
+          if call.name == "write" && call.arguments == serde_json::json!({})
+        ));
+      }
+      other => panic!("expected Done with Length, got {other:?}"),
     }
   }
 }

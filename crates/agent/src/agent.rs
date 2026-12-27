@@ -40,6 +40,8 @@ pub struct BaseAgent {
   reflection: bool,
   /// 本会话工具失败经验注入开关；由装配层从 `[session] tool_notes` 注入。
   tool_notes: bool,
+  /// 单次生成的最大输出 token 数；由装配层从默认模型声明注入。
+  max_output_tokens: Option<u64>,
   /// 审批通道；由装配层按交互形态注入，`None` = 非交互（Ask fail-closed）。
   approval: Option<Arc<dyn ra_tools::approval::ApprovalChannel>>,
 }
@@ -59,6 +61,7 @@ impl BaseAgent {
       planning: false,
       reflection: false,
       tool_notes: false,
+      max_output_tokens: None,
       approval: None,
     }
   }
@@ -110,6 +113,14 @@ impl BaseAgent {
   /// 由装配层从 `[session] tool_notes` 注入；未调用时默认关闭。
   pub fn with_tool_notes(mut self, tool_notes: bool) -> Self {
     self.tool_notes = tool_notes;
+    self
+  }
+
+  /// 注入单次生成的最大输出 token 数（builder 风格，消费并返回自身）。
+  ///
+  /// 由装配层从默认模型的 `max_tokens` 注入；`None` 时沿用提供方默认。
+  pub fn with_max_output_tokens(mut self, max_tokens: Option<u64>) -> Self {
+    self.max_output_tokens = max_tokens;
     self
   }
 
@@ -166,7 +177,8 @@ impl BaseAgent {
       .with_budget(self.budget.clone())
       .with_planning(!subagent && self.planning)
       .with_reflection(!subagent && self.reflection)
-      .with_tool_notes(!subagent && self.tool_notes);
+      .with_tool_notes(!subagent && self.tool_notes)
+      .with_max_output_tokens(self.max_output_tokens);
     if let Some(sink) = &self.checkpoint {
       config = config.with_checkpoint(sink.clone());
     }

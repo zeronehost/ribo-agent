@@ -251,6 +251,10 @@ pub struct ModelEntry {
   /// 模型上下文窗口（token）：状态行 ctx 占比分母与压缩阈值共用。
   #[serde(default = "default_context_window")]
   pub context_window: u32,
+  /// 单次生成的最大输出 token 数；缺省 `None` 表示沿用提供方默认。
+  /// 显式配置后会下发到请求体，并作为硬预算门禁的输出预留。
+  #[serde(default)]
+  pub max_tokens: Option<u64>,
 }
 
 /// `context_window` 缺省值（与装配历史基线一致）。
@@ -1037,6 +1041,7 @@ id = "m"
       models: vec![ModelEntry {
         id: "m".into(),
         context_window: 8192,
+        max_tokens: None,
       }],
       compat: None,
     };

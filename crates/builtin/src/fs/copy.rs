@@ -209,11 +209,11 @@ async fn create_backup(to: &Path, base: &Path) -> std::io::Result<Backup> {
       let _ = tokio::fs::remove_dir(&dir).await;
       return Err(e);
     }
-    return Ok(Backup {
+    Ok(Backup {
       dir,
       file,
       original_mode,
-    });
+    })
   }
   #[cfg(not(unix))]
   Ok(Backup { dir, file })

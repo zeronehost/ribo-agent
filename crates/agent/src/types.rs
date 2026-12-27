@@ -222,6 +222,9 @@ pub struct LoopConfig {
   /// 本会话工具失败经验注入开关。默认关闭；开启后记录脱敏的失败
   /// 摘要，由上下文装配器在请求末尾追加临时经验段（不进转录）。
   pub tool_notes: bool,
+  /// 单次生成的最大输出 token 数；`None` 表示沿用提供方默认。
+  /// 由装配层从默认模型声明注入，同时用于请求体下发与硬预算输出预留。
+  pub max_output_tokens: Option<u64>,
 }
 
 impl LoopConfig {
@@ -252,6 +255,7 @@ impl LoopConfig {
       // 反思与工具失败经验默认关闭：装配层按对应 `[session]` 字段注入
       reflection: false,
       tool_notes: false,
+      max_output_tokens: None,
     }
   }
 
@@ -311,6 +315,15 @@ impl LoopConfig {
   /// 笔记、上下文不追加经验段。
   pub fn with_tool_notes(mut self, tool_notes: bool) -> Self {
     self.tool_notes = tool_notes;
+    self
+  }
+
+  /// 注入单次生成的最大输出 token 数（builder 风格，消费并返回自身）。
+  ///
+  /// 由装配层从默认模型的 `max_tokens` 注入；`None` 时沿用提供方默认，
+  /// 行为与未引入本字段前完全一致。
+  pub fn with_max_output_tokens(mut self, max_tokens: Option<u64>) -> Self {
+    self.max_output_tokens = max_tokens;
     self
   }
 

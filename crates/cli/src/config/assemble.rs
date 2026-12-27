@@ -24,8 +24,8 @@ use ra_harness::{
   CompactionConfig, Compactor, ContextConfig, FileMemoryStore, Harness,
   HarnessContext, InstructionRoot, JsonlSessionStore, LlmExtractor,
   MemoryConfig, MemoryExtractor, MemoryStore, PersistentSessionProvider,
-  RuleExtractor, SkillRoot, SkillsLoader, SystemPromptBuilder,
-  load_instructions,
+  RuleExtractor, SkillDiagnosticCode, SkillRoot, SkillsLoader,
+  SystemPromptBuilder, load_instructions,
 };
 
 use crate::audit::{AuditKind, AuditLogger, AuditRecord};
@@ -318,10 +318,15 @@ fn checkpoint_policy_from(
 /// `ribo doctor` 与装配路径共用本函数，避免命令侧另写一份路径拼接
 /// 导致诊断结果与真实加载不一致。Global 域未启用时只有项目根。
 pub(crate) fn doctor_skill_roots(outcome: &LoadOutcome) -> Vec<SkillRoot> {
-  let mut roots = vec![SkillRoot::new(
-    outcome.harness.root.join(".ribo/skills"),
-    "project",
-  )];
+  // 扫描根绝对化：技能目录尚不存在时 canonicalize 会失败，回退到
+  // cwd 与 harness.root 的拼接，避免日志只留下 "./.ribo/skills" 相对路径。
+  let project_root = outcome.harness.root.canonicalize().unwrap_or_else(|_| {
+    std::env::current_dir()
+      .unwrap_or_else(|_| std::path::PathBuf::from("."))
+      .join(&outcome.harness.root)
+  });
+  let mut roots =
+    vec![SkillRoot::new(project_root.join(".ribo/skills"), "project")];
   if let Some(groot) = outcome
     .code_trust
     .as_ref()
@@ -411,6 +416,21 @@ fn model_of(
   )
   .with_context_window(context_window)
   .with_max_tokens(1024)
+}
+
+/// 读取默认模型声明的单次输出上限（`[[providers.models]].max_tokens`）。
+///
+/// 未显式配置时返回 `None`，请求体沿用提供方默认，硬预算门禁回退到
+/// `Model.max_tokens` 的内部基线。
+fn default_max_output_tokens(outcome: &LoadOutcome) -> Option<u64> {
+  let default = &outcome.provider.routing.default;
+  outcome
+    .provider
+    .providers
+    .iter()
+    .find(|entry| entry.provider_id == default.provider)
+    .and_then(|entry| entry.models.iter().find(|m| m.id == default.model))
+    .and_then(|m| m.max_tokens)
 }
 
 /// 装配期 compression 配置校验。
@@ -1855,7 +1875,23 @@ fn assemble_impl(
     .map(Path::to_path_buf);
   let (skills, diagnostics) = SkillsLoader::with_origins(skill_roots).load();
   for d in &diagnostics {
-    tracing::warn!(code = ?d.code, path = ?d.location, "skill diagnostic");
+    // 技能目录尚未创建属预期状态，降级为 debug；读取失败等真实异常仍告警，
+    // 并打印 message 以便区分 NotFound、权限与类型错误。
+    if d.code == SkillDiagnosticCode::RootMissing {
+      tracing::debug!(
+        code = ?d.code,
+        path = ?d.location,
+        message = %d.message,
+        "skill diagnostic"
+      );
+    } else {
+      tracing::warn!(
+        code = ?d.code,
+        path = ?d.location,
+        message = %d.message,
+        "skill diagnostic"
+      );
+    }
   }
   // 诊断格式化留给输出层：/skills 逐条单行展示
   let skill_diagnostics = diagnostics
@@ -2215,12 +2251,15 @@ fn assemble_impl(
     model_max_tokens = budget.model_max_tokens,
     "budget limits configured"
   );
+  let max_output_tokens = default_max_output_tokens(outcome);
+  tracing::info!(?max_output_tokens, "model output limit configured");
   let agent = BaseAgent::new(deps, provider.clone())
     .with_max_iterations(outcome.session.max_iterations)
     .with_budget(budget.clone())
     .with_planning(outcome.session.planning)
     .with_reflection(outcome.session.reflection)
     .with_tool_notes(outcome.session.tool_notes)
+    .with_max_output_tokens(max_output_tokens)
     .with_webhook_egress(webhook_egress);
   // 审批通道：交互形态（REPL / TUI）装配桥、serve 模式装配 HTTP 路由，
   // 两者互斥；其余非交互形态不注入——Ask 维持 fail-closed 拒绝。
@@ -3039,6 +3078,7 @@ mod compat_config_tests {
       models: vec![ModelEntry {
         id: "m".into(),
         context_window: 8192,
+        max_tokens: None,
       }],
       compat,
     }
@@ -3590,6 +3630,7 @@ mod validate_model_id_tests {
         models: vec![crate::config::schema::ModelEntry {
           id: "".to_string(), // 空串非法
           context_window: 8192,
+          max_tokens: None,
         }],
         compat: None,
       });

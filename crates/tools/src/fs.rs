@@ -20,6 +20,18 @@ use crate::{
   error::{cancelled, invalid_arguments, plugin_forbidden},
 };
 
+/// 越界拒绝主句：保留稳定子串以便既有调用方与测试匹配。
+const ESCAPE_ROOT: &str = "path escapes workspace root";
+/// 词法 `..` 向上越过根。
+const ESCAPE_TRAVERSAL: &str =
+  "path escapes workspace root (parent traversal beyond root)";
+/// 绝对路径不在工作区内（常见于上游参数被污染而截断）。
+const ESCAPE_OUTSIDE: &str =
+  "path escapes workspace root (absolute path outside workspace root)";
+/// 最近存在祖先的规范化结果落在工作区外（符号链接或目录联接逃逸）。
+const ESCAPE_CANONICAL: &str =
+  "path escapes workspace root (resolved ancestor outside workspace root)";
+
 /// 文件系统沙箱根：fs 工具族共用的路径解析基准。
 #[derive(Debug, Clone, Default)]
 pub struct FsRoot {
@@ -217,11 +229,11 @@ impl FsRoot {
     }
     let parent = candidate
       .parent()
-      .ok_or_else(|| invalid_arguments("fs", "path escapes workspace root"))?;
+      .ok_or_else(|| invalid_arguments("fs", ESCAPE_ROOT))?;
     let canonical_parent = self.resolve_canonical(parent)?;
     let name = candidate
       .file_name()
-      .ok_or_else(|| invalid_arguments("fs", "path escapes workspace root"))?;
+      .ok_or_else(|| invalid_arguments("fs", ESCAPE_ROOT))?;
     Ok(canonical_parent.join(name))
   }
 
@@ -293,7 +305,7 @@ impl FsRoot {
         Component::CurDir => {}
         Component::ParentDir => {
           if parts.pop().is_none() {
-            return Err(invalid_arguments("fs", "path escapes workspace root"));
+            return Err(invalid_arguments("fs", ESCAPE_TRAVERSAL));
           }
         }
         other => parts.push(other.as_os_str().to_os_string()),
@@ -301,7 +313,7 @@ impl FsRoot {
     }
     let result: PathBuf = parts.into_iter().collect();
     if !result.starts_with(&self.root) {
-      return Err(invalid_arguments("fs", "path escapes workspace root"));
+      return Err(invalid_arguments("fs", ESCAPE_OUTSIDE));
     }
     Ok(result)
   }
@@ -322,8 +334,8 @@ impl FsRoot {
   /// # Errors
   ///
   /// 祖先不存在、canonicalize 失败或祖先逃出沙箱时返回
-  /// `tool.invalid_arguments`，对外消息固定为 `"path escapes workspace root"`，
-  /// 保持零行为变化的承诺。
+  /// `tool.invalid_arguments`，消息以 `"path escapes workspace root"`
+  /// 为主句，并附带规范化越界原因以便区分符号链接逃逸与畸形绝对路径。
   fn resolve_canonical(&self, candidate: &Path) -> RiboResult<PathBuf> {
     let mut probe = candidate;
     // ① 向上找到最近的存在祖先（含符号链接本身）
@@ -331,19 +343,19 @@ impl FsRoot {
     while std::fs::symlink_metadata(probe).is_err() {
       let name = probe
         .file_name()
-        .ok_or_else(|| invalid_arguments("fs", "path escapes workspace root"))?
+        .ok_or_else(|| invalid_arguments("fs", ESCAPE_CANONICAL))?
         .to_os_string();
       tail.push(name);
-      probe = probe.parent().ok_or_else(|| {
-        invalid_arguments("fs", "path escapes workspace root")
-      })?;
+      probe = probe
+        .parent()
+        .ok_or_else(|| invalid_arguments("fs", ESCAPE_CANONICAL))?;
     }
 
     // ② canonicalize 祖先并判定归属（复用统一原语）
     let canonical = canonicalize(probe)
-      .map_err(|_| invalid_arguments("fs", "path escapes workspace root"))?;
+      .map_err(|_| invalid_arguments("fs", ESCAPE_CANONICAL))?;
     if !is_within(&self.root, &canonical) {
-      return Err(invalid_arguments("fs", "path escapes workspace root"));
+      return Err(invalid_arguments("fs", ESCAPE_CANONICAL));
     }
 
     // ③ 拼回缺失尾部（新建文件场景）
@@ -505,6 +517,26 @@ mod tests {
     let outside = std::env::temp_dir().join("ra-tools-outside-sandbox-target");
     let err = root.resolve(&outside.to_string_lossy()).unwrap_err();
     assert_eq!(err.code(), INVALID_ARGUMENTS);
+  }
+
+  /// 场景：越界绝对路径与词法 `..` 逃逸的错误原因可区分。
+  ///
+  /// 预期：两者都保留稳定主句，并各自附带越界原因，便于区分
+  /// 上游参数污染导致的截断绝对路径与真实路径遍历尝试。
+  #[test]
+  fn resolve_distinguishes_escape_reasons() {
+    let (_tmp, root) = fs_root("escape-reasons");
+    let outside = std::env::temp_dir().join("ra-tools-outside-sandbox-target");
+    let err = root.resolve(&outside.to_string_lossy()).unwrap_err();
+    assert!(err.to_string().contains(ESCAPE_OUTSIDE), "got: {err}");
+
+    // 相对 .. 归一化后落在根外，命中越界绝对路径分支
+    let err = root.resolve("../x").unwrap_err();
+    assert!(err.to_string().contains(ESCAPE_OUTSIDE), "got: {err}");
+
+    // 绝对路径从根组件起向上越过，命中词法遍历分支
+    let err = root.resolve("/../../x").unwrap_err();
+    assert!(err.to_string().contains(ESCAPE_TRAVERSAL), "got: {err}");
   }
 
   /// 场景：主沙箱内 `.ribo/` 内部子树（trusted_keys.json、

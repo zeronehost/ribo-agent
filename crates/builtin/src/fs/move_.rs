@@ -73,7 +73,8 @@ impl AgentTool for MoveTool {
       invalid_arguments("move", "field 'destination' must be a string")
     })?;
     let overwrite = args["overwrite"].as_bool().unwrap_or(false);
-    let from = self.root.resolve_for_write(source, "move")?;
+    // 源路径不跟随末段符号链接：move 移动的是链接自身
+    let from = self.root.resolve_source_no_follow(source, "move")?;
     let to = self.root.resolve_for_write(destination, "move")?;
     // 根保护：源与目标都不能是工作区根 / 挂载根
     if self.root.is_root_target(&from) || self.root.is_root_target(&to) {

@@ -30,6 +30,7 @@ api_key = "$OPENAI_API_KEY"
 id = "your-model-name"
 context_window = 131072       # 可选，默认 8192；按模型供应商文档填写
                                 # 用途：状态行 ctx 占比分母 + 压缩触发预算
+# max_tokens = 16384          # 可选，单次生成输出上限；缺省沿用提供方默认
 
 [[providers]]
 provider_id = "anthropic-backup"
@@ -213,6 +214,7 @@ api_key = "$OPENAI_API_KEY"      # 留空时从 auth.toml 补充（Global 来源
 [[providers.models]]
 id             = "your-model-name"
 context_window = 131072        # 可选，默认 8192；ctx 占比与压缩预算共用
+# max_tokens    = 16384        # 可选，单次生成输出上限
 
 [retry]
 max_retries = 3

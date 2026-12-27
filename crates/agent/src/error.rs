@@ -26,6 +26,8 @@ pub const MODEL_NOT_FOUND: &str = "agent.model_not_found";
 
 /// 超过最大迭代轮数。
 pub const MAX_ITERATIONS: &str = "agent.max_iterations";
+/// 连续多轮输出被截断导致工具参数无效，循环收敛终止。
+pub const REPEATED_TRUNCATION: &str = "agent.repeated_truncation";
 /// 预算超限：轮首检查会话 / 模型 / 费用累计触限。
 pub const BUDGET_EXCEEDED: &str = "agent.budget_exceeded";
 /// 请求被取消。
@@ -122,6 +124,19 @@ pub fn max_iterations(turns: usize, limit: usize) -> RiboError {
   .with_severity(Severity::Debug)
   .with_context("turns", turns.to_string())
   .with_context("limit", limit.to_string())
+}
+
+/// 构造「连续截断收敛」错误（Debug：循环保护触发，已产出消息保留在转录）。
+///
+/// `count` 为连续被截断的轮次，仅记录数值，不携带模型输出正文。
+pub fn repeated_truncation(count: usize) -> RiboError {
+  RiboError::new(
+    DOMAIN,
+    REPEATED_TRUNCATION,
+    format!("repeated truncated tool calls: {count} consecutive turns"),
+  )
+  .with_severity(Severity::Debug)
+  .with_context("consecutive_truncated_turns", count.to_string())
 }
 
 /// 构造「预算超限」错误（Debug：循环保护触发，已产出消息保留在转录）。
@@ -279,6 +294,27 @@ mod tests {
     let context = err.context().expect("应携带 context");
     assert_eq!(context.get("turns").map(String::as_str), Some("3"));
     assert_eq!(context.get("limit").map(String::as_str), Some("2"));
+  }
+
+  // 场景：repeated_truncation 构造——连续多轮输出截断收敛。
+  // 预期：严重程度 Debug，context 只携带连续轮次数值。
+  #[test]
+  fn repeated_truncation_sets_code_severity_and_context() {
+    let err = repeated_truncation(3);
+
+    assert_eq!(err.code(), REPEATED_TRUNCATION);
+    assert_eq!(err.severity(), &Severity::Debug);
+    assert_eq!(
+      err.message(),
+      "repeated truncated tool calls: 3 consecutive turns"
+    );
+    let context = err.context().expect("应携带 context");
+    assert_eq!(
+      context
+        .get("consecutive_truncated_turns")
+        .map(String::as_str),
+      Some("3")
+    );
   }
 
   // 场景：budget_exceeded 构造——预算熔断。

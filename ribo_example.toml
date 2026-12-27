@@ -36,6 +36,8 @@ api_key = "$OPENAI_API_KEY"
 id = "your-model-name"
 context_window = 131072       # 可选，默认 8192；按模型供应商文档填写
                                 # 用途：状态行 ctx 占比分母 + 压缩触发预算
+# max_tokens = 16384          # 可选，单次生成输出上限；缺省沿用提供方默认
+                                # 用途：请求体下发 + 硬预算门禁输出预留
 
 [[providers]]
 provider_id = "anthropic-backup"
@@ -111,6 +113,8 @@ tool_notes = false             # 默认 false，本会话工具失败经验注�
 
 # ── budget 层（按会话累计用量限额，触限下一轮开始前熔断）──────
 # 账本为内存态：同一会话跨回合累计，进程重启后清零。
+# 口径是累计消费量（含每轮重复上报的 cacheRead），不是单次请求上下文占用；
+# 上下文压缩按 [compression] 的窗口估算独立触发，两者互不影响。
 # 三个限额均为 0 = 不限；负值或费用限额填 nan 会在装配期报错 config.invalid_budget。
 # [budget]
 # session_max_tokens = 0       # 默认 0 = 不限额；会话累计 token 上限，

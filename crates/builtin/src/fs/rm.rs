@@ -67,7 +67,8 @@ impl AgentTool for RmTool {
       invalid_arguments("rm", "field 'path' must be a string")
     })?;
     let recursive = args["recursive"].as_bool().unwrap_or(false);
-    let path = self.root.resolve_for_write(raw, "rm")?;
+    // 源路径不跟随末段符号链接：rm 操作的是链接自身
+    let path = self.root.resolve_source_no_follow(raw, "rm")?;
     // 根保护：工作区根与具名挂载根都不可删除（防 `rm "."` 抹掉整个沙箱）
     if self.root.is_root_target(&path) {
       return Err(invalid_arguments(
@@ -76,7 +77,7 @@ impl AgentTool for RmTool {
       ));
     }
     check_cancel(ctx, "rm")?;
-    // symlink_metadata：符号链接自身即目标，不跟随（resolve 已做逃逸校验）
+    // symlink_metadata：符号链接自身即目标，不跟随（解析阶段已按同样语义处理）
     let meta = tokio::fs::symlink_metadata(&path).await.map_err(|e| {
       let reason = if e.kind() == std::io::ErrorKind::NotFound {
         format!("path not found: {raw}")

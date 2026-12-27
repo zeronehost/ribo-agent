@@ -18,6 +18,7 @@
 
 ### 新增（Added）
 
+- **模型输出上限显性化与连续截断收敛**：`[[providers.models]]` 新增可选 `max_tokens`，经 `LoopConfig` / `BaseAgent` 注入 `StreamOptions.max_tokens` 下发到请求体（字段名受 `compat.max_tokens_field` 控制），并作为发送前硬预算门禁的输出预留；缺省沿用提供方默认，原有请求行为不变。聚合器在工具参数 JSON 被输出上限截断时保留 `StopReason::Length` 而非静默兜底空对象，循环回灌「分块写入」引导并在连续三轮截断后以 `agent.repeated_truncation` 收敛，避免空参数反复触发 schema 校验失败、空耗输出额度。同步更新 `docs/src/configuration.md` 与 `docs/src/appendix.md`。
 - **失败请求体落盘排障开关**：`ra-provider` 的 HTTP 建流骨架支持环境变量 `RIBO_DUMP_FAILED_REQUEST_DIR`，默认关闭；设置后仅在提供方返回非 2xx 时把该次请求的原始 body 写到指定目录（文件名含时间戳、进程号、状态码与模型名），日志只记路径。请求头（含鉴权密钥）与成功请求不落盘，落盘失败只记告警、不改变原有建流错误语义。同步更新 `docs/src/cli.md`。
 - **TUI 事件批次统计刷新契约测试**：`process_event_batch` 从 `run` 主循环事件分支抽取为可测方法（行为不变：批内已排队事件一次应用、统计每批只读回一次）。新增两个契约测试：事件写入统计后下一批刷新可见——真实 mock 回合结束后侧栏三态与 harness 读数一致、冷启动零值不再残留；一个批次含回合全程多类事件——气泡齐全、`AgentEnd` 复位 Idle、统计单次刷新即为最新请求视图。`ra-tui` 新增 `ra-provider` dev-dependency（`MockStep` 脚本驱动真实请求路径）。
 - **`NativePluginContext` 与 `ra-builtin-plugins`**：`ra-sdk` 新增带 `#[non_exhaustive]` 与私有字段的 `NativePluginContext`（`Option<Arc<FsRoot>>` / `Option<Arc<SkillIndex>>`，`pub fn new` 与两个 `Option<&Arc<...>>` getter），并重导出 `FsRoot` / `SkillIndex`；上下文只由 `ra-cli` 构造并注入三个内置插件，`NativePlugin::register` 不接收上下文，外部插件拿不到宿主受控能力实例。新 crate `ra-builtin-plugins` 提供 `BuiltinCorePlugin` / `BuiltinFsPlugin` / `BuiltinSkillsPlugin` 及其单测（含 `None` 上下文的 panic 语义与 Arc 共享断言）。
@@ -26,7 +27,10 @@
 
 ### 修复（Fixed）
 
+- **工具参数校验与运行诊断修复**：JSON Schema 校验在根节点不再输出多余冒号；`ToolManager` 在校验前拦截混入 `<tool_call>` / `<arg_key>` / `<arg_value>` 模板标记的上游污染参数，避免被误报为沙箱越界；`FsRoot` 越界错误细分出词法 `..` 逃逸、越界绝对路径与规范化祖先越界原因，保留稳定主句以便兼容既有匹配；`SkillsLoader` 区分扫描根不存在（`RootMissing`）与读取失败（`ListFailed`），装配日志按级别分诊并打印原因、扫描根绝对化；回合结束日志标明 `tokens_processed` 为逐轮累计口径，避免与压缩窗口占用混淆。
 - **修复 Linux 下 `copy` 备份目录创建编译失败**：`create_backup` 的 `#[cfg(unix)]` 分支调用 `std::fs::DirBuilder::mode(0o700)` 时误导入 `PermissionsExt`、漏掉提供该方法的 `DirBuilderExt`，导致 Linux CI 报 `E0599`，而 Windows 本地因不编译该分支未暴露；现改为导入 `DirBuilderExt`。Unix 创建时即带 0700 权限与备份文件 0600 收紧语义均不变。
+- **`rm` 与 `move` 的源路径不再跟随符号链接**：两者此前用写入类解析，末段 `canonicalize` 会把符号链接解到目标，删除 / 移动实际作用在目标文件上，链接本身残留为断链。现改用 `FsRoot::resolve_source_no_follow` 解析源路径，与 `copy` 的处理一致：操作对象是链接自身，目标文件与其内容不受影响。只读域拒绝、词法越界与父目录物理归属校验均不变。
+- **REPL 集成测试在 CPU 争抢下误报「回合未收敛」**：`wait_until` 原以固定 10_000 次协程让出为预算，而协程让出不消耗真实时间，高负载时预算在毫秒级内空转完，`tokio::fs` 的阻塞池线程尚未拿到时间片，三个依赖 REPL 收敛的用例会一起超时。现改为真实时间预算（10 秒）并在每轮额外让出一次 OS 线程；轮询方式保持不变，暂停的虚拟时钟仍不会被推进，断言语义不变。
 
 ## \[0.0.16] — 2026-12-23
 

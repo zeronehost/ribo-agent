@@ -38,8 +38,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
   error::{
-    budget_exceeded, context_build_error, max_iterations, session_busy,
-    tool_exec_error,
+    budget_exceeded, context_build_error, max_iterations, repeated_truncation,
+    session_busy, tool_exec_error,
   },
   events::AgentEvent,
   reflection::{
@@ -59,6 +59,8 @@ struct FinalizedToolCall {
   index: usize,
   tool_call_id: String,
   tool_name: String,
+  /// 源参数是否为空对象：空参数 + 入参错误通常意味着输出被上限截断。
+  arguments_was_empty: bool,
   result: RiboResult<ToolExecutionResult>,
 }
 
@@ -81,7 +83,8 @@ struct ExecutedToolBatch {
 /// - 会话忙（重入拒绝，CAS / `try_lock` 双检查）：`agent.session_busy`；
 /// - 空 input 且转录不可续跑：`agent.context_build_error`；
 /// - 上下文构建失败：透传 `agent.context_build_error`；
-/// - 超过 `max_iterations`：`agent.max_iterations`。
+/// - 超过 `max_iterations`：`agent.max_iterations`；
+/// - 连续多轮输出截断导致工具参数无效：`agent.repeated_truncation`。
 ///
 /// 失败路径同样会把已产出消息写回转录（消息不丢失），并复位会话
 /// 运行状态。
@@ -298,6 +301,8 @@ async fn run_loop(
   let mut consecutive_failed_batches: usize = 0;
   let mut had_failed_batch_in_turn = false;
   let mut reflections: usize = 0;
+  // 连续截断轮次：输出上限截断反复发生时收敛终止，避免空参数无限重试
+  let mut consecutive_truncated_turns: usize = 0;
 
   // 逐轮落盘统计：自上次落盘以来的
   // 轮次与未落盘差量字节（含 JSON 序列化开销的近似）。轮首触发后清零。
@@ -675,6 +680,37 @@ async fn run_loop(
       );
       let truncated =
         assistant.stop_reason == StopReason::Length && !calls.is_empty();
+      if truncated {
+        consecutive_truncated_turns += 1;
+      } else {
+        consecutive_truncated_turns = 0;
+      }
+      // 连续截断收敛：三轮均因输出上限导致工具参数不完整时终止本回合，
+      // 已产出消息保留在转录供用户缩小任务后继续。
+      const MAX_CONSECUTIVE_TRUNCATED_TURNS: usize = 3;
+      if consecutive_truncated_turns >= MAX_CONSECUTIVE_TRUNCATED_TURNS {
+        tracing::warn!(
+          session_key = %session_key,
+          run_id = %config.attribution.run_id,
+          turn = turns,
+          count = consecutive_truncated_turns,
+          "repeated truncated tool calls, stopping run"
+        );
+        enter_and_emit(&mut tracker, TurnPhase::FinalizingTurn, turns, emitter);
+        emitter
+          .emit(AgentEvent::AgentEnd {
+            messages: new_messages.clone(),
+            outcome: LoopOutcome::Failed,
+          })
+          .await;
+        log_turn_finish(
+          &tracker.finish(),
+          session_key,
+          &config.attribution.run_id,
+          None,
+        );
+        return Err(repeated_truncation(consecutive_truncated_turns));
+      }
       enter_and_emit(&mut tracker, TurnPhase::ExecutingTools, turns, emitter);
       let batch =
         execute_tool_batch(deps, &calls, truncated, config, emitter).await;
@@ -899,6 +935,7 @@ fn log_turn_finish(
       llm_ms = metrics.llm_response_time.as_millis(),
       tool_ms = metrics.tool_execution_time.as_millis(),
       tokens_processed = metrics.tokens_processed,
+      tokens_processed_scope = "cumulative_llm_total_tokens",
       tool_calls_total = totals.tool_calls_total,
       tool_calls_completed = totals.tool_calls_completed,
       tool_calls_failed = totals.tool_calls_failed,
@@ -914,6 +951,7 @@ fn log_turn_finish(
       llm_ms = metrics.llm_response_time.as_millis(),
       tool_ms = metrics.tool_execution_time.as_millis(),
       tokens_processed = metrics.tokens_processed,
+      tokens_processed_scope = "cumulative_llm_total_tokens",
       tool_calls_total = totals.tool_calls_total,
       tool_calls_completed = totals.tool_calls_completed,
       tool_calls_failed = totals.tool_calls_failed,
@@ -968,6 +1006,7 @@ async fn stream_assistant_response(
   let options = StreamOptions {
     cancel: Some(CancelToken::from_token(stream_token)),
     min_context_window,
+    max_tokens: config.max_output_tokens,
     ..Default::default()
   };
 
@@ -1152,6 +1191,7 @@ async fn execute_tool_batch(
             index: index + offset,
             tool_call_id: remaining.id.clone(),
             tool_name: remaining.name.clone(),
+            arguments_was_empty: remaining.arguments == serde_json::json!({}),
             result: Err(ra_tools::error::denied(
               remaining.name.as_str(),
               &halt_reason,
@@ -1200,6 +1240,7 @@ async fn execute_tool_batch(
       let halt = Arc::clone(&halt_batch);
       let tool_call_id = call.id.clone();
       let tool_name = call.name.clone();
+      let arguments_was_empty = call.arguments == serde_json::json!({});
       join_set.spawn(async move {
         let inner = tokio::spawn(execute_one_tool_inner(
           tools, call, index, signal, identity, halt,
@@ -1216,6 +1257,7 @@ async fn execute_tool_batch(
           index,
           tool_call_id,
           tool_name,
+          arguments_was_empty,
           result,
         }
       });
@@ -1276,7 +1318,7 @@ async fn emit_tool_end(
     Err(err) => (
       Arc::new(ToolExecutionResult {
         content: vec![ToolOutput::Text(TextContent {
-          content: user_facing_tool_error_text(err),
+          content: user_facing_tool_error_text(err, item.arguments_was_empty),
           signature: None,
         })],
         ..ToolExecutionResult::default()
@@ -1349,6 +1391,7 @@ async fn execute_one_tool_inner(
     index,
     tool_call_id: call.id.clone(),
     tool_name: call.name.clone(),
+    arguments_was_empty: call.arguments == serde_json::json!({}),
     result,
   }
 }
@@ -1359,8 +1402,8 @@ async fn fail_tool_calls_from_truncation(
   calls: &[ToolCall],
   emitter: &Arc<dyn AgentEmitter>,
 ) -> Vec<ToolResultMessage> {
-  const REASON: &str =
-    "assistant response truncated before tool arguments completed";
+  const REASON: &str = "assistant response truncated before tool arguments completed; \
+    reduce the size of a single tool call and split large content into smaller chunks";
   let mut messages = Vec::with_capacity(calls.len());
   for call in calls {
     emitter
@@ -1413,7 +1456,12 @@ fn fold_tool_result(item: &FinalizedToolCall) -> ToolResultMessage {
       usage: result.usage.clone(),
       added_tool_names: Vec::new(),
     },
-    Err(err) => fold_tool_error(&item.tool_call_id, &item.tool_name, err),
+    Err(err) => fold_tool_error(
+      &item.tool_call_id,
+      &item.tool_name,
+      err,
+      item.arguments_was_empty,
+    ),
   }
 }
 
@@ -1426,6 +1474,7 @@ fn fold_tool_error(
   tool_call_id: &str,
   tool_name: &str,
   err: &RiboError,
+  arguments_was_empty: bool,
 ) -> ToolResultMessage {
   ToolResultMessage {
     visibility: None,
@@ -1434,7 +1483,7 @@ fn fold_tool_error(
     is_error: true,
     timestamp: now_ms(),
     content: vec![Content::Text(TextContent {
-      content: user_facing_tool_error_text(err),
+      content: user_facing_tool_error_text(err, arguments_was_empty),
       signature: None,
     })],
     details: None,
@@ -1446,13 +1495,25 @@ fn fold_tool_error(
 /// 用户侧可见的工具错误文案（事件与回灌消息共用）。
 ///
 /// `tool.rate_limited`（熔断拒绝）映射为「工具不可用」语义提示并
-/// 终结循环（由 `execute_tool_batch` 的折叠分支完成终结）；其余错误
-/// 透传原始 message（模型需要错误细节来自我修正）。原始错误全文
-/// 仍经 `tracing` 记录，不丢失可观测性。
-fn user_facing_tool_error_text(err: &RiboError) -> String {
+/// 终结循环（由 `execute_tool_batch` 的折叠分支完成终结）；空参数 +
+/// `tool.invalid_arguments` 附加「输出被上限截断，请分块写入」引导，
+/// 避免模型反复生成超长参数；其余错误透传原始 message（模型需要错误
+/// 细节来自我修正）。原始错误全文仍经 `tracing` 记录，不丢失可观测性。
+fn user_facing_tool_error_text(
+  err: &RiboError,
+  arguments_was_empty: bool,
+) -> String {
   if err.code() == ra_tools::error::RATE_LIMITED {
     "该工具当前不可用：连续失败已触发保护熔断，请稍后再试，或改用其它方式完成请求。"
       .to_string()
+  } else if err.code() == ra_tools::error::INVALID_ARGUMENTS
+    && arguments_was_empty
+  {
+    format!(
+      "{}; assistant output may have been truncated before tool arguments completed, \
+       reduce the size of a single tool call and split large content into smaller chunks",
+      err.message()
+    )
   } else {
     err.message().to_string()
   }
@@ -1475,7 +1536,8 @@ mod tests {
     adapter::ToolManagerAdapter,
     emit::CollectorEmitter,
     error::{
-      BUDGET_EXCEEDED, CONTEXT_BUILD_ERROR, MAX_ITERATIONS, SESSION_BUSY,
+      BUDGET_EXCEEDED, CONTEXT_BUILD_ERROR, MAX_ITERATIONS,
+      REPEATED_TRUNCATION, SESSION_BUSY,
     },
     test_support::*,
     traits::{
@@ -3983,6 +4045,60 @@ mod tests {
       stats.current_tokens,
       ra_core::message::estimate_context_tokens(before_last_request),
       "current_tokens 应等于最后请求的估算占用"
+    );
+  }
+
+  // 场景：连续三轮输出被上限截断且带工具调用。
+  // 预期：第三轮前返回 agent.repeated_truncation，工具不执行，
+  // 并补发 agent_end 终态事件；已产出消息保留在转录。
+  #[tokio::test]
+  async fn repeated_truncation_stops_loop() {
+    let call = tool_call("c1", "echo", serde_json::json!({}));
+    let run = test_run(
+      vec![
+        complete_step(
+          StopReason::Length,
+          truncated_assistant_with_tool_calls(vec![call.clone()]),
+        ),
+        complete_step(
+          StopReason::Length,
+          truncated_assistant_with_tool_calls(vec![call.clone()]),
+        ),
+        complete_step(
+          StopReason::Length,
+          truncated_assistant_with_tool_calls(vec![call]),
+        ),
+      ],
+      ToolBehavior::Ok,
+    );
+
+    let err = drive(&run, input()).await.expect_err("应收敛终止");
+
+    assert_eq!(err.code(), REPEATED_TRUNCATION);
+    assert_eq!(run.provider.record().len(), 3);
+    assert!(run.tools.calls().is_empty(), "截断工具调用不应执行");
+    let events = run.collector.snapshot();
+    assert!(events.last().expect("至少一个事件").is_terminal());
+  }
+
+  // 场景：空参数 + 入参校验错误（provider 未识别截断时的兜底引导）。
+  // 预期：错误文本追加分块写入提示；非空参数与熔断错误保持原语义。
+  #[test]
+  fn empty_arguments_invalid_error_hints_chunking() {
+    let err = ra_tools::error::invalid_arguments(
+      "write",
+      "\"path\" is a required property",
+    );
+    let text = user_facing_tool_error_text(&err, true);
+    assert!(text.contains("split large content into smaller chunks"));
+
+    let text = user_facing_tool_error_text(&err, false);
+    assert!(!text.contains("split large content into smaller chunks"));
+
+    let limited = ra_tools::error::rate_limited("write");
+    assert!(
+      user_facing_tool_error_text(&limited, true)
+        .contains("连续失败已触发保护熔断")
     );
   }
 }
