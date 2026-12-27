@@ -105,7 +105,8 @@ pub fn RiboApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     EventPriority::High,
     move |event| {
       if let Some(input) = to_app_input(event) {
-        tracing::info!("global key handler fired");
+        // 每次按键都会命中：保持 debug，避免 info 级别刷屏
+        tracing::debug!("global key handler fired");
         let _ = input_tx.send(input);
         EventResult::Consumed
       } else {
@@ -211,7 +212,8 @@ async fn run_event_loop(payload: RuntimePayload, state: State<AppState>) {
             break; // 输入通道关闭（终端退出）
           }
           Some(AppInput::Key(key)) => {
-            tracing::info!(?key, "app key received");
+            // 每次按键都会命中：保持 debug，避免 info 级别刷屏
+            tracing::debug!(?key, "app key received");
             // 同步分支短守卫处理；异步命令（/sessions /stop）在无锁窗口
             // 执行 IO——持守卫跨 await 会堵死渲染循环的同步锁（Real 模式
             // 输入冻结事故根因，2026-12-27 复盘）

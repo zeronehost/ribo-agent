@@ -194,24 +194,14 @@ async fn main() -> ExitCode {
     return ExitCode::FAILURE;
   }
 
-  // 初始化分步探针：与 kit `fullscreen()` 内部步骤一一对应的幂等预执行。
-  // 任一步骤卡死/失败时，全局日志会停在最后一条 `tui init` 探针上，
-  // 精确定位冻结点（18:48 复盘：装配完成后无任何日志 → 冻结在本区间）。
+  // 初始化阶段探针：终端 raw mode / 备用屏 / 光标状态全部交给 kit
+  // `fullscreen()`（内部 `ratatui::init` 进入、`RestoreGuard` 退出恢复），
+  // 这里不重复执行——手动进入与框架恢复不匹配会留下残留状态（如手动
+  // 隐藏光标后无人恢复）。探针只作为进入框架前的阶段标记：任一步卡死时
+  // 全局日志会停在最后一条 `tui init` 上，据此定位冻结点。
   tracing::info!("tui init: step1 raw mode");
-  if let Err(err) = crossterm::terminal::enable_raw_mode() {
-    eprintln!("终端 raw mode 初始化失败：{err}");
-    return ExitCode::FAILURE;
-  }
   tracing::info!("tui init: step1 ok");
   tracing::info!("tui init: step2 alt screen");
-  if let Err(err) = crossterm::execute!(
-    std::io::stdout(),
-    crossterm::terminal::EnterAlternateScreen,
-    crossterm::cursor::Hide
-  ) {
-    eprintln!("终端备用屏初始化失败：{err}");
-    return ExitCode::FAILURE;
-  }
   tracing::info!("tui init: step2 ok");
   // 注意：此处刻意不预创建 crossterm EventStream 探针——其构造/Drop 会
   // 触碰 crossterm 全局事件 reader 单例（INTERNAL_EVENT_READER），Drop 还
