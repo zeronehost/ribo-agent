@@ -436,10 +436,10 @@ pub struct SessionSchema {
   /// 逐轮落盘的轮次阈值；0 表示禁用该维度。
   /// 默认与 `CheckpointPolicy::DEFAULT_MAX_TURNS` 对齐（每轮落盘）。
   pub checkpoint_max_turns: usize,
-  /// 回合前的显式规划开关；默认 `false`。
-  /// 开启后每个回合先按固定 schema 产出结构化计划再进工具循环，
-  /// 规划失败或预算剩余不足时自动降级为直接循环，会话不中断。
-  /// 注意：开启后每个回合多一次 LLM 调用，适合多步骤长任务。
+  /// 按需规划开关；默认 `false`。
+  /// 开启后向模型注册 `plan` 工具（`goal` + 非空 `steps`），由模型按任务
+  /// 自行决定是否规划；不再每回合强制多一次 LLM 调用。同时启用 A1 进度注入，
+  /// 与 `reflection` 同开时启用 A2 失败重规划。
   pub planning: bool,
   /// 失败触发的反思阶段开关；默认 `false`。
   /// 连续 3 个失败工具批次或剩余轮数不足 10 且本回合已有失败批次时，
@@ -465,12 +465,42 @@ impl Default for SessionSchema {
   }
 }
 
+/// 内置原生插件 id：`builtin.core`。
+pub const BUILTIN_PLUGIN_CORE: &str = "builtin.core";
+/// 内置原生插件 id：`builtin.fs`。
+pub const BUILTIN_PLUGIN_FS: &str = "builtin.fs";
+/// 内置原生插件 id：`builtin.skills`。
+pub const BUILTIN_PLUGIN_SKILLS: &str = "builtin.skills";
+
+/// 预置命名工具集 profile：名称 → 原生插件 id 列表。
+pub const PLUGIN_PROFILES: &[(&str, &[&str])] = &[(
+  "coding",
+  &[
+    BUILTIN_PLUGIN_CORE,
+    BUILTIN_PLUGIN_FS,
+    BUILTIN_PLUGIN_SKILLS,
+  ],
+)];
+
+/// 按名称查找预置 profile 的插件 id 列表。
+pub fn plugin_profile_ids(name: &str) -> Option<&'static [&'static str]> {
+  PLUGIN_PROFILES
+    .iter()
+    .find(|(profile, _)| *profile == name)
+    .map(|(_, ids)| *ids)
+}
+
 /// tools 层。
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct ToolsSchema {
   /// 是否注册内置原生插件（`builtin.core` / `builtin.fs` / `builtin.skills`）。
   pub builtin_enabled: bool,
+  /// 按插件 id 启停全部原生插件（内置三插件 + 外部原生插件）。
+  /// 缺省为全部注册；空列表表示不注册任何原生插件；与 `profile` 同配时本项优先。
+  pub enabled_plugins: Option<Vec<String>>,
+  /// 命名工具集 profile，展开为一组插件 id；与 `enabled_plugins` 二选一。
+  pub profile: Option<String>,
   /// 工具输出进入模型上下文前的统一截断配置（`[tools.output]`）。
   pub output: ToolOutputLimitsSchema,
 }
@@ -526,6 +556,8 @@ impl Default for ToolsSchema {
   fn default() -> Self {
     Self {
       builtin_enabled: true,
+      enabled_plugins: None,
+      profile: None,
       output: ToolOutputLimitsSchema::default(),
     }
   }
@@ -1204,5 +1236,79 @@ tool_notes = false
     )
     .expect("session reasoning flags are valid");
     assert!(explicit.planning && explicit.reflection && !explicit.tool_notes);
+  }
+
+  /// 场景：`[tools]` 的 enabled_plugins / profile 七种输入解析与 profile 展开。
+  /// 预期：缺省均为 None，空数组与缺省区分，两者同配原样保留由装配层裁决。
+  #[test]
+  fn tools_plugin_selection_inputs_are_loaded() {
+    use super::{
+      BUILTIN_PLUGIN_CORE, BUILTIN_PLUGIN_FS, BUILTIN_PLUGIN_SKILLS,
+      plugin_profile_ids,
+    };
+
+    let default = ToolsSchema::default();
+    assert!(default.enabled_plugins.is_none());
+    assert!(default.profile.is_none());
+
+    let builtins: ToolsSchema = toml::from_str(
+      r#"enabled_plugins = ["builtin.core", "builtin.fs", "builtin.skills"]"#,
+    )
+    .expect("builtin id list");
+    assert_eq!(
+      builtins.enabled_plugins.as_deref(),
+      Some(
+        &[
+          BUILTIN_PLUGIN_CORE.to_string(),
+          BUILTIN_PLUGIN_FS.to_string(),
+          BUILTIN_PLUGIN_SKILLS.to_string()
+        ][..]
+      )
+    );
+
+    let external: ToolsSchema = toml::from_str(
+      r#"enabled_plugins = ["builtin.core", "my.native.plugin"]"#,
+    )
+    .expect("external plugin id");
+    assert_eq!(external.enabled_plugins.as_ref().map(Vec::len), Some(2));
+
+    let unknown_id: ToolsSchema =
+      toml::from_str(r#"enabled_plugins = ["no.such.plugin"]"#)
+        .expect("unknown id parsed in schema");
+    assert_eq!(
+      unknown_id.enabled_plugins.as_deref(),
+      Some(&["no.such.plugin".to_string()][..])
+    );
+
+    let unknown_profile: ToolsSchema =
+      toml::from_str(r#"profile = "not-a-profile""#)
+        .expect("unknown profile parsed in schema");
+    assert_eq!(unknown_profile.profile.as_deref(), Some("not-a-profile"));
+
+    let empty: ToolsSchema =
+      toml::from_str("enabled_plugins = []").expect("empty allowlist");
+    assert!(empty.enabled_plugins.as_ref().is_some_and(Vec::is_empty));
+
+    let both: ToolsSchema = toml::from_str(
+      r#"
+enabled_plugins = ["builtin.core"]
+profile = "coding"
+"#,
+    )
+    .expect("both configured");
+    assert_eq!(both.enabled_plugins.as_ref().map(Vec::len), Some(1));
+    assert_eq!(both.profile.as_deref(), Some("coding"));
+
+    assert_eq!(
+      plugin_profile_ids("coding"),
+      Some(
+        &[
+          BUILTIN_PLUGIN_CORE,
+          BUILTIN_PLUGIN_FS,
+          BUILTIN_PLUGIN_SKILLS
+        ][..]
+      )
+    );
+    assert_eq!(plugin_profile_ids("unknown"), None);
   }
 }

@@ -647,7 +647,25 @@ URL 装配期校验：只接受 `http` / `https`；scheme 缺失、主机名空�
 - 类型：`bool`
 - 默认值：`true`
 
-是否注册内置工具（fs / calculator / current_time 等；`echo` 仅开发构建注册），见[内置工具与文件系统沙箱](./tools.md)。
+是否注册内置原生插件（`builtin.core` / `builtin.fs` / `builtin.skills`）提供的工具（calculator、current_time、文件系统 10 件套与 `skill_read`；`echo` 仅开发构建注册），见[内置工具与文件系统沙箱](./tools.md)。
+
+### tools.enabled_plugins
+
+- 类型：`string[]`（可选）
+- 默认值：不配置（全部候选原生插件注册）
+
+按原生插件 id 启停工具。作用域是全部原生插件：内置三个插件与外部通过宿主 API 注册的原生插件一视同仁；wasm 插件不在此配置范围内。`[]`（空数组）表示不注册任何原生插件，与不配置（`None`）含义不同。`builtin_enabled = false` 时内置插件根本不进候选，写在 `enabled_plugins` 里的内置 id 不会触发额外告警；外部插件仍按白名单过滤。未知插件 id 只记告警、不拒绝启动。与 `profile` 同时配置时以 `enabled_plugins` 为准并记告警。
+
+这只是注册白名单，不是权限或信任域边界：关闭某插件仅仅是不注册它的工具，审批、风险策略、审计与沙箱仍按原有链路执行。
+
+### tools.profile
+
+- 类型：`string`（可选）
+- 默认值：不配置
+
+命名工具集 profile，展开为一组插件 id。预置 `coding` = `["builtin.core", "builtin.fs", "builtin.skills"]`，保留编码所需的全部内置能力。profile 与 `enabled_plugins` 都是完整白名单：`profile = "coding"` 会排除不在列表里的外部原生插件，若构建中接入了外部原生插件，需把它的 id 加进 `enabled_plugins` 或改用自定义 profile。未知 profile 名只记告警并按未配置处理（注册全部候选插件），不创建空 profile。
+
+编码场景的现成配置见仓库根目录的 `config/coding.toml`，复制为 `ribo.toml` 后填入自己的端点、模型名与 `$ENV` 密钥即可使用。原生插件由构建者决定、wasm 插件按信任域加载。
 
 ### tools.output.max_lines
 

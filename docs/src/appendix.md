@@ -91,7 +91,9 @@ checkpoint_max_turns = 1       # 默认 1（每轮落盘）；自上次落盘以
 # ── tools 层 ────────────────────────────────────────────────
 # fs 沙箱 = harness.root（v3：无独立 fs_root 配置；项目外数据走挂载点）。
 [tools]
-builtin_enabled = true         # 默认 true，注册全部内置工具
+builtin_enabled = true         # 默认 true，注册全部内置原生插件
+# enabled_plugins = [...]      # 可选：按插件 id 启停全部原生插件
+# profile = "coding"           # 可选：命名工具集 profile，与 enabled_plugins 二选一
 
 # 输出统一截断（进入模型上下文前；默认与内置 fs 工具上限对齐）
 [tools.output]

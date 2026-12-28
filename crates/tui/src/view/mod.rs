@@ -53,12 +53,11 @@ impl RootLayout {
     }
   }
 
-  /// 对话区**文本**有效宽度：终端宽减侧栏宽，再减 Block 边框 2 列。
+  /// 对话区**文本**有效宽度：终端宽减侧栏宽，再减 Block 边框 2 列与滚动条 1 列。
   ///
-  /// 必须与 `DialogView` 中 `Paragraph` 的 `text_area.width`（= area.width
-  /// 减 Block 边框）一致——`bubble_line_count` 的行数缓存与 offset
-  /// 均按此宽度计算，否则折行行数与 WordWrapper 实际渲染不符 →
-  /// 内容显示不全、滚动偏移错位。
+  /// 必须与 `DialogView` 中 `Paragraph` 的 `text_area.width` 一致——
+  /// `bubble_line_count` 的行数缓存与 offset 均按此宽度计算，否则折行行数
+  /// 与实际渲染不符 → 内容显示不全、滚动偏移错位。
   pub fn dialog_width(terminal_width: u16) -> u16 {
     let show_sidebar = Self::sidebar_visible(terminal_width);
     let sidebar_w = if show_sidebar {
@@ -69,6 +68,7 @@ impl RootLayout {
     terminal_width
       .saturating_sub(sidebar_w)
       .saturating_sub(2) // Block 左右边框
+      .saturating_sub(1) // 滚动条轨道
       .max(4)
   }
 

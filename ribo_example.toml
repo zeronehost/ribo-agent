@@ -126,7 +126,10 @@ tool_notes = false             # 默认 false，本会话工具失败经验注�
 # ── tools 层（ToolManager 注册）─────────────────────────────
 # fs 沙箱 = harness.root（v3：无独立 fs_root 配置；项目外数据走挂载点）。
 [tools]
-builtin_enabled = true         # 默认 true，注册全部内置工具
+builtin_enabled = true         # 默认 true，注册全部内置原生插件
+# enabled_plugins = [...]      # 可选：按插件 id 启停全部原生插件（空数组 = 全不注册）
+# profile = "coding"           # 可选：命名工具集 profile，与 enabled_plugins 二选一
+# 编码场景模板见 config/coding.toml（含工具集与文件修改审批规则）
 
 # ── memory 层（长期记忆，默认关闭）──────────────────────────
 # [memory]

@@ -647,11 +647,11 @@ mod tests {
   // 否则窄对话区折行被低估 → 内容显示不全 + 滚动无法触底。
   #[test]
   fn scroll_uses_dialog_width_not_terminal_width() {
-    // 100 列时侧栏压缩到 1/3，对话文本区再减 Block 边框 2 列
-    assert_eq!(crate::view::RootLayout::dialog_width(100), 65);
+    // 100 列时侧栏压缩到 1/3，对话文本区再减 Block 边框 2 列与滚动条 1 列
+    assert_eq!(crate::view::RootLayout::dialog_width(100), 64);
     assert_eq!(
       crate::view::RootLayout::dialog_width(50),
-      48 // 窄屏无侧栏，仍减边框 2
+      47 // 窄屏无侧栏，仍减边框 2 与滚动条 1
     );
     let (mut app, _dir) = test_app();
     // 构造长文本气泡，模拟 draw 写入正确宽度的缓存

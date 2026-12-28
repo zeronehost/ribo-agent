@@ -1,16 +1,19 @@
-//! 对话区视图：气泡渲染（自折行）+ Markdown 栅栏高亮 + 粘底滚动
+//! 对话区视图：气泡渲染（自折行）+ Markdown 栅栏高亮 + 粘底滚动 + 滚动条
 //!（渲染架构：按视口裁剪）。
 //!
 //! **渲染与滚动共用同一折行真值**：所有文本经 [`hard_wrap`] 折成视觉行
 //! 后交给 `Paragraph`（不再启用 WordWrapper），行数缓存 / 滚动偏移与
 //! 实际渲染严格一致；同时按视口裁剪——只折可见气泡，渲染成本与
 //! 会话总内容量解耦（内容再多也不卡、尾部始终可达）。
+//! 右侧 1 列为滚动条轨道，与文本区分开；内容不足一屏时仅留白。
 
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Rect};
+use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::Paragraph;
+use ratatui::widgets::{
+  Block, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState,
+};
 
 use super::View;
 use crate::render_helpers::{
@@ -100,11 +103,6 @@ impl DialogView {
   }
 }
 
-/// 视口可显示的文本行数（area 高度减 Block 上下边框 2）。
-fn visible_rows(area: Rect) -> usize {
-  usize::from(area.height.saturating_sub(2).max(1))
-}
-
 /// 前缀行（折行后着色加粗）。
 fn push_prefix(
   lines: &mut Vec<Line<'static>>,
@@ -175,10 +173,15 @@ fn prefix_span(row: String, color: Color) -> Line<'static> {
 
 impl View for DialogView {
   fn render(&self, frame: &mut Frame, area: Rect, state: &AppState) {
-    // 行数缓存按文本宽度（area.width - Block 边框 2）计算（与 App::draw
-    // 的 RootLayout::dialog_width 口径一致）
-    let width = area.width.saturating_sub(2).max(4);
-    let visible = visible_rows(area);
+    // 对话区最右侧 1 列给滚动条，文本宽 = area.width - Block 边框 2 - 滚动条 1
+    //（与 App::draw 的 RootLayout::dialog_width 口径一致）
+    let block = Block::bordered().title("对话");
+    let inner = block.inner(area);
+    let columns =
+      Layout::horizontal([Constraint::Min(0), Constraint::Length(1)])
+        .split(inner);
+    let width = columns[0].width.max(4);
+    let visible = usize::from(inner.height.max(1));
 
     // 1) 总行数与每气泡行数（缓存优先，miss 时估算——两者共用 hard_wrap）
     let mut total = 0usize;
@@ -228,9 +231,22 @@ impl View for DialogView {
     }
 
     // 4) 已折好、已裁剪：Paragraph 无 wrap 无 scroll，所见即行数真值
-    let paragraph = Paragraph::new(lines)
-      .block(ratatui::widgets::Block::bordered().title("对话"));
-    frame.render_widget(paragraph, area);
+    frame.render_widget(Paragraph::new(lines), columns[0]);
+    frame.render_widget(block, area);
+
+    // 5) 滚动条：滑块占比 = 可视行数 / 总行数，位置与视口顶部同步；
+    //    可滚动位置数为 max_offset + 1，滚到底时滑块正好贴底
+    if total > visible {
+      let mut sb_state = ScrollbarState::new(max_offset + 1).position(offset);
+      let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+        .begin_symbol(None)
+        .end_symbol(None)
+        .thumb_symbol("█")
+        .track_symbol(Some("│"))
+        .thumb_style(Style::default().fg(Color::Gray))
+        .track_style(Style::default().fg(Color::DarkGray));
+      frame.render_stateful_widget(scrollbar, columns[1], &mut sb_state);
+    }
   }
 
   fn constraints(&self) -> Constraint {
@@ -294,5 +310,75 @@ mod tests {
         "case {i}: line count mismatch: estimated={estimated} rendered={rendered}"
       );
     }
+  }
+
+  /// 对话区滚动条：仅内容超一屏时出现，滑块位置随滚动偏移移动且贴底。
+  #[test]
+  fn scrollbar_tracks_viewport_offset() {
+    use ratatui::backend::TestBackend;
+
+    let mut state = AppState::new(
+      ra_config::ConfigMode::Mock,
+      "p".into(),
+      "m".into(),
+      Vec::new(),
+      "s1".into(),
+    );
+    let mut terminal =
+      ratatui::Terminal::new(TestBackend::new(40, 10)).expect("backend");
+    let sb_x = 38; // 右边框内侧一列
+    let cell = |terminal: &ratatui::Terminal<TestBackend>, y: u16| -> String {
+      terminal
+        .backend()
+        .buffer()
+        .cell((sb_x, y))
+        .expect("cell in buffer")
+        .symbol()
+        .to_string()
+    };
+
+    // 内容不足一屏：滚动条列留白，不显示轨道或滑块
+    state.chat.push(ChatBubbleBody::User("hi".into()));
+    terminal
+      .draw(|frame| DialogView.render(frame, frame.area(), &state))
+      .expect("draw short");
+    for y in 1..9 {
+      assert_eq!(cell(&terminal, y), " ", "short content must not draw bar");
+    }
+
+    // 超一屏：粘底态滑块位于轨道下部
+    for _ in 0..3 {
+      state.chat.push(ChatBubbleBody::User("行".repeat(200)));
+    }
+    terminal
+      .draw(|frame| DialogView.render(frame, frame.area(), &state))
+      .expect("draw long");
+    let thumbs = |terminal: &ratatui::Terminal<TestBackend>| -> Vec<u16> {
+      (1..9).filter(|&y| cell(terminal, y) == "█").collect()
+    };
+    let bottom = thumbs(&terminal);
+    assert!(!bottom.is_empty(), "bottom thumb missing");
+    assert!(
+      *bottom.first().expect("thumb") >= 4,
+      "follow_end thumb should sit low: {bottom:?}"
+    );
+    assert!(bottom.contains(&8), "follow_end thumb should reach bottom");
+    assert!(
+      (1..9).any(|y| cell(&terminal, y) == "│"),
+      "track segment missing"
+    );
+
+    // 上滚到顶：滑块移到轨道上部
+    state.scroll.follow_end = false;
+    state.scroll.offset = 0;
+    terminal
+      .draw(|frame| DialogView.render(frame, frame.area(), &state))
+      .expect("draw top");
+    let top = thumbs(&terminal);
+    assert!(!top.is_empty(), "top thumb missing");
+    assert!(
+      *top.last().expect("thumb") <= 3,
+      "top thumb should sit high: {top:?}"
+    );
   }
 }
