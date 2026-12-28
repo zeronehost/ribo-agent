@@ -12,12 +12,13 @@ pub const DEFAULT_CTRL_C_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// 显式恢复终端（单一清理入口）。
 ///
-/// 逆序执行：显光标 → 离开备用屏 → 关闭 raw mode。被「正常退出 /
-/// 超时强退 / panic hook」共用（`process::exit` 不执行 Drop，
-/// 绝不裸退出）。
+/// 逆序执行：关鼠标捕获 → 显光标 → 离开备用屏 → 关闭 raw mode。
+/// 被「正常退出 / 超时强退 / panic hook」共用（`process::exit` 不执行
+/// Drop，绝不裸退出）。
 pub fn restore_terminal() -> std::io::Result<()> {
   crossterm::execute!(
     std::io::stdout(),
+    crossterm::event::DisableMouseCapture,
     crossterm::cursor::Show,
     crossterm::terminal::LeaveAlternateScreen
   )?;

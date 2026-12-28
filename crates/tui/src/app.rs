@@ -122,15 +122,21 @@ impl App {
   where
     B::Error: Send + Sync + 'static,
   {
-    let terminal_width = terminal
+    let (terminal_width, terminal_height) = terminal
       .size()
-      .map(|s| s.width)
-      .unwrap_or(crate::render_helpers::FALLBACK_WIDTH);
+      .map(|s| (s.width, s.height))
+      .unwrap_or((crate::render_helpers::FALLBACK_WIDTH, 24));
     let width = crate::view::RootLayout::dialog_width(terminal_width);
     self.state.dialog_width = width;
+    self.state.dialog_height = terminal_height;
     crate::render_helpers::refresh_line_cache(&mut self.state, width);
     let Self { state, layout, .. } = self;
-    terminal.draw(|frame| layout.render(frame, state))?;
+    terminal.draw(|frame| {
+      // 记录对话区与输入区真实区域供鼠标命中检测共用（避免布局公式漂移）
+      state.dialog_area = layout.dialog_area(frame.area(), state);
+      state.input_area = layout.input_area(frame.area(), state);
+      layout.render(frame, state);
+    })?;
     self.draws += 1;
     Ok(())
   }
@@ -149,6 +155,38 @@ impl App {
   /// 翻页（委托纯函数 [`event_reducer::scroll_page`]）。
   fn scroll_page(&mut self, direction: i32) {
     event_reducer::scroll_page(&mut self.state, direction);
+  }
+
+  /// 鼠标滚轮（委托 [`crate::mouse::on_scroll`]）。
+  fn on_mouse_scroll(&mut self, delta: i32) {
+    crate::mouse::on_scroll(&mut self.state, delta);
+  }
+
+  /// 滚动条几何（委托 [`crate::mouse::scrollbar_geometry`]）。
+  fn scrollbar_geometry(
+    &mut self,
+  ) -> Option<crate::view::dialog::ScrollbarGeometry> {
+    crate::mouse::scrollbar_geometry(&mut self.state)
+  }
+
+  /// 鼠标移动（委托 [`crate::mouse::on_move`]）。
+  fn on_mouse_move(&mut self, column: u16, row: u16) -> bool {
+    crate::mouse::on_move(&mut self.state, column, row)
+  }
+
+  /// 鼠标按下（委托 [`crate::mouse::on_down`]）。
+  fn on_mouse_down(&mut self, column: u16, row: u16) {
+    crate::mouse::on_down(&mut self.state, column, row);
+  }
+
+  /// 鼠标拖动（委托 [`crate::mouse::on_drag`]）。
+  fn on_mouse_drag(&mut self, column: u16, row: u16) {
+    crate::mouse::on_drag(&mut self.state, column, row);
+  }
+
+  /// 鼠标松开（委托 [`crate::mouse::on_up`]）。
+  fn on_mouse_up(&mut self) {
+    crate::mouse::on_up(&mut self.state);
   }
 
   /// 广播 Lagged：丢弃本地基线（委托纯函数 [`event_reducer::on_lagged`]）。
@@ -191,7 +229,9 @@ mod tests {
   use super::*;
   use crate::state::ChatBubbleBody;
   use crate::state::ChatBubbleBody as Body;
+  use crate::state::ScrollbarHover;
   use crate::turn as turn_ctl;
+  use crate::view::dialog;
   use crate::view::input as input_view;
 
   /// 构造测试用 App（mock 模式 + 空脚本 + 隔离工作空间）。
@@ -1346,5 +1386,171 @@ mod tests {
     app.state.overlay_scroll = 99;
     app.on_approval_request(sample_request("req-next"));
     assert_eq!(app.state.overlay_scroll, 0, "新审批请求应重置滚动偏移");
+  }
+
+  // 场景：鼠标滚轮上/下滚动对话区；粘底态首次上滚从真实底部起算。
+  #[test]
+  fn mouse_scroll_moves_dialog_viewport() {
+    let (mut app, _dir) = test_app();
+    app.state.chat.push(Body::User("行".repeat(600)));
+    app.state.dialog_height = 10;
+    let width = app.state.dialog_width;
+    let total = render_helpers::refresh_line_cache(&mut app.state, width);
+    let visible = 10usize.saturating_sub(2).max(1);
+    let max_offset = total.saturating_sub(visible) as u16;
+    assert!(max_offset > 2);
+
+    // 粘底态上滚一行：从 max_offset 退一行，不直接跳到顶部
+    app.on_mouse_scroll(-1);
+    assert!(!app.state.scroll.follow_end);
+    assert_eq!(app.state.scroll.offset, max_offset - 1);
+
+    // 下滚触底恢复跟随
+    app.on_mouse_scroll(1);
+    assert!(app.state.scroll.follow_end);
+    assert_eq!(app.state.scroll.offset, max_offset);
+  }
+
+  // 场景：审批浮层挂起时滚轮作用于审批卡片，不动对话区。
+  #[tokio::test]
+  async fn mouse_scroll_in_approval_overlay_scrolls_card() {
+    let (mut app, _dir) = test_app();
+    set_running(&mut app);
+    app.state.chat.push(Body::User("行".repeat(600)));
+    app.state.dialog_height = 10;
+    let width = app.state.dialog_width;
+    let _ = render_helpers::refresh_line_cache(&mut app.state, width);
+    app.on_approval_request(sample_request("req-wheel"));
+    let dialog_offset = app.state.scroll.offset;
+    app.on_mouse_scroll(1);
+    assert_eq!(app.state.overlay_scroll, 1);
+    assert_eq!(app.state.scroll.offset, dialog_offset);
+  }
+
+  // 场景：点击/拖动滚动条定位对话区；松手后拖拽态清除且不再响应拖动。
+  #[test]
+  fn mouse_drag_scrollbar_seeks_dialog_viewport() {
+    let (mut app, _dir) = test_app();
+    app.state.chat.push(Body::User("行".repeat(600)));
+    let width = app.state.dialog_width;
+    app.state.dialog_area = ratatui::layout::Rect::new(0, 0, width + 3, 10);
+    let geo = app.scrollbar_geometry().expect("scrollable");
+    let max_offset = geo.content_length - 1;
+    let track_x = geo.track.x;
+    let top = geo.track.y;
+    let bottom = top + geo.track.height - 1;
+
+    assert!(app.state.scroll.follow_end);
+    // 点击轨道顶部（粘底时滑块在下方，不命中滑块）：跳到顶部并脱离跟随
+    app.on_mouse_down(track_x, top);
+    assert!(app.state.scrollbar_drag.is_some());
+    assert!(!app.state.scroll.follow_end);
+    assert_eq!(app.state.scroll.offset, 0);
+
+    // 抓住滑块拖到轨道底部，水平移出轨道列仍保持拖拽：触底恢复跟随
+    app.on_mouse_drag(track_x + 5, bottom);
+    assert!(app.state.scroll.follow_end);
+    assert_eq!(app.state.scroll.offset, max_offset as u16);
+
+    // 松开后再拖动不生效
+    app.on_mouse_up();
+    assert!(app.state.scrollbar_drag.is_none());
+    app.state.scroll.follow_end = false;
+    app.state.scroll.offset = 0;
+    app.on_mouse_drag(track_x, top);
+    assert_eq!(app.state.scroll.offset, 0);
+  }
+
+  // 场景：点击非轨道区域与审批浮层挂起期间不启动滚动条拖拽。
+  #[tokio::test]
+  async fn mouse_drag_scrollbar_ignores_outside_and_approval() {
+    let (mut app, _dir) = test_app();
+    set_running(&mut app);
+    app.state.chat.push(Body::User("行".repeat(600)));
+    let width = app.state.dialog_width;
+    app.state.dialog_area = ratatui::layout::Rect::new(0, 0, width + 3, 10);
+    let geo = app.scrollbar_geometry().expect("scrollable");
+
+    app.on_mouse_down(geo.track.x + 1, geo.track.y);
+    assert!(app.state.scrollbar_drag.is_none());
+
+    app.on_approval_request(sample_request("req-drag"));
+    app.on_mouse_down(geo.track.x, geo.track.y + 2);
+    assert!(app.state.scrollbar_drag.is_none());
+    assert!(app.state.scroll.follow_end);
+  }
+
+  // 场景：鼠标悬停在滑块 / 轨道 / 外部时切换高亮档位，重复位置不触发重绘。
+  #[test]
+  fn mouse_hover_tracks_scrollbar_and_skips_redundant_draws() {
+    let (mut app, _dir) = test_app();
+    app.state.chat.push(Body::User("行".repeat(600)));
+    let width = app.state.dialog_width;
+    app.state.dialog_area = ratatui::layout::Rect::new(0, 0, width + 3, 10);
+    let geo = app.scrollbar_geometry().expect("scrollable");
+    let thumb_row = geo.track.y + geo.thumb_start as u16;
+
+    assert!(app.on_mouse_move(geo.track.x, thumb_row));
+    assert_eq!(app.state.scrollbar_hover, Some(ScrollbarHover::Thumb));
+    assert!(!app.on_mouse_move(geo.track.x, thumb_row));
+
+    let track_row = if geo.thumb_start > 0 {
+      geo.track.y
+    } else {
+      geo.track.y + geo.track.height - 1
+    };
+    assert!(app.on_mouse_move(geo.track.x, track_row));
+    assert_eq!(app.state.scrollbar_hover, Some(ScrollbarHover::Track));
+    assert!(app.on_mouse_move(0, 0));
+    assert_eq!(app.state.scrollbar_hover, None);
+  }
+
+  // 场景：对话区鼠标拖选产生高亮文本，滚动后选区自动失效。
+  #[test]
+  fn mouse_drag_selects_dialog_text_and_invalidates_on_scroll() {
+    let (mut app, _dir) = test_app();
+    app.state.chat.push(Body::User("你好 world".into()));
+    app.state.chat.push(Body::User("行".repeat(600)));
+    let width = app.state.dialog_width;
+    app.state.dialog_area = ratatui::layout::Rect::new(0, 0, width + 3, 10);
+    app.state.scroll.follow_end = false;
+    app.state.scroll.offset = 0;
+
+    app.on_mouse_down(2, 1);
+    app.on_mouse_drag(10, 2);
+    app.on_mouse_up();
+    let sel = app.state.dialog_selection.expect("dialog selection");
+    assert!(!sel.dragging);
+    assert_eq!(sel.start, (1, 0));
+    assert_eq!(sel.end, (9, 1));
+    let range = sel.range(width, sel.total, sel.offset).expect("range");
+    let (_, _, lines) = dialog::visible_lines(&app.state, width, 8);
+    assert!(dialog::selection_text(&lines, range).contains("你好"));
+
+    app.scroll_by(1);
+    let scrolled_offset = usize::from(app.state.scroll.offset);
+    assert!(sel.range(width, sel.total, scrolled_offset).is_none());
+  }
+
+  // 场景：输入框鼠标拖选映射到 TextArea 选区。
+  #[test]
+  fn mouse_drag_selects_editor_text() {
+    let (mut app, _dir) = test_app();
+    input_view::set_editor_text(&app.state, "hello world");
+    app.state.input_area = ratatui::layout::Rect::new(0, 20, 40, 3);
+
+    app.on_mouse_down(1, 21);
+    app.on_mouse_drag(7, 21);
+    app.on_mouse_up();
+    assert!(!app.state.input_dragging);
+    assert_eq!(
+      app
+        .state
+        .editor
+        .lock()
+        .expect("editor mutex poisoned")
+        .selection_range(),
+      Some(((0, 0), (0, 6)))
+    );
   }
 }

@@ -77,22 +77,32 @@ impl RootLayout {
     terminal_width >= 60
   }
 
-  /// 渲染一帧（动态约束 → 布局切分 → 逐区绘制 → 浮层叠加）。
+  /// 对话区屏幕区域（渲染与鼠标命中检测共用同一布局）。
+  pub fn dialog_area(&self, area: Rect, state: &AppState) -> Rect {
+    self.split_layout(area, state).1
+  }
+
+  /// 输入区屏幕区域（渲染与鼠标命中检测共用同一布局）。
+  pub fn input_area(&self, area: Rect, state: &AppState) -> Rect {
+    self.split_layout(area, state).3
+  }
+
+  /// 动态布局切分：返回 (侧栏, 对话区, loading, 输入区)，侧栏隐藏时为 None。
   ///
-  /// 输入区高度按编辑器行数动态（封顶 [`input::MAX_INPUT_ROWS`]）——
-  /// `View::constraints` 签名不含状态，动态约束由根布局就地计算。
-  pub fn render(&self, frame: &mut Frame, state: &AppState) {
-    // 窄屏（< 60 列）隐藏侧栏：状态信息仍可由 /status 浮层查看
-    let area = frame.area();
+  /// 输入区高度按**折行后的视觉行数**动态（封顶 MAX_INPUT_ROWS）：
+  /// 与 InputView 渲染共用 wrapped_lines 口径。宽度取输入区实际内宽
+  /// （列宽 - 侧栏 - 边框左右各 1），保证行数估算与折行渲染不漂移。
+  fn split_layout(
+    &self,
+    area: Rect,
+    state: &AppState,
+  ) -> (Option<Rect>, Rect, Rect, Rect) {
     let show_sidebar = Self::sidebar_visible(area.width);
     let sidebar_w = if show_sidebar {
       sidebar::SIDEBAR_WIDTH.min(area.width / 3).max(24)
     } else {
       0
     };
-    // 输入区高度按**折行后的视觉行数**动态（封顶 MAX_INPUT_ROWS）：
-    // 与 InputView 渲染共用 wrapped_lines 口径。宽度取输入区实际内宽
-    // （列宽 - 侧栏 - 边框左右各 1），保证行数估算与折行渲染不漂移。
     let input_width = area.width.saturating_sub(sidebar_w).saturating_sub(2);
     let editor_rows = input::visual_rows(state, input_width) as u16;
     let input_rows = (editor_rows + 1).min(input::MAX_INPUT_ROWS as u16) + 2;
@@ -101,19 +111,35 @@ impl RootLayout {
       Constraint::Min(0),
     ])
     .split(area);
-    if show_sidebar {
-      self.sidebar.render(frame, columns[0], state);
-    }
-
     let rows = ratatui::layout::Layout::vertical([
       self.dialog.constraints(),
       self.loading.constraints(),
       Constraint::Length(input_rows),
     ])
     .split(columns[1]);
-    self.dialog.render(frame, rows[0], state);
-    self.loading.render(frame, rows[1], state);
-    self.input.render(frame, rows[2], state);
+    (
+      show_sidebar.then_some(columns[0]),
+      rows[0],
+      rows[1],
+      rows[2],
+    )
+  }
+
+  /// 渲染一帧（动态约束 → 布局切分 → 逐区绘制 → 浮层叠加）。
+  ///
+  /// 输入区高度按编辑器行数动态（封顶 [`input::MAX_INPUT_ROWS`]）——
+  /// `View::constraints` 签名不含状态，动态约束由根布局就地计算。
+  pub fn render(&self, frame: &mut Frame, state: &AppState) {
+    // 窄屏（< 60 列）隐藏侧栏：状态信息仍可由 /status 浮层查看
+    let area = frame.area();
+    let (sidebar_area, dialog_area, loading_area, input_area) =
+      self.split_layout(area, state);
+    if let Some(area) = sidebar_area {
+      self.sidebar.render(frame, area, state);
+    }
+    self.dialog.render(frame, dialog_area, state);
+    self.loading.render(frame, loading_area, state);
+    self.input.render(frame, input_area, state);
     if state.help_open {
       self.help.render(frame, area, state);
     }

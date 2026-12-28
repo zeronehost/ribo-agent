@@ -219,6 +219,21 @@ async fn run_event_loop(payload: RuntimePayload, state: State<AppState>) {
             // 输入冻结事故根因，2026-12-27 复盘）
             input_dispatch::dispatch_key(&state, &session, key).await;
           }
+          Some(AppInput::MouseScroll(delta)) => {
+            crate::mouse::on_scroll(&mut state.write(), delta);
+          }
+          Some(AppInput::MouseMove(col, row)) => {
+            crate::mouse::on_move(&mut state.write(), col, row);
+          }
+          Some(AppInput::MouseDown(col, row)) => {
+            crate::mouse::on_down(&mut state.write(), col, row);
+          }
+          Some(AppInput::MouseDrag(col, row)) => {
+            crate::mouse::on_drag(&mut state.write(), col, row);
+          }
+          Some(AppInput::MouseUp) => {
+            crate::mouse::on_up(&mut state.write());
+          }
           Some(AppInput::Resize(w, h)) => {
             tracing::debug!(width = w, height = h, "terminal resized");
           }
@@ -349,11 +364,18 @@ impl Component for RootView {
   }
 
   fn draw(&mut self, drawer: &mut ComponentDrawer<'_, '_>) {
-    let width = RootLayout::dialog_width(drawer.area.width);
+    let area = drawer.frame.area();
+    let width = RootLayout::dialog_width(area.width);
     {
       let mut guard = self.state.write_no_update();
       guard.dialog_width = width;
+      guard.dialog_height = area.height;
       render_helpers::refresh_line_cache(&mut guard, width);
+      // 记录对话区与输入区真实区域供鼠标命中检测共用（避免布局公式漂移）
+      let dialog_area = self.layout.dialog_area(area, &guard);
+      let input_area = self.layout.input_area(area, &guard);
+      guard.dialog_area = dialog_area;
+      guard.input_area = input_area;
     }
     let guard = self.state.read();
     self.layout.render(drawer.frame, &guard);

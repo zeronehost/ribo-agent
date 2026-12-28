@@ -6,6 +6,7 @@
 //! 实际渲染严格一致；同时按视口裁剪——只折可见气泡，渲染成本与
 //! 会话总内容量解耦（内容再多也不卡、尾部始终可达）。
 //! 右侧 1 列为滚动条轨道，与文本区分开；内容不足一屏时仅留白。
+//! 轨道与滑块按悬停位置高亮；对话区文本支持鼠标拖动选中与复制。
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -19,7 +20,221 @@ use super::View;
 use crate::render_helpers::{
   bubble_line_count, ensure_closed_fence, hard_wrap, split_markdown_fences,
 };
-use crate::state::{AppState, ChatBubbleBody};
+use crate::state::{AppState, ChatBubbleBody, ScrollbarHover};
+
+/// 滚动条几何与当前位置（单位统一为「行」，与渲染共用）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScrollbarGeometry {
+  /// 轨道屏幕区域（1 列宽，高度 = 可视行数）。
+  pub track: Rect,
+  /// 可滚动位置数（max_offset + 1）。
+  pub content_length: usize,
+  /// 可视行数。
+  pub viewport_length: usize,
+  /// 当前滚动偏移（已 clamp）。
+  pub position: usize,
+  /// 滑块起始行（相对轨道顶部）。
+  pub thumb_start: usize,
+  /// 滑块长度（行）。
+  pub thumb_length: usize,
+}
+
+/// 四舍五入整除（与 ratatui `Scrollbar::part_lengths` 同口径）。
+const fn rounding_divide(numerator: usize, denominator: usize) -> usize {
+  (numerator + denominator / 2) / denominator
+}
+
+/// 由对话区区域、折行总行数与当前偏移计算滚动条几何；
+/// 内容不足一屏时返回 `None`（与渲染端「不画轨道」一致）。
+pub fn scrollbar_geometry(
+  area: Rect,
+  total: usize,
+  position: usize,
+) -> Option<ScrollbarGeometry> {
+  let inner = Block::bordered().inner(area);
+  let columns = Layout::horizontal([Constraint::Min(0), Constraint::Length(1)])
+    .split(inner);
+  let track = columns[1];
+  let track_length = usize::from(track.height);
+  if track_length == 0 || total <= track_length {
+    return None;
+  }
+  let max_offset = total - track_length;
+  let max_viewport_position = max_offset + track_length;
+  let thumb_length =
+    rounding_divide(track_length * track_length, max_viewport_position)
+      .clamp(1, track_length);
+  let thumb_start = rounding_divide(
+    position.min(max_offset) * track_length,
+    max_viewport_position,
+  )
+  .clamp(0, track_length - thumb_length);
+  Some(ScrollbarGeometry {
+    track,
+    content_length: max_offset + 1,
+    viewport_length: track_length,
+    position: position.min(max_offset),
+    thumb_start,
+    thumb_length,
+  })
+}
+
+/// 由目标滑块起始行反算滚动偏移（与 [`scrollbar_geometry`] 的量纲一致，
+/// 全程用「行」，且首尾精确对应 0 与 max_offset）。
+pub fn position_from_thumb_start(
+  geo: &ScrollbarGeometry,
+  thumb_start: usize,
+) -> usize {
+  let max_position = geo.content_length.saturating_sub(1);
+  let travel = usize::from(geo.track.height).saturating_sub(geo.thumb_length);
+  if travel == 0 {
+    return max_position;
+  }
+  rounding_divide(thumb_start.min(travel) * max_position, travel)
+    .min(max_position)
+}
+
+/// 对话区文本区域（Block 内去掉右侧滚动条 1 列），鼠标选区命中检测共用。
+pub fn dialog_text_area(area: Rect) -> Rect {
+  let inner = Block::bordered().inner(area);
+  Layout::horizontal([Constraint::Min(0), Constraint::Length(1)]).split(inner)
+    [0]
+}
+
+/// 当前视口的可视行（折行、裁剪并应用文本选区高亮）；渲染与复制共用。
+///
+/// 返回 `(折行总行数, 当前偏移, 可视行)`。
+pub fn visible_lines(
+  state: &AppState,
+  width: u16,
+  visible: usize,
+) -> (usize, usize, Vec<Line<'static>>) {
+  let mut total = 0usize;
+  let counts: Vec<usize> = state
+    .chat
+    .messages
+    .iter()
+    .map(|bubble| {
+      let count = state
+        .scroll
+        .cached_lines(bubble.id, width)
+        .unwrap_or_else(|| bubble_line_count(bubble, width));
+      total += count;
+      count
+    })
+    .collect();
+
+  let max_offset = total.saturating_sub(visible);
+  let offset = if state.scroll.follow_end {
+    max_offset
+  } else {
+    usize::from(state.scroll.offset).min(max_offset)
+  };
+
+  let mut skip = offset;
+  let mut lines: Vec<Line<'static>> = Vec::with_capacity(visible);
+  'outer: for (bubble, &count) in state.chat.messages.iter().zip(&counts) {
+    if skip >= count {
+      skip -= count;
+      continue; // 整气泡在视口上方
+    }
+    let mut rows = DialogView::bubble_lines(bubble, width);
+    rows.push(Line::from("")); // 气泡间分隔空行（计入行数缓存）
+    for line in rows {
+      if skip > 0 {
+        skip -= 1;
+        continue;
+      }
+      lines.push(line);
+      if lines.len() >= visible {
+        break 'outer;
+      }
+    }
+  }
+
+  if let Some(range) = state
+    .dialog_selection
+    .and_then(|sel| sel.range(width, total, offset))
+  {
+    for (row, line) in lines.iter_mut().enumerate() {
+      *line = highlight_line(std::mem::take(line), row, range);
+    }
+  }
+  (total, offset, lines)
+}
+
+/// 按选区显示列切分 Span 并加反色高亮（CJK 宽字符按显示宽度判定）。
+fn highlight_line(
+  line: Line<'static>,
+  row: usize,
+  (r1, c1, r2, c2): (usize, usize, usize, usize),
+) -> Line<'static> {
+  if row < r1 || row > r2 {
+    return line;
+  }
+  let (lo, hi) = if row == r1 { (c1, c2) } else { (0, c2) };
+  let selected_style = Style::default().fg(Color::Black).bg(Color::White);
+  let mut out: Vec<Span<'static>> = Vec::new();
+  let mut col = 0usize;
+  for span in line.spans {
+    let style = span.style;
+    let mut piece = String::new();
+    let mut piece_selected = false;
+    for ch in span.content.chars() {
+      let w = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+      let selected = col < hi && col + w > lo;
+      if !piece.is_empty() && selected != piece_selected {
+        let s = if piece_selected {
+          selected_style
+        } else {
+          style
+        };
+        out.push(Span::styled(std::mem::take(&mut piece), s));
+      }
+      piece_selected = selected;
+      piece.push(ch);
+      col += w;
+    }
+    if !piece.is_empty() {
+      let s = if piece_selected {
+        selected_style
+      } else {
+        style
+      };
+      out.push(Span::styled(piece, s));
+    }
+  }
+  Line::from(out)
+}
+
+/// 从可视行按选区提取纯文本（单位同为显示列/行）。
+pub fn selection_text(
+  lines: &[Line<'static>],
+  (r1, c1, r2, c2): (usize, usize, usize, usize),
+) -> String {
+  let mut out = String::new();
+  for row in r1..=r2.min(r1 + lines.len().saturating_sub(1)) {
+    let Some(line) = lines.get(row - r1) else {
+      break;
+    };
+    let lo = if row == r1 { c1 } else { 0 };
+    let hi = if row == r2 { c2 } else { usize::MAX };
+    let mut col = 0usize;
+    for span in &line.spans {
+      for ch in span.content.chars() {
+        let w = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+        if col < hi && col + w > lo {
+          out.push(ch);
+        }
+        col += w;
+      }
+    }
+    if row < r2 {
+      out.push('\n');
+    }
+  }
+  out
+}
 
 /// 对话区视图（`Constraint::Min(0)` 占据剩余空间）。
 pub struct DialogView;
@@ -183,69 +398,35 @@ impl View for DialogView {
     let width = columns[0].width.max(4);
     let visible = usize::from(inner.height.max(1));
 
-    // 1) 总行数与每气泡行数（缓存优先，miss 时估算——两者共用 hard_wrap）
-    let mut total = 0usize;
-    let counts: Vec<usize> = state
-      .chat
-      .messages
-      .iter()
-      .map(|bubble| {
-        let count = state
-          .scroll
-          .cached_lines(bubble.id, width)
-          .unwrap_or_else(|| bubble_line_count(bubble, width));
-        total += count;
-        count
-      })
-      .collect();
+    // 1) 可见行裁剪与文本选区高亮（与复制路径共用 visible_lines）
+    let (total, offset, lines) = visible_lines(state, width, visible);
 
-    // 2) 滚动偏移：follow_end 锁底，否则 clamp 防越界
-    let max_offset = total.saturating_sub(visible);
-    let offset = if state.scroll.follow_end {
-      max_offset
-    } else {
-      (state.scroll.offset as usize).min(max_offset)
-    };
-
-    // 3) 可见窗口裁剪：跳过视口上方的整气泡（只数数不折行），从起始
-    //    气泡折行，填满视口即停——渲染成本与总内容量解耦
-    let mut skip = offset;
-    let mut lines: Vec<Line<'static>> = Vec::with_capacity(visible);
-    'outer: for (bubble, &count) in state.chat.messages.iter().zip(&counts) {
-      if skip >= count {
-        skip -= count;
-        continue; // 整气泡在视口上方
-      }
-      let mut rows = Self::bubble_lines(bubble, width);
-      rows.push(Line::from("")); // 气泡间分隔空行（计入行数缓存）
-      for line in rows {
-        if skip > 0 {
-          skip -= 1;
-          continue;
-        }
-        lines.push(line);
-        if lines.len() >= visible {
-          break 'outer;
-        }
-      }
-    }
-
-    // 4) 已折好、已裁剪：Paragraph 无 wrap 无 scroll，所见即行数真值
+    // 2) 已折好、已裁剪：Paragraph 无 wrap 无 scroll，所见即行数真值
     frame.render_widget(Paragraph::new(lines), columns[0]);
     frame.render_widget(block, area);
 
-    // 5) 滚动条：滑块占比 = 可视行数 / 总行数，位置与视口顶部同步；
-    //    可滚动位置数为 max_offset + 1，滚到底时滑块正好贴底
-    if total > visible {
-      let mut sb_state = ScrollbarState::new(max_offset + 1).position(offset);
+    // 3) 滚动条：几何与鼠标命中共用 scrollbar_geometry；
+    //    悬停滑块 / 轨道时分别提亮，滚到底时滑块正好贴底
+    if let Some(geo) = scrollbar_geometry(area, total, offset) {
+      let mut sb_state =
+        ScrollbarState::new(geo.content_length).position(geo.position);
+      let (thumb_color, track_color) = match state.scrollbar_hover {
+        Some(ScrollbarHover::Thumb) => (Color::White, Color::Gray),
+        Some(ScrollbarHover::Track) => (Color::Gray, Color::Gray),
+        None => (Color::Gray, Color::DarkGray),
+      };
       let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
         .begin_symbol(None)
         .end_symbol(None)
         .thumb_symbol("█")
         .track_symbol(Some("│"))
-        .thumb_style(Style::default().fg(Color::Gray))
-        .track_style(Style::default().fg(Color::DarkGray));
-      frame.render_stateful_widget(scrollbar, columns[1], &mut sb_state);
+        .thumb_style(
+          Style::default()
+            .fg(thumb_color)
+            .add_modifier(Modifier::BOLD),
+        )
+        .track_style(Style::default().fg(track_color));
+      frame.render_stateful_widget(scrollbar, geo.track, &mut sb_state);
     }
   }
 
@@ -380,5 +561,91 @@ mod tests {
       *top.last().expect("thumb") <= 3,
       "top thumb should sit high: {top:?}"
     );
+  }
+
+  /// 滚动条几何与指针反算：单位统一为行，首尾精确对应 0 与 max_offset。
+  #[test]
+  fn scrollbar_geometry_and_seek_are_consistent() {
+    let area = Rect::new(0, 0, 40, 10);
+    assert!(scrollbar_geometry(area, 8, 0).is_none(), "short content");
+
+    let top = scrollbar_geometry(area, 100, 0).expect("scrollable");
+    assert_eq!(top.track, Rect::new(38, 1, 1, 8));
+    assert_eq!(top.content_length, 93);
+    assert_eq!(top.viewport_length, 8);
+    assert_eq!(top.thumb_start, 0);
+    assert_eq!(position_from_thumb_start(&top, 0), 0);
+
+    let bottom = scrollbar_geometry(area, 100, 92).expect("bottom");
+    assert_eq!(
+      bottom.thumb_start + bottom.thumb_length,
+      8,
+      "bottom thumb must reach track end"
+    );
+    assert_eq!(position_from_thumb_start(&bottom, bottom.thumb_start), 92);
+  }
+
+  /// 悬停高亮：滑块与轨道的悬停样式与默认样式不同。
+  #[test]
+  fn scrollbar_hover_changes_colors() {
+    use ratatui::backend::TestBackend;
+
+    let mut state = AppState::new(
+      ra_config::ConfigMode::Mock,
+      "p".into(),
+      "m".into(),
+      Vec::new(),
+      "s1".into(),
+    );
+    for _ in 0..3 {
+      state.chat.push(ChatBubbleBody::User("行".repeat(200)));
+    }
+    let mut terminal =
+      ratatui::Terminal::new(TestBackend::new(40, 10)).expect("backend");
+
+    let colors = |terminal: &ratatui::Terminal<TestBackend>| -> Vec<Color> {
+      (1..9)
+        .map(|y| terminal.backend().buffer().cell((38, y)).expect("cell").fg)
+        .collect()
+    };
+    let draw = |terminal: &mut ratatui::Terminal<TestBackend>,
+                state: &AppState| {
+      terminal
+        .draw(|frame| DialogView.render(frame, frame.area(), state))
+        .expect("draw");
+    };
+
+    draw(&mut terminal, &state);
+    let default = colors(&terminal);
+    assert!(default.contains(&Color::Gray));
+    assert!(default.contains(&Color::DarkGray));
+
+    state.scrollbar_hover = Some(ScrollbarHover::Thumb);
+    draw(&mut terminal, &state);
+    assert!(colors(&terminal).contains(&Color::White), "thumb highlight");
+
+    state.scrollbar_hover = Some(ScrollbarHover::Track);
+    draw(&mut terminal, &state);
+    assert!(
+      !colors(&terminal).contains(&Color::DarkGray),
+      "track highlight"
+    );
+  }
+
+  /// 选区高亮与文本提取按显示列切分，CJK 与 ASCII 混排不漂移。
+  #[test]
+  fn selection_highlight_and_text_use_display_columns() {
+    let lines = vec![Line::from("你好ab"), Line::from("cd ef")];
+    assert_eq!(
+      selection_text(&lines, (0, 4, 1, 2)),
+      "ab\ncd",
+      "起点列 4 跳过「你好」，止列 2 取到第 1 行前两个字符"
+    );
+    let highlighted = highlight_line(lines[0].clone(), 0, (0, 0, 0, 3));
+    assert_eq!(highlighted.spans.len(), 2, "应在显示列 4 处切分 Span");
+    assert_eq!(highlighted.spans[0].content, "你好");
+    assert_eq!(highlighted.spans[0].style.bg, Some(Color::White));
+    assert_eq!(highlighted.spans[1].content, "ab");
+    assert_eq!(highlighted.spans[1].style.bg, None);
   }
 }

@@ -29,6 +29,7 @@ mod input;
 mod input_dispatch;
 mod kit;
 mod lifecycle;
+mod mouse;
 mod render_helpers;
 mod session_history;
 mod state;
@@ -209,9 +210,9 @@ async fn main() -> ExitCode {
   // 送达（PTY E2E 事故复盘：按键全无响应的头号嫌疑即此探针）。
   tracing::info!("tui init: step3 ok, entering fullscreen");
 
-  // ratatui-kit 运行时：终端 raw mode / 备用屏 / 事件流 / 渲染循环由框架
-  // 接管（RestoreGuard 恢复）；键盘事件由框架 `terminal.next_event()` 读取，
-  // 经 RiboApp 的 Global handler 转投 `Runtime` 输入通道（不再 spawn_keyboard）。
+  // ratatui-kit 运行时：终端 raw mode / 备用屏 / 鼠标捕获 / 事件流 / 渲染循环
+  // 由框架接管（RestoreGuard 恢复）；键盘与鼠标事件由框架 `terminal.next_event()`
+  // 读取，经 RiboApp 的 Global handler 转投 `Runtime` 输入通道。
   lifecycle::install_panic_hook();
 
   let runtime = std::sync::Arc::new(kit::Runtime::new(session, ctrl_c_timeout));
@@ -220,7 +221,7 @@ async fn main() -> ExitCode {
   let run_result = element!(ContextProvider(value: Some(ratatui_kit::Context::owned(std::sync::Arc::clone(&runtime)))) {
     kit::RiboApp()
   })
-  .fullscreen()
+  .fullscreen_with(RunOptions { mouse: true })
   .await;
   tracing::info!("tui init: fullscreen returned");
 

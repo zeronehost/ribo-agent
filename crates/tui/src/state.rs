@@ -44,6 +44,20 @@ pub struct AppState {
   pub spinner_tick: u64,
   /// 对话区有效宽度（终端宽 - 侧栏宽；行数缓存/滚动上限共用）。
   pub dialog_width: u16,
+  /// 终端高度（视口行数计算依赖；粘底态首次上滚定位用）。
+  pub dialog_height: u16,
+  /// 对话区屏幕区域（由 draw 按当前布局写入；滚动条鼠标命中检测共用）。
+  pub dialog_area: ratatui::layout::Rect,
+  /// 输入区屏幕区域（由 draw 按当前布局写入；输入框鼠标选区共用）。
+  pub input_area: ratatui::layout::Rect,
+  /// 滚动条悬停位置（滑块 / 轨道高亮）。
+  pub scrollbar_hover: Option<ScrollbarHover>,
+  /// 滚动条滑块拖拽状态（Some 为抓取点在滑块内的相对行）。
+  pub scrollbar_drag: Option<ScrollbarDrag>,
+  /// 对话区鼠标文本选区（滚动或内容变化后自动失效）。
+  pub dialog_selection: Option<DialogSelection>,
+  /// 输入框鼠标拖选进行中。
+  pub input_dragging: bool,
   /// 对话区粘底滚动状态机（含行数缓存）。
   pub scroll: ChatScrollState,
   /// Ctrl-C 超时（进入「再按一次即强退」子状态的等待时长）。
@@ -96,6 +110,13 @@ impl AppState {
       turn_progress: TurnProgress::default(),
       spinner_tick: 0,
       dialog_width: crate::render_helpers::FALLBACK_WIDTH,
+      dialog_height: 24,
+      dialog_area: ratatui::layout::Rect::ZERO,
+      input_area: ratatui::layout::Rect::ZERO,
+      scrollbar_hover: None,
+      scrollbar_drag: None,
+      dialog_selection: None,
+      input_dragging: false,
       scroll: ChatScrollState::default(),
       ctrl_c_timeout: Duration::from_secs(2),
       exiting: false,
@@ -257,6 +278,66 @@ pub enum TurnState {
   Idle,
   /// 在途（`key` 为在途会话键；`handle` 为回合句柄）。
   Running { key: String, handle: TurnHandle },
+}
+
+/// 对话区滚动条滑块拖拽状态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScrollbarDrag {
+  /// 鼠标按下时指针相对滑块顶部的行偏移。
+  pub grab_offset: usize,
+}
+
+/// 指针悬停在滚动条上的位置（用于滑块与轨道高亮）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScrollbarHover {
+  /// 指针在轨道上，未命中滑块。
+  Track,
+  /// 指针在滑块上。
+  Thumb,
+}
+
+/// 对话区鼠标文本选区（坐标为相对 Block 内区的视口行列，显示列）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DialogSelection {
+  /// 选区起点（列, 行）。
+  pub start: (u16, u16),
+  /// 选区终点（列, 行；拖动中可小于起点）。
+  pub end: (u16, u16),
+  /// 是否仍在拖动。
+  pub dragging: bool,
+  /// 选区创建时的折行宽度。
+  pub width: u16,
+  /// 选区创建时的折行总行数。
+  pub total: usize,
+  /// 选区创建时的视口偏移。
+  pub offset: usize,
+}
+
+impl DialogSelection {
+  /// 上下文一致时返回归一化的 (起行, 起列, 止行, 止列含端点)；
+  /// 滚动、折行宽度或内容行数变化后自动失效。
+  pub fn range(
+    &self,
+    width: u16,
+    total: usize,
+    offset: usize,
+  ) -> Option<(usize, usize, usize, usize)> {
+    if self.width != width || self.total != total || self.offset != offset {
+      return None;
+    }
+    let ((c1, r1), (c2, r2)) =
+      if (self.start.1, self.start.0) <= (self.end.1, self.end.0) {
+        (self.start, self.end)
+      } else {
+        (self.end, self.start)
+      };
+    Some((
+      usize::from(r1),
+      usize::from(c1),
+      usize::from(r2),
+      usize::from(c2) + 1,
+    ))
+  }
 }
 
 /// 对话区粘底滚动状态机：用户上滚脱离粘底，滚到底部后自动恢复跟随新消息。

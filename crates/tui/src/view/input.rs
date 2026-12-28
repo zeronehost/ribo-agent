@@ -85,6 +85,47 @@ fn map_cursor(
   )
 }
 
+/// 把折行视图中的视觉坐标 (视觉行, 显示列) 逆映射为 TextArea 的
+/// (逻辑行, 字符列)，供鼠标点击定位与拖动选区使用。
+pub fn map_visual_to_cursor(
+  lines: &[String],
+  vrow: u16,
+  vcol: u16,
+  width: u16,
+) -> (u16, u16) {
+  let width = usize::from(width.max(4));
+  let mut remaining = usize::from(vrow);
+  for (row, line) in lines.iter().enumerate() {
+    let wrapped = crate::render_helpers::hard_wrap(line, width);
+    if remaining < wrapped.len() {
+      let mut offset: usize =
+        wrapped[..remaining].iter().map(|s| s.chars().count()).sum();
+      let mut col = 0usize;
+      for ch in wrapped[remaining].chars() {
+        let w = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+        if col >= usize::from(vcol) {
+          break;
+        }
+        col += w;
+        offset += 1;
+      }
+      return (
+        row.min(u16::MAX as usize) as u16,
+        offset.min(u16::MAX as usize) as u16,
+      );
+    }
+    remaining -= wrapped.len();
+  }
+  let last = lines.len().saturating_sub(1);
+  (
+    last.min(u16::MAX as usize) as u16,
+    lines
+      .get(last)
+      .map(|s| s.chars().count().min(u16::MAX as usize) as u16)
+      .unwrap_or(0),
+  )
+}
+
 /// 当前光标在折行视图中的视觉坐标。
 fn visual_cursor(state: &AppState, width: u16) -> (u16, u16) {
   let editor = state.editor.lock().expect("editor mutex poisoned");
@@ -181,5 +222,20 @@ mod tests {
   fn maps_cursor_across_logical_lines() {
     let lines = ["a".repeat(12), "bcdef".to_string()];
     assert_eq!(map_cursor(&lines, (1, 2), 10), (2, 2));
+  }
+
+  // 场景：视觉坐标逆映射与 map_cursor 互逆（含 CJK 宽字符）。
+  #[test]
+  fn maps_visual_cursor_back_to_editor() {
+    let lines = vec!["汉".repeat(6), "abcdef".to_string()];
+    for (row, col) in [(0, 0), (0, 5), (1, 0), (1, 6)] {
+      let (vrow, vcol) = map_cursor(&lines, (row, col), 10);
+      assert_eq!(
+        map_visual_to_cursor(&lines, vrow, vcol, 10),
+        (row as u16, col as u16)
+      );
+    }
+    // 视觉第 1 行第 2 显示列 → 「汉」之后 1 个字符
+    assert_eq!(map_visual_to_cursor(&lines, 1, 2, 10), (0, 6));
   }
 }

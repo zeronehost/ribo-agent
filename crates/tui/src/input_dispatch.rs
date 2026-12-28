@@ -3,7 +3,7 @@
 //! 接受 `&mut AppState` + `&CliSession`，供既有 `App` 门面与
 //! ratatui-kit 运行时共用，保证键位与模态语义逐字节一致。
 
-use crossterm::event::KeyEvent;
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ra_cli::config::assemble::CliSession;
 
 use crate::approval;
@@ -71,6 +71,14 @@ pub fn handle_key_sync(
 ) -> Option<command_dispatch::PendingCommand> {
   // ===== 审批浮层态：模态接管 =====
   if approval::handle_approval_key(state, session, &key) {
+    return None;
+  }
+  // Alt+C：把当前鼠标选区（对话区优先，其次输入框）写入终端剪贴板
+  if key.kind == KeyEventKind::Press
+    && key.code == KeyCode::Char('c')
+    && key.modifiers.contains(KeyModifiers::ALT)
+  {
+    crate::mouse::copy_selection(state);
     return None;
   }
   // ===== 改参编辑态：Esc 收起编辑回浮层，其余照常 =====

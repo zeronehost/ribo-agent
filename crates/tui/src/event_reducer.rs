@@ -46,21 +46,39 @@ pub fn set_overlay(state: &mut AppState, text: impl Into<String>) {
   state.overlay_scroll = 0;
 }
 
+/// 对话区可视行数（与 DialogView 的 Block 内高一致；未布局时退回终端高度）。
+pub fn dialog_visible_rows(state: &AppState) -> usize {
+  let height = if state.dialog_area.height > 0 {
+    state.dialog_area.height
+  } else {
+    state.dialog_height
+  };
+  usize::from(height.saturating_sub(2).max(1))
+}
+
 /// 滚动 N 行（上滚脱离跟随，触底恢复跟随）。
 ///
 /// 与绘制使用同一宽度（对话区有效宽），否则滚动上限错位。
 pub fn scroll_by(state: &mut AppState, delta: i32) {
   let width = state.dialog_width;
   let total = render_helpers::refresh_line_cache(state, width) as i32;
+  let visible = dialog_visible_rows(state) as i32;
+  let max_offset = total.saturating_sub(visible).max(0);
   let scroll = &mut state.scroll;
   if delta < 0 {
+    // 粘底态渲染端按 max_offset 定位，offset 字段可能仍停在旧值；
+    // 首次上滚先同步到底部，避免一滚跳到顶部。
+    let base = if scroll.follow_end {
+      max_offset
+    } else {
+      scroll.offset as i32
+    };
     scroll.follow_end = false;
-    scroll.offset = scroll.offset.saturating_sub(delta.unsigned_abs() as u16);
+    scroll.offset = (base - delta.unsigned_abs() as i32).max(0) as u16;
   } else {
-    let max = total.saturating_sub(1) as u16;
-    let next = scroll.offset.saturating_add(delta.unsigned_abs() as u16);
-    scroll.offset = next.min(max);
-    if next >= max {
+    let next = (scroll.offset as i32).saturating_add(delta);
+    scroll.offset = next.min(max_offset) as u16;
+    if next >= max_offset {
       scroll.follow_end = true;
     }
   }

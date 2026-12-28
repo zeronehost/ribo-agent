@@ -222,6 +222,19 @@ fn pty_exit_restores_terminal() {
     output.contains("\x1b[?1049l"),
     "退出应恢复终端（LeaveAlternateScreen）"
   );
+  // Windows 下 crossterm 通过 Win32 控制台模式开关鼠标捕获，不写 ANSI 序列；
+  // Unix 下以标准 DEC 私有模式序列开关，可在原始输出中直接核验。
+  #[cfg(not(windows))]
+  {
+    assert!(
+      output.contains("\x1b[?1000h"),
+      "启动应显式开启鼠标捕获（EnableMouseCapture）"
+    );
+    assert!(
+      output.contains("\x1b[?1000l"),
+      "退出应关闭鼠标捕获，避免终端残留捕获状态"
+    );
+  }
   assert!(
     plain(&session.output).contains("对话"),
     "对话区应渲染（标题出现）"
