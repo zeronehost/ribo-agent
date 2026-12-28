@@ -7,8 +7,8 @@ pub mod input;
 pub mod loading;
 pub mod sidebar;
 
-use ratatui::Frame;
-use ratatui::layout::{Constraint, Rect};
+use ratatui_kit::ratatui::Frame;
+use ratatui_kit::ratatui::layout::{Constraint, Rect};
 
 use crate::state::AppState;
 
@@ -106,12 +106,12 @@ impl RootLayout {
     let input_width = area.width.saturating_sub(sidebar_w).saturating_sub(2);
     let editor_rows = input::visual_rows(state, input_width) as u16;
     let input_rows = (editor_rows + 1).min(input::MAX_INPUT_ROWS as u16) + 2;
-    let columns = ratatui::layout::Layout::horizontal([
+    let columns = ratatui_kit::ratatui::layout::Layout::horizontal([
       Constraint::Length(sidebar_w),
       Constraint::Min(0),
     ])
     .split(area);
-    let rows = ratatui::layout::Layout::vertical([
+    let rows = ratatui_kit::ratatui::layout::Layout::vertical([
       self.dialog.constraints(),
       self.loading.constraints(),
       Constraint::Length(input_rows),
@@ -125,11 +125,23 @@ impl RootLayout {
     )
   }
 
+  /// 对话区 Block 内区（`use_scrollbar` 组件的精确落位，与轨道几何同口径）。
+  pub fn dialog_inner_area(&self, area: Rect, state: &AppState) -> Rect {
+    let dialog_area = self.dialog_area(area, state);
+    ratatui_kit::ratatui::widgets::Block::bordered().inner(dialog_area)
+  }
+
   /// 渲染一帧（动态约束 → 布局切分 → 逐区绘制 → 浮层叠加）。
   ///
   /// 输入区高度按编辑器行数动态（封顶 [`input::MAX_INPUT_ROWS`]）——
   /// `View::constraints` 签名不含状态，动态约束由根布局就地计算。
-  pub fn render(&self, frame: &mut Frame, state: &AppState) {
+  /// 逐区绘制一帧；`draw_scrollbar = false` 时把滚动条交给框架组件。
+  pub fn render_with_scrollbar(
+    &self,
+    frame: &mut Frame,
+    state: &AppState,
+    draw_scrollbar: bool,
+  ) {
     // 窄屏（< 60 列）隐藏侧栏：状态信息仍可由 /status 浮层查看
     let area = frame.area();
     let (sidebar_area, dialog_area, loading_area, input_area) =
@@ -137,7 +149,12 @@ impl RootLayout {
     if let Some(area) = sidebar_area {
       self.sidebar.render(frame, area, state);
     }
-    self.dialog.render(frame, dialog_area, state);
+    self.dialog.render_with_scrollbar(
+      frame,
+      dialog_area,
+      state,
+      draw_scrollbar,
+    );
     self.loading.render(frame, loading_area, state);
     self.input.render(frame, input_area, state);
     if state.help_open {
@@ -185,8 +202,8 @@ pub fn render_text_overlay(
   text: &str,
   scroll: u16,
 ) {
-  use ratatui::widgets::{Clear, Paragraph};
-  let block = ratatui::widgets::Block::bordered().title(title);
+  use ratatui_kit::ratatui::widgets::{Clear, Paragraph};
+  let block = ratatui_kit::ratatui::widgets::Block::bordered().title(title);
   let popup_width = area.width.min(72);
   let inner_width = usize::from(popup_width.saturating_sub(2).max(1));
   let rows = crate::render_helpers::wrapped_text_rows(text, inner_width);
@@ -202,13 +219,13 @@ pub fn render_text_overlay(
     .take(inner_height)
     .cloned()
     .collect();
-  let popup = ratatui::layout::Layout::vertical([
+  let popup = ratatui_kit::ratatui::layout::Layout::vertical([
     Constraint::Fill(1),
     Constraint::Length(height as u16),
     Constraint::Fill(1),
   ])
   .split(area);
-  let popup_area = ratatui::layout::Layout::horizontal([
+  let popup_area = ratatui_kit::ratatui::layout::Layout::horizontal([
     Constraint::Fill(1),
     Constraint::Length(popup_width),
     Constraint::Fill(1),

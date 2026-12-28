@@ -8,11 +8,11 @@
 //! 右侧 1 列为滚动条轨道，与文本区分开；内容不足一屏时仅留白。
 //! 轨道与滑块按悬停位置高亮；对话区文本支持鼠标拖动选中与复制。
 
-use ratatui::Frame;
-use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style};
-use ratatui::text::{Line, Span};
-use ratatui::widgets::{
+use ratatui_kit::ratatui::Frame;
+use ratatui_kit::ratatui::layout::{Constraint, Layout, Rect};
+use ratatui_kit::ratatui::style::{Color, Modifier, Style};
+use ratatui_kit::ratatui::text::{Line, Span};
+use ratatui_kit::ratatui::widgets::{
   Block, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState,
 };
 
@@ -386,8 +386,15 @@ fn prefix_span(row: String, color: Color) -> Line<'static> {
   ))
 }
 
-impl View for DialogView {
-  fn render(&self, frame: &mut Frame, area: Rect, state: &AppState) {
+impl DialogView {
+  /// 绘制对话区（可选由框架 `use_scrollbar` 组件接管滚动条绘制）。
+  pub fn render_with_scrollbar(
+    &self,
+    frame: &mut Frame,
+    area: Rect,
+    state: &AppState,
+    draw_scrollbar: bool,
+  ) {
     // 对话区最右侧 1 列给滚动条，文本宽 = area.width - Block 边框 2 - 滚动条 1
     //（与 App::draw 的 RootLayout::dialog_width 口径一致）
     let block = Block::bordered().title("对话");
@@ -407,7 +414,8 @@ impl View for DialogView {
 
     // 3) 滚动条：几何与鼠标命中共用 scrollbar_geometry；
     //    悬停滑块 / 轨道时分别提亮，滚到底时滑块正好贴底
-    if let Some(geo) = scrollbar_geometry(area, total, offset) {
+    if draw_scrollbar && let Some(geo) = scrollbar_geometry(area, total, offset)
+    {
       let mut sb_state =
         ScrollbarState::new(geo.content_length).position(geo.position);
       let (thumb_color, track_color) = match state.scrollbar_hover {
@@ -428,6 +436,12 @@ impl View for DialogView {
         .track_style(Style::default().fg(track_color));
       frame.render_stateful_widget(scrollbar, geo.track, &mut sb_state);
     }
+  }
+}
+
+impl View for DialogView {
+  fn render(&self, frame: &mut Frame, area: Rect, state: &AppState) {
+    self.render_with_scrollbar(frame, area, state, true);
   }
 
   fn constraints(&self) -> Constraint {
@@ -496,7 +510,7 @@ mod tests {
   /// 对话区滚动条：仅内容超一屏时出现，滑块位置随滚动偏移移动且贴底。
   #[test]
   fn scrollbar_tracks_viewport_offset() {
-    use ratatui::backend::TestBackend;
+    use ratatui_kit::ratatui::backend::TestBackend;
 
     let mut state = AppState::new(
       ra_config::ConfigMode::Mock,
@@ -506,9 +520,12 @@ mod tests {
       "s1".into(),
     );
     let mut terminal =
-      ratatui::Terminal::new(TestBackend::new(40, 10)).expect("backend");
+      ratatui_kit::ratatui::Terminal::new(TestBackend::new(40, 10))
+        .expect("backend");
     let sb_x = 38; // 右边框内侧一列
-    let cell = |terminal: &ratatui::Terminal<TestBackend>, y: u16| -> String {
+    let cell = |terminal: &ratatui_kit::ratatui::Terminal<TestBackend>,
+                y: u16|
+     -> String {
       terminal
         .backend()
         .buffer()
@@ -534,9 +551,10 @@ mod tests {
     terminal
       .draw(|frame| DialogView.render(frame, frame.area(), &state))
       .expect("draw long");
-    let thumbs = |terminal: &ratatui::Terminal<TestBackend>| -> Vec<u16> {
-      (1..9).filter(|&y| cell(terminal, y) == "█").collect()
-    };
+    let thumbs =
+      |terminal: &ratatui_kit::ratatui::Terminal<TestBackend>| -> Vec<u16> {
+        (1..9).filter(|&y| cell(terminal, y) == "█").collect()
+      };
     let bottom = thumbs(&terminal);
     assert!(!bottom.is_empty(), "bottom thumb missing");
     assert!(
@@ -588,7 +606,7 @@ mod tests {
   /// 悬停高亮：滑块与轨道的悬停样式与默认样式不同。
   #[test]
   fn scrollbar_hover_changes_colors() {
-    use ratatui::backend::TestBackend;
+    use ratatui_kit::ratatui::backend::TestBackend;
 
     let mut state = AppState::new(
       ra_config::ConfigMode::Mock,
@@ -601,14 +619,16 @@ mod tests {
       state.chat.push(ChatBubbleBody::User("行".repeat(200)));
     }
     let mut terminal =
-      ratatui::Terminal::new(TestBackend::new(40, 10)).expect("backend");
+      ratatui_kit::ratatui::Terminal::new(TestBackend::new(40, 10))
+        .expect("backend");
 
-    let colors = |terminal: &ratatui::Terminal<TestBackend>| -> Vec<Color> {
-      (1..9)
-        .map(|y| terminal.backend().buffer().cell((38, y)).expect("cell").fg)
-        .collect()
-    };
-    let draw = |terminal: &mut ratatui::Terminal<TestBackend>,
+    let colors =
+      |terminal: &ratatui_kit::ratatui::Terminal<TestBackend>| -> Vec<Color> {
+        (1..9)
+          .map(|y| terminal.backend().buffer().cell((38, y)).expect("cell").fg)
+          .collect()
+      };
+    let draw = |terminal: &mut ratatui_kit::ratatui::Terminal<TestBackend>,
                 state: &AppState| {
       terminal
         .draw(|frame| DialogView.render(frame, frame.area(), state))

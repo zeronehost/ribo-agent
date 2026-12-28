@@ -47,9 +47,9 @@ pub struct AppState {
   /// 终端高度（视口行数计算依赖；粘底态首次上滚定位用）。
   pub dialog_height: u16,
   /// 对话区屏幕区域（由 draw 按当前布局写入；滚动条鼠标命中检测共用）。
-  pub dialog_area: ratatui::layout::Rect,
+  pub dialog_area: ratatui_kit::ratatui::layout::Rect,
   /// 输入区屏幕区域（由 draw 按当前布局写入；输入框鼠标选区共用）。
-  pub input_area: ratatui::layout::Rect,
+  pub input_area: ratatui_kit::ratatui::layout::Rect,
   /// 滚动条悬停位置（滑块 / 轨道高亮）。
   pub scrollbar_hover: Option<ScrollbarHover>,
   /// 滚动条滑块拖拽状态（Some 为抓取点在滑块内的相对行）。
@@ -111,8 +111,8 @@ impl AppState {
       spinner_tick: 0,
       dialog_width: crate::render_helpers::FALLBACK_WIDTH,
       dialog_height: 24,
-      dialog_area: ratatui::layout::Rect::ZERO,
-      input_area: ratatui::layout::Rect::ZERO,
+      dialog_area: ratatui_kit::ratatui::layout::Rect::ZERO,
+      input_area: ratatui_kit::ratatui::layout::Rect::ZERO,
       scrollbar_hover: None,
       scrollbar_drag: None,
       dialog_selection: None,

@@ -1,7 +1,7 @@
 //! 输入编辑器视图：包裹 `Mutex<TextArea>`。
 
-use ratatui::Frame;
-use ratatui::layout::Rect;
+use ratatui_kit::ratatui::Frame;
+use ratatui_kit::ratatui::layout::Rect;
 use ratatui_textarea::{CursorMove, DataCursor, TextArea};
 
 use super::View;
@@ -146,15 +146,15 @@ impl View for InputView {
     let (vrow, vcol) = visual_cursor(state, inner_width);
     view.move_cursor(CursorMove::Jump(vrow, vcol));
     view.set_block(
-      ratatui::widgets::Block::bordered()
+      ratatui_kit::ratatui::widgets::Block::bordered()
         .title("输入 (Enter 发送 · Tab 补全 · Ctrl-C 退出)"),
     );
     frame.render_widget(&view, area);
   }
 
-  fn constraints(&self) -> ratatui::layout::Constraint {
+  fn constraints(&self) -> ratatui_kit::ratatui::layout::Constraint {
     // 动态高度由根布局按折行后的视觉行数计算（见 view::RootLayout::render）
-    ratatui::layout::Constraint::Length(3)
+    ratatui_kit::ratatui::layout::Constraint::Length(3)
   }
 }
 

@@ -22,7 +22,7 @@ ra-tools = { workspace = true }
 anyhow = { workspace = true }
 clap = { workspace = true }
 crossterm = { workspace = true }
-ratatui = { workspace = true }
+ratatui-kit = { workspace = true }
 ratatui-textarea = { workspace = true }
 ratatui-kit = { workspace = true }
 serde_json = { workspace = true }

@@ -266,3 +266,23 @@ fn pty_cjk_and_emoji_input() {
     plain(&session.output).chars().take(300).collect::<String>()
   );
 }
+
+// 场景：连续输入多行消息使对话溢出 → 验证框架滚动条（滑块 / 轨道）可见。
+#[test]
+fn pty_dialog_scrollbar_is_rendered() {
+  let dir = tempfile::tempdir().expect("temp dir");
+  let long_line = "滚动条溢出测试".repeat(20);
+  let mut inputs: Vec<Vec<u8>> = Vec::new();
+  for _ in 0..6 {
+    inputs.push(format!("{long_line}\r").into_bytes());
+  }
+  let refs: Vec<&[u8]> = inputs.iter().map(Vec::as_slice).collect();
+  let session = drive_tui(dir.path(), &refs, Duration::from_secs(8));
+  let text = plain(&session.output);
+  assert_eq!(session.exit_code, Some(0), "Ctrl-C 应优雅退出");
+  assert!(
+    text.contains('█') && text.contains('│'),
+    "对话溢出时框架滚动条应渲染滑块与轨道；实际文本尾部：{}",
+    text.chars().rev().take(600).collect::<String>()
+  );
+}

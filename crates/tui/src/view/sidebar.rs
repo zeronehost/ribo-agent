@@ -3,11 +3,11 @@
 //! 由根布局横向切分后占据左侧固定宽度；内容均为 `AppState` 只读快照，
 //! 与主循环事件解耦。
 
-use ratatui::Frame;
-use ratatui::layout::Rect;
-use ratatui::style::{Color, Modifier, Style};
-use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Paragraph};
+use ratatui_kit::ratatui::Frame;
+use ratatui_kit::ratatui::layout::Rect;
+use ratatui_kit::ratatui::style::{Color, Modifier, Style};
+use ratatui_kit::ratatui::text::{Line, Span};
+use ratatui_kit::ratatui::widgets::{Block, Paragraph};
 
 use super::View;
 use crate::render_helpers::format_compact_tokens;
@@ -147,8 +147,8 @@ impl View for SidebarView {
     frame.render_widget(Paragraph::new(lines).block(block), area);
   }
 
-  fn constraints(&self) -> ratatui::layout::Constraint {
-    ratatui::layout::Constraint::Length(SIDEBAR_WIDTH)
+  fn constraints(&self) -> ratatui_kit::ratatui::layout::Constraint {
+    ratatui_kit::ratatui::layout::Constraint::Length(SIDEBAR_WIDTH)
   }
 }
 
@@ -173,7 +173,7 @@ mod tests {
   // 预期：1502 / 2048 → `1.5K/2.0K (73%)`；窗口未知时只显示当前量。
   #[test]
   fn current_line_shows_current_over_window_ratio() {
-    use ratatui::backend::TestBackend;
+    use ratatui_kit::ratatui::backend::TestBackend;
 
     let mut state = AppState::new(
       ra_config::ConfigMode::Mock,
@@ -190,7 +190,8 @@ mod tests {
     state.status.context_window = 2048;
 
     let mut terminal =
-      ratatui::Terminal::new(TestBackend::new(40, 20)).expect("backend");
+      ratatui_kit::ratatui::Terminal::new(TestBackend::new(40, 20))
+        .expect("backend");
     terminal
       .draw(|frame| SidebarView.render(frame, frame.area(), &state))
       .expect("draw");
