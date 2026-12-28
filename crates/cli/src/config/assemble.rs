@@ -393,6 +393,12 @@ pub(crate) fn sessions_dir(root: &Path) -> PathBuf {
   root.join(".ribo/sessions")
 }
 
+/// 长期记忆持久化目录（硬切换——只写/只读 `.ribo/memory/`，
+/// 旧布局 `<root>/memory/` 不读取、不迁移、不兼容）。
+pub(crate) fn memory_dir(root: &Path) -> PathBuf {
+  root.join(".ribo/memory")
+}
+
 /// 解析示例用提供方 ID。
 fn pid(raw: &str) -> ProviderId {
   ProviderId::parse(raw).expect("valid provider id")
@@ -2095,7 +2101,7 @@ fn assemble_impl(
     min_score: outcome.memory.min_score,
   };
   let memory_store: Option<Arc<dyn MemoryStore>> = if memory_config.enabled {
-    match FileMemoryStore::new(outcome.harness.root.join("memory")) {
+    match FileMemoryStore::new(memory_dir(&outcome.harness.root)) {
       Ok(store) => Some(Arc::new(store) as Arc<dyn MemoryStore>),
       Err(err) => {
         tracing::warn!(
@@ -2551,7 +2557,9 @@ fn assemble_impl(
   let subagent_tool = ra_agent::subagent::SubagentTool::new(
     subagent_runtime.downgrade(),
     Arc::clone(&provider) as Arc<dyn ra_agent::traits::SessionProvider>,
-  );
+  )
+  // 子 key 确定时向父会话频道发通知，TUI 据此实时订阅子会话事件流
+  .with_session_event_hub(harness.session_event_hub());
   manager
     .register(Arc::new(subagent_tool) as Arc<dyn ra_tools::traits::AgentTool>)?;
   tracing::info!("subagent runtime assembled and registered");
@@ -2642,6 +2650,15 @@ fn t3_sessions_live_under_ribo_dir() {
   let root = Path::new("/proj");
   assert_eq!(sessions_dir(root), Path::new("/proj/.ribo/sessions"));
   assert_ne!(sessions_dir(root), root.join("sessions"));
+}
+
+/// 长期记忆目录硬切换到 `.ribo/memory/`，旧布局
+/// `<root>/memory/` 不读取、不迁移、不兼容。
+#[test]
+fn t3b_memory_lives_under_ribo_dir() {
+  let root = Path::new("/proj");
+  assert_eq!(memory_dir(root), Path::new("/proj/.ribo/memory"));
+  assert_ne!(memory_dir(root), root.join("memory"));
 }
 
 /// 场景：compression 配置校验。

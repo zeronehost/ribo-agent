@@ -13,8 +13,11 @@
 └── trusted_projects.toml    # 代码信任记录（见两级信任）
 ```
 
-全局域由 `[global]` 层控制（`enabled` / `dir`，见[配置详解](./configuration.md)）：
+全局域由 `[global]` 层控制（`enabled` / `dir` / `logs_to_global`，见[配置详解](./configuration.md)）：
 `enabled = false` 时禁用；目录不存在时自动禁用（非致命，不会主动创建）。
+日志落点由独立的 `logs_to_global` 控制（项目 `ribo.toml` 中声明，默认 `false` →
+`<harness.root>/.ribo/logs`），与 `enabled` 及代码信任闸门正交：`enabled = true`
+不会自动把日志写进全局目录，需显式 `logs_to_global = true` 才切到 `<global-dir>/logs`。
 
 ## settings.toml：用户级配置层
 

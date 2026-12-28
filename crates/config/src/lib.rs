@@ -142,6 +142,16 @@ pub enum ConfigMode {
   Mock,
 }
 
+/// 日志根选择：与全局域/代码信任闸门（`code_trust`）解耦的独立开关。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum LogRootChoice {
+  /// 默认：项目内部目录 `<harness.root>/.ribo/`（logging 层拼 `logs/`）。
+  #[default]
+  ProjectRibo,
+  /// 全局目录（`--global-dir` > `[global].dir` > 平台默认配置目录 + `/ribo`）。
+  Global(PathBuf),
+}
+
 /// 装配输入：六层 schema + 模式与降级原因。
 #[derive(Debug, Clone)]
 pub struct LoadOutcome {
@@ -183,6 +193,8 @@ pub struct LoadOutcome {
   pub code_trust: Option<CodeTrustContext>,
   /// fs 只读挂载点（取代资源域；仅全局 settings.toml 声明）。
   pub fs_mounts: FsMountsSchema,
+  /// 日志根选择（由项目 `[global].logs_to_global` 独立控制，默认项目 `.ribo/`）。
+  pub log_root_choice: LogRootChoice,
   /// release 构建下的致命配置错误：main 入口须检查并退出。
   /// debug 构建恒为 None（保留 mock 降级）。
   pub fatal_error: Option<ra_core::error::RiboError>,
@@ -475,17 +487,21 @@ fn load_auth_config(
 }
 
 impl LoadOutcome {
-  /// 日志根目录：Global 域启用（`code_trust` 为 Some，即 enabled 且目录
-  /// 存在）→ 全局域目录；否则 → 项目内部目录 `.ribo/`（logging 层在其
-  /// 下拼接 `logs/`，最终落 `.ribo/logs/`，收敛）。
+  /// 日志根目录：由 `[global].logs_to_global` 独立选择，默认项目内部目录
+  /// `.ribo/`（logging 层在其下拼接 `logs/`，最终落 `.ribo/logs/`，收敛）。
   ///
-  /// 日志属"运行期产物"，集中到全局域便于跨项目统一收集；未启用全局域
-  /// 时退回项目 `.ribo/`（与 sessions/skills/plugins 同一内部目录纪律）。
+  /// 与 `code_trust`（全局域发现与代码信任闸门）完全解耦：全局域启用不会
+  /// 自动把日志写到全局目录，只有显式开启 `logs_to_global` 时才切换。
   pub fn log_root(&self) -> PathBuf {
-    match self.code_trust.as_ref().and_then(|ctx| ctx.global_root()) {
-      Some(global) => global.to_path_buf(),
-      None => self.harness.root.join(".ribo"),
+    match &self.log_root_choice {
+      LogRootChoice::Global(dir) => dir.clone(),
+      LogRootChoice::ProjectRibo => self.log_fallback_root(),
     }
+  }
+
+  /// 日志根不可写时的兜底目录（固定为项目内部目录 `.ribo/`）。
+  pub fn log_fallback_root(&self) -> PathBuf {
+    self.harness.root.join(".ribo")
   }
 
   /// 加载配置（`path` 为 None 或文件不存在 → 全默认 mock 模式）。
@@ -634,7 +650,7 @@ impl LoadOutcome {
     let config_parent = path
       .and_then(|p| p.parent())
       .filter(|p| !p.as_os_str().is_empty());
-    Self::from_table(
+    let mut outcome = Self::from_table(
       merged,
       cli_root,
       warnings,
@@ -644,7 +660,25 @@ impl LoadOutcome {
       auth_config,
       fs_mounts,
       config_parent,
-    )
+    );
+    // 日志根选择独立于全局域发现：仅项目配置显式 logs_to_global=true 才
+    // 切到全局目录；全局域不可用则退回项目 .ribo/ 并记告警。
+    outcome.log_root_choice = if global_schema.logs_to_global {
+      match effective_dir {
+        Some(dir) => LogRootChoice::Global(dir),
+        None => {
+          outcome.warnings.push(
+            "[global].logs_to_global=true but global dir unavailable; \
+             logs stay in project .ribo/"
+              .to_string(),
+          );
+          LogRootChoice::ProjectRibo
+        }
+      }
+    } else {
+      LogRootChoice::ProjectRibo
+    };
+    outcome
   }
 
   /// 从合并后的表构造 outcome（含逐层反序列化、校验、mock 降级）。
@@ -784,6 +818,7 @@ impl LoadOutcome {
       origins,
       code_trust,
       fs_mounts: mounts,
+      log_root_choice: LogRootChoice::default(),
       fatal_error: None,
     };
 
@@ -1100,25 +1135,31 @@ keep_recent_turns = 4
     assert_eq!(outcome.origins.get("harness.root"), ConfigOrigin::Default);
   }
 
-  /// 场景：日志根——全局域启用 → 全局目录；未启用 → 项目
-  /// `.ribo/`（logging 层拼 `logs/`，最终 `.ribo/logs/`）。
+  /// 场景：日志根与全局域/信任闸门独立——默认项目 `.ribo/`，
+  /// 仅显式 `logs_to_global` 才切全局目录；兜底恒为项目 `.ribo/`。
   #[test]
-  fn t10_log_root_global_or_project_ribo() {
+  fn t10_log_root_decoupled_from_code_trust() {
     let dir = tempfile::tempdir().expect("temp");
     let global_root = dir.path().join("global");
     std::fs::create_dir_all(&global_root).expect("mkdir global");
     let proj_root = dir.path().join("proj");
 
-    // 未启用全局域（code_trust = None）→ 项目 .ribo/
     let mut outcome = LoadOutcome::load(None, None);
     outcome.harness.root = proj_root.clone();
     assert_eq!(outcome.log_root(), proj_root.join(".ribo"));
+    assert_eq!(outcome.log_fallback_root(), proj_root.join(".ribo"));
 
-    // 全局域启用 → 全局目录
+    // 全局域/信任闸门启用，但未开 logs_to_global → 仍落项目 .ribo/
     let ctx = CodeTrustContext::new(trust::TrustedProjects::empty())
       .with_global_root(&global_root);
     outcome.code_trust = Some(ctx);
+    assert_eq!(outcome.log_root(), proj_root.join(".ribo"));
+
+    // 显式切到全局日志（即使信任闸门关闭）→ 全局目录；兜底仍为项目 .ribo/
+    outcome.code_trust = None;
+    outcome.log_root_choice = LogRootChoice::Global(global_root.clone());
     assert_eq!(outcome.log_root(), global_root);
+    assert_eq!(outcome.log_fallback_root(), proj_root.join(".ribo"));
   }
 
   /// 场景：默认值 + 文件逐层覆盖 + 单层损坏保留默认 + 模式标记。
@@ -1495,6 +1536,70 @@ root = "./proj"
       outcome.origins.get("session.default_key"),
       ConfigOrigin::Default
     );
+  }
+
+  /// 场景：`global.enabled`（信任闸门）与 `global.logs_to_global`（日志根）
+  /// 两个独立开关的四组合。
+  ///
+  /// 预期：默认全局域启用但日志仍落项目 `.ribo/`；显式开启日志开关才写
+  /// 全局目录；即使关闭全局域，日志开关仍可独立生效。
+  #[test]
+  fn global_enabled_and_logs_to_global_are_independent() {
+    let dir = tempfile::tempdir().expect("temp");
+    let global_root = dir.path().join("global");
+    std::fs::create_dir_all(&global_root).expect("mkdir global");
+    let proj_root = dir.path().join("proj");
+
+    // 1) 默认：全局域启用（信任闸门在）→ 日志仍落项目 .ribo/
+    let project = dir.path().join("ribo.toml");
+    std::fs::write(&project, "").expect("write empty project");
+    let outcome = LoadOutcome::load_with_global(
+      Some(&project),
+      Some(&proj_root),
+      Some(&global_root),
+    );
+    assert!(outcome.code_trust.is_some(), "trust gate stays enabled");
+    assert_eq!(outcome.log_root(), proj_root.join(".ribo"));
+
+    // 2) enabled=true + logs_to_global=true → 信任闸门与全局日志同时启用
+    std::fs::write(
+      &project,
+      "[global]\nenabled = true\nlogs_to_global = true\n",
+    )
+    .expect("write project");
+    let outcome = LoadOutcome::load_with_global(
+      Some(&project),
+      Some(&proj_root),
+      Some(&global_root),
+    );
+    assert!(outcome.code_trust.is_some());
+    assert_eq!(outcome.log_root(), global_root);
+
+    // 3) enabled=false + logs_to_global=true → 信任闸门关闭，日志仍写全局
+    std::fs::write(
+      &project,
+      "[global]\nenabled = false\nlogs_to_global = true\n",
+    )
+    .expect("write project");
+    let outcome = LoadOutcome::load_with_global(
+      Some(&project),
+      Some(&proj_root),
+      Some(&global_root),
+    );
+    assert!(outcome.code_trust.is_none(), "trust gate disabled");
+    assert_eq!(outcome.log_root(), global_root);
+    assert_eq!(outcome.log_fallback_root(), proj_root.join(".ribo"));
+
+    // 4) enabled=false（无日志开关）→ 两者皆关闭
+    std::fs::write(&project, "[global]\nenabled = false\n")
+      .expect("write project");
+    let outcome = LoadOutcome::load_with_global(
+      Some(&project),
+      Some(&proj_root),
+      Some(&global_root),
+    );
+    assert!(outcome.code_trust.is_none());
+    assert_eq!(outcome.log_root(), proj_root.join(".ribo"));
   }
 
   /// 场景：项目配置声明 `[fs.mounts]`（越权）→ warning + 忽略；

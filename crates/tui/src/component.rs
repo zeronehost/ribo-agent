@@ -291,7 +291,7 @@ pub fn RiboApp(
     },
   );
 
-  // 后台事件泵：冷启动准备 + 四源 select + 退出流程，状态变更后唤醒重绘。
+  // 后台事件泵：冷启动准备 + 六源 select + 退出流程，状态变更后唤醒重绘。
   let pump_runtime = runtime.clone();
   hooks.use_future(async move {
     let sources = pump_runtime.app.lock().await.take_event_sources();
@@ -312,6 +312,8 @@ pub fn RiboApp(
     wake += 1;
 
     let mut sources = sources;
+    let mut notifications_open = true;
+    let mut subagent_stream_open = true;
     let mut ticker = tokio::time::interval(Duration::from_millis(100));
     ticker.tick().await; // 消费首次立即触发，避免开局空转
     loop {
@@ -333,6 +335,13 @@ pub fn RiboApp(
       tokio::select! {
         _ = ticker.tick() => {
           let mut app = pump_runtime.app.lock().await;
+          // `/sessions` 切换后重订阅新父会话的子代理启动通知
+          if app.state.status.session_key != sources.notification_key {
+            sources.notification_key = app.state.status.session_key.clone();
+            sources.subagent_notifications = app
+              .subscribe_subagent_notifications(&sources.notification_key);
+            notifications_open = true;
+          }
           if app.state.status.in_flight {
             app.state.spinner_tick = app.state.spinner_tick.wrapping_add(1);
             wake += 1;
@@ -367,6 +376,40 @@ pub fn RiboApp(
           if let Some(req) = req {
             pump_runtime.app.lock().await.on_approval_request(req);
             wake += 1;
+          }
+        }
+        frame = sources.subagent_notifications.recv(), if notifications_open => {
+          match frame {
+            Ok(frame) => {
+              let mut app = pump_runtime.app.lock().await;
+              if let Some(key) = app.on_subagent_session_started(&frame) {
+                app.spawn_subagent_stream_listener(
+                  key.clone(),
+                  sources.subagent_stream_tx.clone(),
+                );
+                // 订阅建立后立即只读快照，避免快速子代理漏掉建订阅前的事件
+                app.resync_subagent_session(&key).await;
+              }
+              wake += 1;
+            }
+            Err(broadcast::error::RecvError::Lagged(_)) => {
+              wake += 1;
+            }
+            Err(broadcast::error::RecvError::Closed) => {
+              notifications_open = false;
+            }
+          }
+        }
+        item = sources.subagent_stream.recv(), if subagent_stream_open => {
+          if let Some(item) = item {
+            let mut app = pump_runtime.app.lock().await;
+            let resync_key = app.apply_subagent_stream(item);
+            if let Some(key) = resync_key {
+              app.resync_subagent_session(&key).await;
+            }
+            wake += 1;
+          } else {
+            subagent_stream_open = false;
           }
         }
       }

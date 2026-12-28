@@ -45,7 +45,8 @@ impl HarnessConfig {
   /// 长期记忆目录（`data_dir/memory`）。
   ///
   /// 该值即 [`FileMemoryStore::new`](crate::memory::FileMemoryStore::new)
-  /// 的入参；CLI 装配层以 `harness.root/memory` 使用同一语义。
+  /// 的入参；CLI 装配层以 `harness.root/.ribo` 作为 `data_dir` 传入，
+  /// 最终落 `<harness.root>/.ribo/memory`，与 `sessions_dir` 同属内部产物。
   pub fn memory_dir(&self) -> PathBuf {
     self.data_dir.join("memory")
   }

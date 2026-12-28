@@ -34,6 +34,7 @@ mod mouse;
 mod render_helpers;
 mod session_history;
 mod state;
+mod transcript;
 mod trust_gate;
 mod turn;
 mod view;
@@ -87,13 +88,12 @@ async fn main() -> ExitCode {
     eprintln!("配置错误：{}", for_error(err));
     return ExitCode::FAILURE;
   }
-  let root = outcome.harness.root.clone();
-
   // 日志落文件（stdout 由 TUI 全屏占用）
-  // 全局域启用 → 日志写全局目录；否则写项目目录（失败自动回退）
+  // 由 [global].logs_to_global 独立选择：默认项目 .ribo/logs，
+  // 显式开启才写全局目录；失败回退项目 .ribo/logs
   let log_guard = match ra_cli::logging::init_file_logging_with_fallback(
     &outcome.log_root(),
-    &root,
+    &outcome.log_fallback_root(),
   ) {
     Ok(guard) => guard,
     Err(err) => {

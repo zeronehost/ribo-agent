@@ -1,5 +1,8 @@
 //! 渲染辅助：气泡折行（自折行真值）/ 行数缓存刷新 / Markdown 栅栏处理。
 
+use crate::collapse::{
+  CollapseSessionState, collapse_panel_for_bubble, collapse_session_state,
+};
 use crate::state::{AppState, ChatBubble, ChatBubbleBody};
 
 /// 渲染区默认宽度兜底（首次 draw 前的估算口径）。
@@ -90,6 +93,7 @@ pub fn bubble_line_count(
   bubble: &ChatBubble,
   width: u16,
   expanded: bool,
+  session: CollapseSessionState<'_>,
 ) -> usize {
   let width_u16 = width.max(4);
   let width = usize::from(width_u16);
@@ -118,8 +122,7 @@ pub fn bubble_line_count(
     }
     ChatBubbleBody::ToolResult { .. } => {
       // Collapse 折叠面板与 DialogView::bubble_lines 共用同一份视觉行真值
-      if let Some(panel) =
-        crate::collapse::collapse_panel_for_bubble(bubble, expanded)
+      if let Some(panel) = collapse_panel_for_bubble(bubble, expanded, session)
       {
         count += panel.lines(width_u16).len();
       } else {
@@ -211,31 +214,35 @@ pub fn join_text(content: &[ra_core::message::Content]) -> String {
 /// 返回全部气泡在当前宽度下的总视觉行数（粘底滚动上限依据）。
 pub fn refresh_line_cache(state: &mut AppState, width: u16) -> usize {
   let width = width.max(4);
+  let AppState {
+    chat,
+    scroll,
+    expanded_collapses,
+    collapse_headers,
+    subagent_transcripts,
+    ..
+  } = state;
   // 流式直写过的气泡先失效（本轮已更新内容）
-  for id in state.chat.take_invalidated() {
-    state.scroll.line_cache.remove(&id);
+  for id in chat.take_invalidated() {
+    scroll.line_cache.remove(&id);
   }
   let mut total = 0usize;
-  state.collapse_headers.clear();
-  for bubble in &state.chat.messages {
-    let expanded = state.expanded_collapses.contains(&bubble.id);
-    let cached = state.scroll.cached_lines(bubble.id, width);
+  collapse_headers.clear();
+  for bubble in &chat.messages {
+    let expanded = expanded_collapses.contains(&bubble.id);
+    let session =
+      collapse_session_state(bubble, expanded, subagent_transcripts);
+    let cached = scroll.cached_lines(bubble.id, width);
     let count = match cached {
       Some(count) => count,
       None => {
-        let count = bubble_line_count(bubble, width, expanded);
-        state.scroll.store_lines(bubble.id, width, count);
+        let count = bubble_line_count(bubble, width, expanded, session);
+        scroll.store_lines(bubble.id, width, count);
         count
       }
     };
-    if let Some(panel) =
-      crate::collapse::collapse_panel_for_bubble(bubble, expanded)
-    {
-      state.collapse_headers.push((
-        total,
-        panel.header_line_count(width),
-        bubble.id,
-      ));
+    if let Some(panel) = collapse_panel_for_bubble(bubble, expanded, session) {
+      collapse_headers.push((total, panel.header_line_count(width), bubble.id));
     }
     total += count;
   }
@@ -330,7 +337,10 @@ mod tests {
   #[test]
   fn ascii_short_text_counts_two_lines() {
     let b = bubble(ChatBubbleBody::User("ok".to_string()));
-    assert_eq!(bubble_line_count(&b, 80, false), 3);
+    assert_eq!(
+      bubble_line_count(&b, 80, false, CollapseSessionState::default()),
+      3
+    );
   }
 
   // 场景：CJK 宽字符按显示宽度折行（宽度 2/字符）。
@@ -339,16 +349,25 @@ mod tests {
   #[test]
   fn cjk_counts_by_display_width() {
     let b = bubble(ChatBubbleBody::User("汉".repeat(40)));
-    assert_eq!(bubble_line_count(&b, 80, false), 3);
+    assert_eq!(
+      bubble_line_count(&b, 80, false, CollapseSessionState::default()),
+      3
+    );
     let b = bubble(ChatBubbleBody::User("汉".repeat(81)));
-    assert_eq!(bubble_line_count(&b, 80, false), 5);
+    assert_eq!(
+      bubble_line_count(&b, 80, false, CollapseSessionState::default()),
+      5
+    );
   }
 
   // 场景：空正文占 1 行 + 前缀 + 分隔 = 3 行。
   #[test]
   fn empty_body_counts_one_line() {
     let b = bubble(ChatBubbleBody::User(String::new()));
-    assert_eq!(bubble_line_count(&b, 80, false), 3);
+    assert_eq!(
+      bubble_line_count(&b, 80, false, CollapseSessionState::default()),
+      3
+    );
   }
 
   // 场景：ensure_closed_fence 补闭合不影响原文。

@@ -16,9 +16,16 @@ use ra_agent::events::AgentEvent;
 use ra_cli::config::assemble::CliSession;
 
 #[cfg(test)]
+use tokio::sync::broadcast;
+
+#[cfg(test)]
 use crate::approval;
 #[cfg(test)]
 use crate::event_reducer;
+#[cfg(test)]
+use crate::input::AppInput;
+#[cfg(test)]
+use self::live_subagent::SubagentStreamItem;
 #[cfg(test)]
 use crate::render_helpers;
 #[cfg(test)]
@@ -36,6 +43,379 @@ pub(crate) async fn approval_request(
     Some(rx) => rx.recv().await,
     None => std::future::pending().await,
   }
+}
+
+/// 子代理会话轨迹实时状态与只读加载（仅测试门面使用）。
+#[cfg(test)]
+mod live_subagent {
+  //! 子代理会话轨迹的实时状态、只读加载与事件流转发。
+
+  use ra_agent::events::AgentEvent;
+  use ra_core::error::RiboResult;
+  use ra_core::message::Message;
+  use tokio::sync::{broadcast, mpsc};
+
+  use crate::render_helpers;
+  use crate::state::{AppState, ChatBubbleBody, TranscriptLoadState};
+  use crate::transcript::{
+    MAX_TRANSCRIPT_BYTES, format_subagent_transcript,
+    format_transcript_message, truncate_transcript_lines,
+  };
+
+  /// 父会话宿主通知中「子会话 key 已确定」的帧类型名。
+  pub const SUBAGENT_STARTED_NOTIFICATION: &str =
+    "subagent_session_started";
+
+  /// 子会话事件流项：`key` 为完整子会话键。
+  #[derive(Debug)]
+  pub struct SubagentStreamItem {
+    /// 完整子会话键。
+    pub key: String,
+    /// 子会话事件或广播滞后信号。
+    pub event: SubagentStreamEvent,
+  }
+
+  /// 子会话事件或广播滞后信号（滞后时回落到只读转录全量重同步）。
+  #[derive(Debug)]
+  pub enum SubagentStreamEvent {
+    /// 子会话的 `AgentEvent`。
+    Agent(Box<AgentEvent>),
+    /// 广播滞后信号。
+    Lagged,
+  }
+
+  /// 为子会话启动单订阅转发 task：只投递该子 key 的事件流给事件泵汇总。
+  pub fn spawn_subagent_stream_listener(
+    session: &ra_cli::config::assemble::CliSession,
+    key: String,
+    tx: mpsc::UnboundedSender<SubagentStreamItem>,
+  ) {
+    let mut rx = session.harness.subscribe_session(&key);
+    tokio::spawn(async move {
+      loop {
+        match rx.recv().await {
+          Ok(event) => {
+            let terminal = event.is_terminal();
+            let ok = tx
+              .send(SubagentStreamItem {
+                key: key.clone(),
+                event: SubagentStreamEvent::Agent(Box::new(event)),
+              })
+              .is_ok();
+            if !ok || terminal {
+              break;
+            }
+          }
+          Err(broadcast::error::RecvError::Lagged(_)) => {
+            if tx
+              .send(SubagentStreamItem {
+                key: key.clone(),
+                event: SubagentStreamEvent::Lagged,
+              })
+              .is_err()
+            {
+              break;
+            }
+          }
+          Err(broadcast::error::RecvError::Closed) => break,
+        }
+      }
+    });
+  }
+
+  /// 把子会话 key 写入父气泡并主动展开轨迹、粘底跟随。
+  fn activate_live_subagent(
+    state: &mut AppState,
+    call_id: &str,
+    key: &str,
+  ) -> Option<u64> {
+    if let Some(&id) = state.live_subagent_sessions.get(key) {
+      return Some(id);
+    }
+    let bubble_id =
+      state.chat.tool_bubble_index(call_id).and_then(|pos| {
+        let bubble = state.chat.messages.get_mut(pos)?;
+        let ChatBubbleBody::ToolResult {
+          subagent: Some(meta),
+          ..
+        } = &mut bubble.body
+        else {
+          return None;
+        };
+        meta.session_key = Some(key.to_string());
+        Some(bubble.id)
+      })?;
+
+    state.expanded_collapses.insert(bubble_id);
+    state
+      .subagent_transcripts
+      .insert(key.to_string(), TranscriptLoadState::Ready(String::new()));
+    state.live_subagent_sessions.insert(key.to_string(), bubble_id);
+    state
+      .live_subagent_blocks
+      .insert(key.to_string(), Vec::new());
+    state.scroll.follow_end = true;
+    invalidate_collapse_cache(state, bubble_id, None);
+    Some(bubble_id)
+  }
+
+  /// 父 `ToolExecutionStart` 插入气泡后消费暂存的实时子会话通知。
+  pub(crate) fn consume_pending_subagent_start(
+    state: &mut AppState,
+    call_id: &str,
+  ) {
+    if let Some(key) = state.pending_subagent_starts.remove(call_id) {
+      activate_live_subagent(state, call_id, &key);
+    }
+  }
+
+  /// 收到 `subagent_session_started` 宿主通知：写入父气泡子会话 key 并
+  /// 主动展开轨迹、粘底跟随；返回子会话 key 供事件泵启动单订阅转发。
+  pub(crate) fn on_subagent_session_started(
+    state: &mut AppState,
+    frame: &serde_json::Value,
+  ) -> Option<String> {
+    if frame["kind"].as_str() != Some(SUBAGENT_STARTED_NOTIFICATION) {
+      return None;
+    }
+    let key = frame["subagent_session_key"].as_str()?.to_string();
+    let call_id = frame["tool_call_id"].as_str()?;
+    let prefix = format!("{}/sub/", state.status.session_key);
+    if !key.starts_with(&prefix)
+      || !state.live_subagent_listeners.insert(key.clone())
+    {
+      return None;
+    }
+    if activate_live_subagent(state, call_id, &key).is_none() {
+      state
+        .pending_subagent_starts
+        .insert(call_id.to_string(), key.clone());
+    }
+    Some(key)
+  }
+
+  /// 父工具结果已带子会话 key 时，标记该实时会话待终态校准并自动折叠。
+  pub(crate) fn mark_live_finalize_if_present(
+    state: &mut AppState,
+    key: Option<&str>,
+  ) {
+    if let Some(key) = key
+      && state.live_subagent_sessions.contains_key(key)
+    {
+      state.pending_finalize_subagents.insert(key.to_string());
+    }
+  }
+
+  /// 处理子会话转发流：增量更新轨迹；`AgentEnd` 全量校准并自动折叠。
+  pub(crate) fn apply_subagent_stream(
+    state: &mut AppState,
+    item: SubagentStreamItem,
+  ) -> Option<String> {
+    let bubble_id = *state.live_subagent_sessions.get(&item.key)?;
+    match item.event {
+      SubagentStreamEvent::Lagged => Some(item.key),
+      SubagentStreamEvent::Agent(event) => {
+        match *event {
+          AgentEvent::MessageStart { message } => {
+            let block = format_transcript_message(&message);
+            if !block.is_empty()
+              && let Some(blocks) =
+                state.live_subagent_blocks.get_mut(&item.key)
+            {
+              blocks.push(block);
+              refresh_live_transcript(state, &item.key, bubble_id);
+            }
+          }
+          AgentEvent::MessageUpdate { partial } => {
+            let block = format_transcript_message(&Message::Assistant(
+              (*partial).clone(),
+            ));
+            replace_last_live_block(state, &item.key, bubble_id, block);
+          }
+          AgentEvent::MessageEnd { message } => {
+            if let Message::Assistant(_) = &message {
+              let block = format_transcript_message(&message);
+              replace_last_live_block(state, &item.key, bubble_id, block);
+            }
+          }
+          AgentEvent::AgentEnd { messages, .. } => {
+            finish_live_subagent(state, &item.key, bubble_id, &messages);
+          }
+          _ => {}
+        }
+        None
+      }
+    }
+  }
+
+  /// 流式聚合快照替换最后一条 assistant 块（MessageStart 已插入该块）。
+  fn replace_last_live_block(
+    state: &mut AppState,
+    key: &str,
+    bubble_id: u64,
+    block: String,
+  ) {
+    let Some(blocks) = state.live_subagent_blocks.get_mut(key) else {
+      return;
+    };
+    if let Some(last) = blocks.last_mut() {
+      *last = block;
+    } else if !block.is_empty() {
+      blocks.push(block);
+    }
+    refresh_live_transcript(state, key, bubble_id);
+  }
+
+  /// 把增量块列表拼接为展示文本并失效行数缓存。
+  fn refresh_live_transcript(
+    state: &mut AppState,
+    key: &str,
+    bubble_id: u64,
+  ) {
+    let text = state
+      .live_subagent_blocks
+      .get(key)
+      .map(|blocks| truncate_transcript_lines(blocks, MAX_TRANSCRIPT_BYTES))
+      .unwrap_or_default();
+    state
+      .subagent_transcripts
+      .insert(key.to_string(), TranscriptLoadState::Ready(text));
+    invalidate_collapse_cache(state, bubble_id, None);
+  }
+
+  /// 子代理结束：按最终转录全量校准，移除实时态并自动折叠面板。
+  fn finish_live_subagent(
+    state: &mut AppState,
+    key: &str,
+    bubble_id: u64,
+    messages: &[Message],
+  ) {
+    let text = format_subagent_transcript(messages, MAX_TRANSCRIPT_BYTES);
+    state
+      .subagent_transcripts
+      .insert(key.to_string(), TranscriptLoadState::Ready(text));
+    state.live_subagent_sessions.remove(key);
+    state.live_subagent_blocks.remove(key);
+    state.live_subagent_listeners.remove(key);
+    state.expanded_collapses.remove(&bubble_id);
+    invalidate_collapse_cache(state, bubble_id, None);
+  }
+
+  /// 收下异步只读加载结果并内联缓存到折叠面板。
+  pub(crate) fn apply_loaded_transcript(
+    state: &mut AppState,
+    bubble_id: u64,
+    key: String,
+    result: RiboResult<Vec<Message>>,
+  ) {
+    let entry = match result {
+      Ok(messages) => TranscriptLoadState::Ready(
+        format_subagent_transcript(&messages, MAX_TRANSCRIPT_BYTES),
+      ),
+      Err(err) => {
+        tracing::warn!(%key, %err, "read subagent session transcript failed");
+        TranscriptLoadState::Error(err.to_string())
+      }
+    };
+    let start_row = state
+      .collapse_headers
+      .iter()
+      .find(|(_, _, id)| *id == bubble_id)
+      .map(|(start, _, _)| *start);
+    state.subagent_transcripts.insert(key, entry);
+    invalidate_collapse_cache(state, bubble_id, start_row);
+  }
+
+  /// 收下只读快照重同步结果并重置增量块列表，避免重复追加。
+  pub(crate) fn apply_resync_result(
+    state: &mut AppState,
+    key: &str,
+    result: RiboResult<Vec<Message>>,
+  ) {
+    let Some(&bubble_id) = state.live_subagent_sessions.get(key) else {
+      return;
+    };
+    let entry = match result {
+      Ok(messages) => {
+        let blocks: Vec<String> = messages
+          .iter()
+          .map(format_transcript_message)
+          .filter(|block| !block.is_empty())
+          .collect();
+        let text = truncate_transcript_lines(&blocks, MAX_TRANSCRIPT_BYTES);
+        state.live_subagent_blocks.insert(key.to_string(), blocks);
+        TranscriptLoadState::Ready(text)
+      }
+      Err(err) => {
+        tracing::warn!(%key, %err, "resync subagent session failed");
+        TranscriptLoadState::Error(err.to_string())
+      }
+    };
+    state.subagent_transcripts.insert(key.to_string(), entry);
+    invalidate_collapse_cache(state, bubble_id, None);
+  }
+
+  /// 收下终态只读校准结果并自动折叠。
+  pub(crate) fn apply_finalize_result(
+    state: &mut AppState,
+    key: &str,
+    result: RiboResult<Vec<Message>>,
+  ) {
+    let Some(&bubble_id) = state.live_subagent_sessions.get(key) else {
+      return;
+    };
+    let text = match result {
+      Ok(messages) => {
+        format_subagent_transcript(&messages, MAX_TRANSCRIPT_BYTES)
+      }
+      Err(err) => {
+        tracing::warn!(%key, %err, "finalize subagent session failed");
+        format!("轨迹读取失败：{err}")
+      }
+    };
+    state
+      .subagent_transcripts
+      .insert(key.to_string(), TranscriptLoadState::Ready(text));
+    state.live_subagent_sessions.remove(key);
+    state.live_subagent_blocks.remove(key);
+    state.live_subagent_listeners.remove(key);
+    state.expanded_collapses.remove(&bubble_id);
+    invalidate_collapse_cache(state, bubble_id, None);
+  }
+
+  /// 折叠面板内容变化后失效该气泡行数缓存，并对非粘底视口做行偏移补偿。
+  pub(crate) fn invalidate_collapse_cache(
+    state: &mut AppState,
+    bubble_id: u64,
+    start_row: Option<usize>,
+  ) {
+    let width = state.dialog_width;
+    let before = render_helpers::refresh_line_cache(state, width);
+    let offset_before = usize::from(state.scroll.offset);
+    let follow_end = state.scroll.follow_end;
+    state.chat.invalidate_cache(bubble_id);
+    let after = render_helpers::refresh_line_cache(state, width);
+    if !follow_end
+      && let Some(start) = start_row
+      && start <= offset_before
+    {
+      let delta = after as i64 - before as i64;
+      let max_offset = after
+        .saturating_sub(crate::event_reducer::dialog_visible_rows(state));
+      let updated = (offset_before as i64 + delta).clamp(0, max_offset as i64);
+      state.scroll.offset = updated as u16;
+    }
+    state.dialog_selection = None;
+  }
+}
+
+/// 屏幕坐标是否落在区域内部（0-based 列/行）。
+#[cfg(test)]
+fn rect_contains(area: ratatui::layout::Rect, column: u16, row: u16) -> bool {
+  column >= area.x
+    && row >= area.y
+    && column < area.x.saturating_add(area.width)
+    && row < area.y.saturating_add(area.height)
 }
 
 /// TUI 应用门面（仅测试）：状态树 + 会话门面 + 视图根布局。
@@ -56,6 +436,19 @@ pub struct App {
   layout: RootLayout,
   /// 绘制计数（测试观测：一轮至多一次 draw）。
   pub draws: usize,
+}
+
+/// 后台事件泵独占持有的事件源（测试门面用，避免跨 await 持状态锁）。
+#[cfg(test)]
+pub struct EventSources {
+  /// 父会话事件流。
+  pub events: broadcast::Receiver<AgentEvent>,
+  /// 宿主子会话通知流。
+  pub subagent_notifications: broadcast::Receiver<serde_json::Value>,
+  /// 子会话事件流转发接收端。
+  pub subagent_stream: mpsc::UnboundedReceiver<SubagentStreamItem>,
+  /// 子会话事件流转发发送端（传给单订阅 listener task）。
+  pub subagent_stream_tx: mpsc::UnboundedSender<SubagentStreamItem>,
 }
 
 #[cfg(test)]
@@ -108,6 +501,14 @@ impl App {
   /// 本轮输入，用户误以为「会话历史丢失」。
   async fn load_session_history(&mut self) {
     session_history::load_session_history(&mut self.state, &self.session).await;
+    // 切会话后清理子代理实时轨迹相关状态，避免串会话残留
+    self.state.collapse_headers.clear();
+    self.state.subagent_transcripts.clear();
+    self.state.live_subagent_sessions.clear();
+    self.state.live_subagent_blocks.clear();
+    self.state.pending_subagent_starts.clear();
+    self.state.live_subagent_listeners.clear();
+    self.state.pending_finalize_subagents.clear();
   }
 
   /// 绘制一帧：刷新行数缓存（按当前宽度）→ 布局渲染。
@@ -174,9 +575,112 @@ impl App {
     crate::mouse::on_move(&mut self.state, column, row)
   }
 
-  /// 鼠标按下（委托 [`crate::mouse::on_down`]）。
-  fn on_mouse_down(&mut self, column: u16, row: u16) {
+  /// 鼠标按下：优先处理折叠标题点击，其余委托 [`crate::mouse::on_down`]。
+  fn on_mouse_down(&mut self, column: u16, row: u16) -> Option<AppInput> {
+    if let Some(result) = self.handle_collapse_header_click(column, row) {
+      return result;
+    }
     crate::mouse::on_down(&mut self.state, column, row);
+    None
+  }
+
+  /// 点击折叠标题时切换展开态并返回需要异步加载的轨迹请求。
+  ///
+  /// 返回外层 `Some` 表示命中标题（内层为可选加载请求）；`None` 表示未命中。
+  fn handle_collapse_header_click(
+    &mut self,
+    column: u16,
+    row: u16,
+  ) -> Option<Option<AppInput>> {
+    if self.state.pending_approval.is_some() && !self.state.approval_editing
+    {
+      return None;
+    }
+    if let Some(geo) = crate::mouse::scrollbar_geometry(&mut self.state) {
+      let track = geo.track;
+      if column == track.x
+        && row >= track.y
+        && row < track.y.saturating_add(track.height)
+      {
+        return None;
+      }
+    }
+    let text_area =
+      crate::view::dialog::dialog_text_area(self.state.dialog_area);
+    if !rect_contains(text_area, column, row) {
+      return None;
+    }
+    let width = self.state.dialog_width;
+    let total = render_helpers::refresh_line_cache(&mut self.state, width);
+    let visible = event_reducer::dialog_visible_rows(&self.state);
+    let max_offset = total.saturating_sub(visible);
+    let offset = if self.state.scroll.follow_end {
+      max_offset
+    } else {
+      usize::from(self.state.scroll.offset).min(max_offset)
+    };
+    let point = (
+      (column - text_area.x).min(text_area.width.saturating_sub(1)),
+      (row - text_area.y).min(text_area.height.saturating_sub(1)),
+    );
+    let abs_row = offset + usize::from(point.1);
+    let header_hit = self
+      .state
+      .collapse_headers
+      .iter()
+      .copied()
+      .find(|(start, len, _)| abs_row >= *start && abs_row < *start + *len);
+    let (start, _, id) = header_hit?;
+    self.state.scrollbar_drag = None;
+    self.state.dialog_selection = None;
+    self.state.input_dragging = false;
+    self
+      .state
+      .editor
+      .lock()
+      .expect("editor mutex poisoned")
+      .cancel_selection();
+    let load = if self.state.expanded_collapses.remove(&id) {
+      None
+    } else {
+      self.state.expanded_collapses.insert(id);
+      let key = self
+        .state
+        .chat
+        .messages
+        .iter()
+        .find(|b| b.id == id)
+        .and_then(|b| match &b.body {
+          crate::state::ChatBubbleBody::ToolResult {
+            subagent: Some(meta),
+            ..
+          } => meta.session_key.clone(),
+          _ => None,
+        });
+      if let Some(key) = key
+        && !matches!(
+          self.state.subagent_transcripts.get(&key),
+          Some(
+            crate::state::TranscriptLoadState::Ready(_)
+              | crate::state::TranscriptLoadState::Loading
+          )
+        )
+      {
+        self
+          .state
+          .subagent_transcripts
+          .insert(key.clone(), crate::state::TranscriptLoadState::Loading);
+        Some(AppInput::LoadSubagentSession(id, key))
+      } else {
+        None
+      }
+    };
+    live_subagent::invalidate_collapse_cache(
+      &mut self.state,
+      id,
+      Some(start),
+    );
+    Some(load)
   }
 
   /// 鼠标拖动（委托 [`crate::mouse::on_drag`]）。
@@ -207,6 +711,222 @@ impl App {
   /// `AgentEvent` → `AppState` 映射（委托纯函数 [`event_reducer::apply_event`]）。
   pub fn apply_event(&mut self, event: &AgentEvent) {
     event_reducer::apply_event(&mut self.state, event);
+    // 测试门面补齐子代理实时轨迹钩子：通知先到则在 ToolExecutionStart
+    // 插入气泡后激活；父工具结果带子会话 key 时标记待终态校准。
+    match event {
+      AgentEvent::ToolExecutionStart { tool_call_id, .. } => {
+        live_subagent::consume_pending_subagent_start(
+          &mut self.state,
+          tool_call_id,
+        );
+      }
+      AgentEvent::ToolExecutionEnd { tool_call_id, .. } => {
+        self.mark_finalize_for_call(tool_call_id);
+      }
+      AgentEvent::MessageStart {
+        message: ra_core::message::Message::ToolResult(result),
+      } => {
+        self.mark_finalize_for_call(&result.tool_call_id);
+      }
+      _ => {}
+    }
+  }
+
+  /// 父 `ToolResult` 气泡已带子会话 key 时标记待终态校准。
+  fn mark_finalize_for_call(&mut self, call_id: &str) {
+    let key = self
+      .state
+      .chat
+      .tool_bubble_index(call_id)
+      .and_then(|pos| {
+        self.state.chat.messages.get(pos).and_then(|bubble| {
+          match &bubble.body {
+            crate::state::ChatBubbleBody::ToolResult {
+              subagent: Some(meta),
+              ..
+            } => meta.session_key.clone(),
+            _ => None,
+          }
+        })
+      });
+    live_subagent::mark_live_finalize_if_present(
+      &mut self.state,
+      key.as_deref(),
+    );
+  }
+
+  /// 应用一批事件并读回统计（保留指定事件流用于排空整批）。
+  async fn process_event_batch_from(
+    &mut self,
+    first: AgentEvent,
+    events: &mut broadcast::Receiver<AgentEvent>,
+  ) {
+    self.apply_event_batch(first, events);
+    self.refresh_context_stats().await;
+    let keys = std::mem::take(&mut self.state.pending_finalize_subagents);
+    for key in keys {
+      self.finalize_live_subagent(&key).await;
+    }
+  }
+
+  /// 同步应用首个事件并排空指定事件流中紧随的积压事件。
+  pub(crate) fn apply_event_batch(
+    &mut self,
+    first: AgentEvent,
+    events: &mut broadcast::Receiver<AgentEvent>,
+  ) {
+    self.apply_event(&first);
+    while let Ok(next) = events.try_recv() {
+      self.apply_event(&next);
+    }
+  }
+
+  /// 启动阶段：回放会话历史、刷新上下文统计并展示装配警告浮层。
+  pub(crate) async fn prepare_startup(&mut self) {
+    self.load_session_history().await;
+    self.refresh_context_stats().await;
+    if let Some(text) =
+      event_reducer::warnings_overlay_text(&self.state.status.warnings)
+      && self.state.overlay_text.is_none()
+    {
+      self.set_overlay(text);
+    }
+  }
+
+  /// 按终端宽度估算对话区宽度并刷新行数缓存（测试布局辅助）。
+  fn prepare_frame(&mut self, terminal_width: u16, terminal_height: u16) {
+    let width = crate::view::RootLayout::dialog_width(terminal_width);
+    self.state.dialog_width = width;
+    self.state.dialog_height = terminal_height;
+    render_helpers::refresh_line_cache(&mut self.state, width);
+  }
+
+  /// 当前对话区视口行数。
+  fn dialog_visible_rows(&self) -> usize {
+    event_reducer::dialog_visible_rows(&self.state)
+  }
+
+  /// 终端尺寸变化（测试门面仅记录日志）。
+  fn on_resize(&mut self, width: u16, height: u16) {
+    tracing::debug!(width = width, height = height, "terminal resized");
+  }
+
+  /// 输入事件分派（测试门面：与 kit 事件循环语义一致）。
+  pub(crate) async fn handle_input(&mut self, input: AppInput) -> bool {
+    match input {
+      AppInput::Key(key) => {
+        self.on_key(key).await;
+        true
+      }
+      AppInput::MouseScroll(delta) => {
+        self.on_mouse_scroll(delta);
+        true
+      }
+      AppInput::MouseMove(column, row) => self.on_mouse_move(column, row),
+      AppInput::MouseDown(column, row) => {
+        if let Some(AppInput::LoadSubagentSession(id, key)) =
+          self.on_mouse_down(column, row)
+        {
+          self.load_subagent_session(id, key).await;
+        }
+        true
+      }
+      AppInput::MouseDrag(column, row) => {
+        self.on_mouse_drag(column, row);
+        true
+      }
+      AppInput::MouseUp => {
+        self.on_mouse_up();
+        true
+      }
+      AppInput::Resize(width, height) => {
+        self.on_resize(width, height);
+        true
+      }
+      AppInput::LoadSubagentSession(id, key) => {
+        self.load_subagent_session(id, key).await;
+        true
+      }
+    }
+  }
+
+  /// 异步只读加载子会话轨迹并写回折叠面板缓存。
+  async fn load_subagent_session(&mut self, bubble_id: u64, key: String) {
+    let result = self.session.harness.read_session_messages(&key).await;
+    live_subagent::apply_loaded_transcript(
+      &mut self.state,
+      bubble_id,
+      key,
+      result,
+    );
+  }
+
+  /// 收到宿主子会话启动通知（委托 [`live_subagent`]）。
+  pub(crate) fn on_subagent_session_started(
+    &mut self,
+    frame: &serde_json::Value,
+  ) -> Option<String> {
+    live_subagent::on_subagent_session_started(&mut self.state, frame)
+  }
+
+  /// 应用子会话转发事件（委托 [`live_subagent`]）。
+  pub(crate) fn apply_subagent_stream(
+    &mut self,
+    item: SubagentStreamItem,
+  ) -> Option<String> {
+    live_subagent::apply_subagent_stream(&mut self.state, item)
+  }
+
+  /// 为子会话启动单订阅转发 task。
+  pub(crate) fn spawn_subagent_stream_listener(
+    &self,
+    key: String,
+    tx: mpsc::UnboundedSender<SubagentStreamItem>,
+  ) {
+    live_subagent::spawn_subagent_stream_listener(
+      &self.session,
+      key,
+      tx,
+    );
+  }
+
+  /// 广播滞后时只读重同步子会话转录。
+  pub(crate) async fn resync_subagent_session(&mut self, key: &str) {
+    if !self.state.live_subagent_sessions.contains_key(key) {
+      return;
+    }
+    let result = self.session.harness.read_session_messages(key).await;
+    live_subagent::apply_resync_result(&mut self.state, key, result);
+  }
+
+  /// 父工具结束后只读校准子会话终态并自动折叠。
+  pub(crate) async fn finalize_live_subagent(&mut self, key: &str) {
+    if !self.state.live_subagent_sessions.contains_key(key) {
+      return;
+    }
+    let result = self.session.harness.read_session_messages(key).await;
+    live_subagent::apply_finalize_result(
+      &mut self.state,
+      key,
+      result,
+    );
+  }
+
+  /// 取出后台事件泵独占持有的事件源（测试端到端事件循环用）。
+  pub fn take_event_sources(&mut self) -> EventSources {
+    let key = self.state.status.session_key.clone();
+    let subagent_notifications =
+      self.session.harness.subscribe_session_notifications(&key);
+    let (_dead_tx, dead_rx) = broadcast::channel(1);
+    let events = std::mem::replace(&mut self.session.events, dead_rx);
+    let (subagent_stream_tx, subagent_stream) =
+      mpsc::unbounded_channel::<SubagentStreamItem>();
+    EventSources {
+      events,
+      subagent_notifications,
+      subagent_stream,
+      subagent_stream_tx,
+    }
   }
 }
 
@@ -228,9 +948,13 @@ mod tests {
   use ratatui::layout::Rect;
 
   use super::*;
+  use super::live_subagent::{
+    SubagentStreamEvent, SUBAGENT_STARTED_NOTIFICATION,
+  };
   use crate::state::ChatBubbleBody;
   use crate::state::ChatBubbleBody as Body;
   use crate::state::ScrollbarHover;
+  use crate::state::{SubagentMeta, TranscriptLoadState};
   use crate::turn as turn_ctl;
   use crate::view::dialog;
   use crate::view::input as input_view;
@@ -1640,10 +2364,10 @@ mod tests {
       render_helpers::refresh_line_cache(&mut app.state, width);
     assert!(expanded_total > collapsed_total, "展开后行数应增加");
     let expanded = join_lines(&app.state);
-    assert!(expanded.contains("子代理最终回复"));
-    assert!(
-      expanded.contains("session › test/sub/run_1/sub1（轨迹入口，待接入）")
-    );
+    assert!(expanded.contains("task › 查询项目结构"));
+    assert!(expanded.contains("result › 子代理最终回复"));
+    assert!(expanded.contains("outcome › completed"));
+    assert!(!expanded.contains("session ›"));
 
     app.on_mouse_down(2, start as u16 + 1);
     assert!(!app.state.expanded_collapses.contains(&id), "再点应收起");
@@ -1739,5 +2463,602 @@ mod tests {
           && meta.outcome.as_deref() == Some("completed")
           && meta.session_key.as_deref() == Some("test/sub/run_1/sub1")
     ));
+  }
+
+  /// 构造带子代理折叠气泡的 App，并把子会话转录写入隔离存储。
+  async fn app_with_subagent_bubble(
+    key: Option<&str>,
+    write_transcript: bool,
+  ) -> (App, tempfile::TempDir, u64) {
+    let (mut app, dir) = test_app();
+    if write_transcript {
+      let sessions = dir.path().join(".ribo/sessions");
+      ra_harness::JsonlSessionStore::new(&sessions)
+        .append(
+          key.expect("transcript key"),
+          "run_1",
+          &[user_msg("子任务输入"), assistant_msg("轨迹回复")],
+        )
+        .await
+        .expect("write subagent transcript");
+    }
+    let id = app.state.chat.push(Body::ToolResult {
+      call_id: Some("c1".into()),
+      tool: "subagent".into(),
+      text: "子代理最终回复".into(),
+      is_error: false,
+      running: false,
+      subagent: Some(SubagentMeta {
+        task: Some("查询项目结构".into()),
+        outcome: Some("completed".into()),
+        session_key: key.map(str::to_string),
+      }),
+    });
+    app.state.dialog_area = Rect::new(0, 0, 100, 30);
+    app.prepare_frame(100, 30);
+    (app, dir, id)
+  }
+
+  fn dialog_visible_text(app: &App, width: u16) -> String {
+    let (_, _, lines) = dialog::visible_lines(&app.state, width, 200);
+    lines
+      .iter()
+      .flat_map(|line| line.spans.iter())
+      .map(|span| span.content.as_ref())
+      .collect::<Vec<_>>()
+      .join("")
+  }
+
+  // 场景：点击面板标题展开并自动只读加载 → 轨迹直接内联展示 → 点击面板标题整体收起 → 再展开直接复用缓存。
+  // 预期：轨迹不再单独折叠；行数缓存与真实渲染严格一致；顺序为 标题 → 轨迹 → result → outcome。
+  #[tokio::test]
+  async fn subagent_session_transcript_inlines_in_collapse_panel() {
+    let key = "test/sub/run_1/c1";
+    let (mut app, _dir, id) = app_with_subagent_bubble(Some(key), true).await;
+    let width = app.state.dialog_width;
+    let collapsed_total =
+      render_helpers::refresh_line_cache(&mut app.state, width);
+    assert_eq!(
+      collapsed_total,
+      dialog::visible_lines(&app.state, width, 200).2.len()
+    );
+
+    let (header_start, header_len, _) = *app
+      .state
+      .collapse_headers
+      .iter()
+      .find(|(_, _, bid)| *bid == id)
+      .expect("collapse header");
+    assert_eq!(header_len, 1);
+    assert!(
+      matches!(
+        app.on_mouse_down(2, header_start as u16 + 1),
+        Some(AppInput::LoadSubagentSession(bid, ref k)) if bid == id && k == key
+      ),
+      "展开时自动触发只读加载"
+    );
+    assert!(app.state.expanded_collapses.contains(&id));
+    assert!(app.state.dialog_selection.is_none());
+    assert!(matches!(
+      app.state.subagent_transcripts.get(key),
+      Some(TranscriptLoadState::Loading)
+    ));
+    let loading_total =
+      render_helpers::refresh_line_cache(&mut app.state, width);
+    assert_eq!(
+      loading_total,
+      dialog::visible_lines(&app.state, width, 200).2.len()
+    );
+    assert!(
+      dialog_visible_text(&app, width).contains("加载子会话轨迹…"),
+      "加载中提示内联显示"
+    );
+
+    app.load_subagent_session(id, key.to_string()).await;
+    assert!(matches!(
+      app.state.subagent_transcripts.get(key),
+      Some(TranscriptLoadState::Ready(_))
+    ));
+    let transcript_total =
+      render_helpers::refresh_line_cache(&mut app.state, width);
+    assert!(transcript_total > loading_total);
+    assert_eq!(
+      transcript_total,
+      dialog::visible_lines(&app.state, width, 200).2.len()
+    );
+    let text = dialog_visible_text(&app, width);
+    assert!(text.contains("task › 查询项目结构"));
+    assert!(text.contains("you › 子任务输入"));
+    assert!(text.contains("assistant › 轨迹回复"));
+    assert!(text.contains("result › 子代理最终回复"));
+    assert!(text.contains("outcome › completed"));
+    assert!(!text.contains("session ›"));
+    assert!(
+      text.find("task ›").unwrap() < text.find("you › 子任务输入").unwrap()
+    );
+    assert!(
+      text.find("assistant › 轨迹回复").unwrap()
+        < text.find("result ›").unwrap()
+    );
+    assert!(text.find("result ›").unwrap() < text.find("outcome ›").unwrap());
+
+    // 再次点击面板标题整体收起，缓存保留；再展开直接显示轨迹，无需二次展开轨迹
+    assert!(app.on_mouse_down(2, header_start as u16 + 1).is_none());
+    assert!(!app.state.expanded_collapses.contains(&id));
+    assert!(app.state.subagent_transcripts.contains_key(key));
+    assert_eq!(
+      render_helpers::refresh_line_cache(&mut app.state, width),
+      collapsed_total
+    );
+    assert!(!dialog_visible_text(&app, width).contains("you › 子任务输入"));
+    assert!(app.on_mouse_down(2, header_start as u16 + 1).is_none());
+    assert!(app.state.expanded_collapses.contains(&id));
+    assert_eq!(
+      render_helpers::refresh_line_cache(&mut app.state, width),
+      transcript_total
+    );
+    assert!(
+      dialog_visible_text(&app, width).contains("assistant › 轨迹回复"),
+      "缓存命中后轨迹直接展示"
+    );
+  }
+
+  // 场景：session_key 无对应转录文件；重复展开去重；切会话清空缓存。
+  // 预期：面板内显示读取失败行，不弹浮层；Loading 态不重复触发；历史重载清空缓存。
+  #[tokio::test]
+  async fn subagent_session_error_dedup_and_history_clear() {
+    let key = "test/sub/run_1/missing";
+    let (mut app, _dir, id) = app_with_subagent_bubble(Some(key), false).await;
+    let width = app.state.dialog_width;
+    let (header_start, _, _) = app
+      .state
+      .collapse_headers
+      .iter()
+      .find(|(_, _, bid)| *bid == id)
+      .copied()
+      .expect("collapse header");
+    app
+      .handle_input(AppInput::MouseDown(2, header_start as u16 + 1))
+      .await;
+    assert!(
+      app.state.expanded_collapses.contains(&id),
+      "header click should expand"
+    );
+    assert!(matches!(
+      app.state.subagent_transcripts.get(key),
+      Some(TranscriptLoadState::Error(_))
+    ));
+    assert!(app.state.overlay_text.is_none(), "错误内联显示，不弹浮层");
+    let text = dialog_visible_text(&app, width);
+    assert!(text.contains("task › 查询项目结构"));
+    assert!(text.contains("轨迹读取失败："));
+    assert!(!text.contains("session ›"));
+    assert_eq!(
+      render_helpers::refresh_line_cache(&mut app.state, width),
+      dialog::visible_lines(&app.state, width, 200).2.len()
+    );
+
+    // Loading 去重：Loading 中收起再展开不发起新加载
+    app
+      .state
+      .subagent_transcripts
+      .insert(key.into(), TranscriptLoadState::Loading);
+    assert!(app.on_mouse_down(2, header_start as u16 + 1).is_none());
+    assert!(
+      app.on_mouse_down(2, header_start as u16 + 1).is_none(),
+      "Loading 中重复展开不重复发起"
+    );
+
+    // 切会话重载历史：缓存与展开态一并清空
+    app.load_session_history().await;
+    assert!(app.state.subagent_transcripts.is_empty());
+    assert!(app.state.collapse_headers.is_empty());
+    assert!(app.state.expanded_collapses.is_empty());
+  }
+
+  // 场景：窄屏折行 + 非粘底视口下的折叠展开。
+  // 预期：行数缓存、渲染与两个命中区间严格同源；展开后视口行偏移随增量补偿，
+  // 原视口顶部的标题行保持在原位，不会跳动。
+  #[tokio::test]
+  async fn collapse_inline_narrow_screen_and_scroll_compensation() {
+    let key = "test/sub/run_1/narrow";
+    let (mut app, _dir, _) = app_with_subagent_bubble(Some(key), true).await;
+    // 先放 8 条填充消息，再放子代理气泡，使折叠标题落在会话末尾
+    app.state.chat.clear();
+    app.state.scroll.clear_cache();
+    app.state.expanded_collapses.clear();
+    for n in 0..8 {
+      app.state.chat.push(Body::User(format!("填充消息{n}")));
+    }
+    let id = app.state.chat.push(Body::ToolResult {
+      call_id: Some("c1".into()),
+      tool: "subagent".into(),
+      text: "子代理最终回复".into(),
+      is_error: false,
+      running: false,
+      subagent: Some(SubagentMeta {
+        task: Some("查询项目结构".into()),
+        outcome: Some("completed".into()),
+        session_key: Some(key.into()),
+      }),
+    });
+    // 构造窄屏与极小视口（visible = height - 2 = 2 行）
+    app.state.dialog_area = Rect::new(0, 0, 60, 4);
+    app.prepare_frame(60, 4);
+    let width = app.state.dialog_width;
+    assert!(width < 40, "窄屏下折叠面板应折行");
+    let total = render_helpers::refresh_line_cache(&mut app.state, width);
+    let (header_start, header_len, _) = *app
+      .state
+      .collapse_headers
+      .iter()
+      .find(|(_, _, bid)| *bid == id)
+      .expect("collapse header");
+    assert!(header_len >= 1, "窄屏标题可折多行");
+    let max_offset = total.saturating_sub(app.dialog_visible_rows());
+    assert!(
+      header_start <= max_offset && max_offset < header_start + header_len,
+      "标题行应处于视口顶部附近"
+    );
+    app.state.scroll.follow_end = false;
+    app.state.scroll.offset = max_offset as u16;
+
+    // 点击顶部标题行展开，视口顶部应保持同一标题行
+    app.handle_input(AppInput::MouseDown(2, 1)).await;
+    assert!(app.state.expanded_collapses.contains(&id));
+    let expanded_total =
+      render_helpers::refresh_line_cache(&mut app.state, width);
+    assert_eq!(
+      expanded_total,
+      dialog::visible_lines(&app.state, width, expanded_total)
+        .2
+        .len(),
+      "窄屏展开后行数缓存与真实渲染一致"
+    );
+    assert_eq!(
+      usize::from(app.state.scroll.offset),
+      max_offset + expanded_total - total,
+      "非粘底视口应随展开行数补偿"
+    );
+    let expanded_text = dialog_visible_text(&app, width);
+    assert!(expanded_text.contains("task › 查询项目结构"));
+    assert!(!expanded_text.contains("session ›"));
+  }
+
+  /// 构造已绑定当前会话键、可渲染的测试 App。
+  fn live_app() -> (App, tempfile::TempDir) {
+    let (mut app, dir) = test_app();
+    app.state.status.session_key = "test".into();
+    app.state.dialog_area = Rect::new(0, 0, 100, 30);
+    app.prepare_frame(100, 30);
+    (app, dir)
+  }
+
+  fn subagent_start_frame(key: &str, call_id: &str) -> serde_json::Value {
+    serde_json::json!({
+      "kind": SUBAGENT_STARTED_NOTIFICATION,
+      "subagent_session_key": key,
+      "tool_call_id": call_id,
+    })
+  }
+
+  fn subagent_tool_start() -> AgentEvent {
+    AgentEvent::ToolExecutionStart {
+      tool_call_id: "c1".into(),
+      tool_name: "subagent".into(),
+      args: serde_json::json!({"task": "实时子任务"}),
+    }
+  }
+
+  fn stream_item(key: &str, event: AgentEvent) -> SubagentStreamItem {
+    SubagentStreamItem {
+      key: key.to_string(),
+      event: SubagentStreamEvent::Agent(Box::new(event)),
+    }
+  }
+
+  // 场景：通知到达 → 主动展开与粘底跟随 → 实时增量/流式替换 → AgentEnd 自动折叠。
+  // 预期：轨迹随事件增长、MessageUpdate 替换末块、结束后面板折叠但缓存保留终态。
+  #[tokio::test]
+  async fn subagent_live_stream_auto_expands_follows_and_collapses_on_end() {
+    let (mut app, _dir) = live_app();
+    let key = "test/sub/run_1/c1";
+    app.apply_event(&subagent_tool_start());
+    let id = app.state.chat.messages[0].id;
+
+    assert_eq!(
+      app
+        .on_subagent_session_started(&subagent_start_frame(key, "c1"))
+        .as_deref(),
+      Some(key)
+    );
+    assert!(app.state.expanded_collapses.contains(&id));
+    assert!(app.state.scroll.follow_end);
+    assert_eq!(app.state.live_subagent_sessions.get(key), Some(&id));
+    assert!(matches!(
+      &app.state.chat.messages[0].body,
+      Body::ToolResult { subagent: Some(meta), .. }
+        if meta.session_key.as_deref() == Some(key)
+    ));
+    // 重复通知不重复启动 listener
+    assert_eq!(
+      app.on_subagent_session_started(&subagent_start_frame(key, "c1")),
+      None
+    );
+
+    // 用户中途上滚脱离粘底后，后续轨迹更新不强制拉回
+    app.state.scroll.follow_end = false;
+    app.state.scroll.offset = 0;
+    app.apply_subagent_stream(stream_item(
+      key,
+      AgentEvent::MessageStart {
+        message: user_msg("实时输入"),
+      },
+    ));
+    app.apply_subagent_stream(stream_item(
+      key,
+      AgentEvent::MessageStart {
+        message: assistant_msg("草稿"),
+      },
+    ));
+    let partial = match assistant_msg("终稿") {
+      Message::Assistant(assistant) => Arc::new(assistant),
+      other => panic!("期望助手消息，实际 {other:?}"),
+    };
+    app.apply_subagent_stream(stream_item(
+      key,
+      AgentEvent::MessageUpdate { partial },
+    ));
+    assert!(!app.state.scroll.follow_end, "用户上滚后应尊重脱离粘底");
+    let text = match app.state.subagent_transcripts.get(key) {
+      Some(TranscriptLoadState::Ready(text)) => text.clone(),
+      other => panic!("应为 Ready，实际 {other:?}"),
+    };
+    assert!(text.contains("you › 实时输入"));
+    assert!(text.contains("assistant › 终稿"));
+    assert!(!text.contains("草稿"), "MessageUpdate 应替换末块而非追加");
+    let width = app.state.dialog_width;
+    assert_eq!(
+      render_helpers::refresh_line_cache(&mut app.state, width),
+      dialog::visible_lines(&app.state, width, 200).2.len()
+    );
+
+    // AgentEnd 全量校准并自动折叠，缓存保留终态文本
+    assert_eq!(
+      app.apply_subagent_stream(stream_item(
+        key,
+        AgentEvent::AgentEnd {
+          messages: vec![user_msg("实时输入"), assistant_msg("终稿")],
+          outcome: ra_agent::types::LoopOutcome::Completed,
+        },
+      )),
+      None
+    );
+    assert!(!app.state.expanded_collapses.contains(&id));
+    assert!(!app.state.live_subagent_sessions.contains_key(key));
+    assert!(matches!(app.state.subagent_transcripts.get(key),
+        Some(TranscriptLoadState::Ready(text)) if text.contains("assistant › 终稿")));
+    assert_eq!(
+      render_helpers::refresh_line_cache(&mut app.state, width),
+      dialog::visible_lines(&app.state, width, 200).2.len()
+    );
+  }
+
+  // 场景：通知早于父 ToolExecutionStart 到达（跨通道乱序）。
+  // 预期：通知仍启动 listener 并暂存，ToolExecutionStart 插入气泡后立即激活实时展示。
+  #[tokio::test]
+  async fn subagent_live_notification_before_tool_start_activates_on_start() {
+    let (mut app, _dir) = live_app();
+    let key = "test/sub/run_1/c1";
+    assert_eq!(
+      app.on_subagent_session_started(&subagent_start_frame(key, "c1")),
+      Some(key.to_string())
+    );
+    assert!(app.state.pending_subagent_starts.contains_key("c1"));
+    assert!(app.state.live_subagent_sessions.is_empty());
+
+    app.apply_event(&subagent_tool_start());
+    let id = app.state.chat.messages[0].id;
+    assert!(!app.state.pending_subagent_starts.contains_key("c1"));
+    assert_eq!(app.state.live_subagent_sessions.get(key), Some(&id));
+    assert!(app.state.expanded_collapses.contains(&id));
+  }
+
+  // 场景：广播滞后回落只读全量重同步，切换会话清空全部实时态。
+  // 预期：Lagged 返回待同步 key，resync 写入磁盘终态；切会话后无残留订阅/缓存。
+  #[tokio::test]
+  async fn subagent_live_lagged_resync_and_session_switch_clear() {
+    let (mut app, dir) = live_app();
+    let key = "test/sub/run_1/c1";
+    app.apply_event(&subagent_tool_start());
+    assert_eq!(
+      app.on_subagent_session_started(&subagent_start_frame(key, "c1")),
+      Some(key.to_string())
+    );
+    let lagged = SubagentStreamItem {
+      key: key.to_string(),
+      event: SubagentStreamEvent::Lagged,
+    };
+    assert_eq!(app.apply_subagent_stream(lagged), Some(key.to_string()));
+
+    let sessions = dir.path().join(".ribo/sessions");
+    ra_harness::JsonlSessionStore::new(&sessions)
+      .append(
+        key,
+        "run_1",
+        &[user_msg("磁盘输入"), assistant_msg("磁盘回复")],
+      )
+      .await
+      .expect("write subagent transcript");
+    app.resync_subagent_session(key).await;
+    assert!(matches!(app.state.subagent_transcripts.get(key),
+        Some(TranscriptLoadState::Ready(text)) if text.contains("assistant › 磁盘回复")));
+
+    app.state.status.session_key = "other".into();
+    app.load_session_history().await;
+    assert!(app.state.live_subagent_sessions.is_empty());
+    assert!(app.state.live_subagent_listeners.is_empty());
+    assert!(app.state.live_subagent_blocks.is_empty());
+    assert!(app.state.pending_subagent_starts.is_empty());
+    assert!(app.state.subagent_transcripts.is_empty());
+  }
+
+  // 场景：真实 mock 装配下父模型派生 subagent，事件泵消费通知与子会话事件流。
+  // 预期：子代理启动即自动展开并实时出现轨迹，子 AgentEnd 后自动折叠且终态缓存保留。
+  #[tokio::test]
+  async fn subagent_live_end_to_end_auto_expands_and_collapses() {
+    let parent_step = MockStep::Complete(Arc::new(|_| {
+      let mut message = AssistantMessage::empty("mock", "mock-model", 0);
+      message.content = vec![Content::ToolCall(ra_core::message::ToolCall {
+        id: "call_live".into(),
+        name: "subagent".into(),
+        arguments: serde_json::json!({"task": "实时端到端子任务"}),
+        signature: None,
+        namespace: None,
+      })];
+      (StopReason::ToolUse, message)
+    }));
+    let child_step = MockStep::Complete(Arc::new(|_| {
+      let mut message = AssistantMessage::empty("mock", "mock-model", 0);
+      message.content = vec![Content::Text(TextContent {
+        content: "子代理实时结论".into(),
+        signature: None,
+      })];
+      (StopReason::Stop, message)
+    }));
+    let final_step = MockStep::Complete(Arc::new(|_| {
+      let mut message = AssistantMessage::empty("mock", "mock-model", 0);
+      message.content = vec![Content::Text(TextContent {
+        content: "父最终结论".into(),
+        signature: None,
+      })];
+      (StopReason::Stop, message)
+    }));
+    let (mut app, _dir) =
+      test_app_with_steps(vec![parent_step, child_step, final_step]);
+    app.prepare_startup().await;
+    app.state.dialog_area = Rect::new(0, 0, 100, 30);
+    app.prepare_frame(100, 30);
+    let mut sources = app.take_event_sources();
+    input_view::set_editor_text(&app.state, "启动子代理");
+    assert!(turn_ctl::submit(&mut app.state, &app.session));
+
+    let mut saw_expanded = false;
+    let mut saw_child_text = false;
+    let deadline =
+      tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+      tokio::select! {
+        event = sources.events.recv() => {
+          match event {
+            Ok(first) => app
+              .process_event_batch_from(first, &mut sources.events)
+              .await,
+            Err(_) => break,
+          }
+        }
+        frame = sources.subagent_notifications.recv() => {
+          if let Ok(frame) = frame
+            && let Some(key) = app.on_subagent_session_started(&frame)
+          {
+            app.spawn_subagent_stream_listener(
+              key.clone(),
+              sources.subagent_stream_tx.clone(),
+            );
+            app.resync_subagent_session(&key).await;
+          }
+        }
+        item = sources.subagent_stream.recv() => {
+          if let Some(item) = item {
+            let resync = app.apply_subagent_stream(item);
+            if let Some(key) = resync {
+              app.resync_subagent_session(&key).await;
+            }
+          }
+        }
+        // 周期唤醒以检查 deadline 与退出条件，避免静默时 select 永久挂起
+        _ = tokio::time::sleep(std::time::Duration::from_millis(20)) => {}
+      }
+      if !app.state.expanded_collapses.is_empty() {
+        saw_expanded = true;
+      }
+      if app.state.subagent_transcripts.values().any(|state| {
+        matches!(state, TranscriptLoadState::Ready(text) if text.contains("子代理实时结论"))
+      }) {
+        saw_child_text = true;
+      }
+      if !app.state.status.in_flight
+        && app.state.live_subagent_sessions.is_empty()
+        && saw_expanded
+        && saw_child_text
+      {
+        break;
+      }
+    }
+    assert!(saw_expanded, "子代理运行期间折叠面板应自动展开");
+    assert!(saw_child_text, "应实时收到子代理轨迹文本");
+    assert!(
+      app.state.live_subagent_sessions.is_empty(),
+      "子代理结束后实时态应清空"
+    );
+    assert!(
+      app.state.expanded_collapses.is_empty(),
+      "子代理结束后应自动折叠"
+    );
+    assert!(
+      app.state.subagent_transcripts.values().any(|state| {
+        matches!(state, TranscriptLoadState::Ready(text)
+          if text.contains("assistant › 子代理实时结论"))
+      }),
+      "折叠后子代理终态轨迹仍应缓存"
+    );
+  }
+
+  // 场景：子事件流完全漏订阅，父 ToolExecutionEnd 带子会话 key 到达。
+  // 预期：异步只读校准终态并自动折叠，不依赖子事件流。
+  #[tokio::test]
+  async fn subagent_live_parent_tool_end_finalizes_without_child_events() {
+    let (mut app, dir) = live_app();
+    let key = "test/sub/run_1/c1";
+    let sessions = dir.path().join(".ribo/sessions");
+    ra_harness::JsonlSessionStore::new(&sessions)
+      .append(
+        key,
+        "run_1",
+        &[user_msg("子任务输入"), assistant_msg("兜底结论")],
+      )
+      .await
+      .expect("write subagent transcript");
+
+    app.apply_event(&subagent_tool_start());
+    let id = app.state.chat.messages[0].id;
+    app.on_subagent_session_started(&subagent_start_frame(key, "c1"));
+    assert!(app.state.expanded_collapses.contains(&id));
+
+    app.apply_event(&AgentEvent::ToolExecutionEnd {
+      tool_call_id: "c1".into(),
+      tool_name: "subagent".into(),
+      result: Arc::new(ra_tools::types::ToolExecutionResult {
+        content: vec![ra_tools::types::ToolOutput::Text(TextContent {
+          content: "兜底结论".into(),
+          signature: None,
+        })],
+        details: Some(serde_json::json!({
+          "outcome": "completed",
+          "subagent_session_key": key,
+        })),
+        ..Default::default()
+      }),
+      is_error: false,
+    });
+    let keys = std::mem::take(&mut app.state.pending_finalize_subagents);
+    assert!(keys.contains(key));
+    for pending in keys {
+      app.finalize_live_subagent(&pending).await;
+    }
+    assert!(!app.state.expanded_collapses.contains(&id));
+    assert!(app.state.live_subagent_sessions.is_empty());
+    assert!(matches!(app.state.subagent_transcripts.get(key),
+        Some(TranscriptLoadState::Ready(text)) if text.contains("assistant › 兜底结论")));
   }
 }

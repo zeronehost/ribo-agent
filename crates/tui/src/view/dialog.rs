@@ -17,7 +17,7 @@ use ratatui_kit::ratatui::widgets::{
 };
 
 use super::View;
-use crate::collapse::collapse_panel_for_bubble;
+use crate::collapse::{CollapseSessionState, collapse_panel_for_bubble};
 use crate::render_helpers::{
   bubble_line_count, ensure_closed_fence, hard_wrap, split_markdown_fences,
 };
@@ -121,11 +121,9 @@ pub fn visible_lines(
           .scroll
           .cached_lines(bubble.id, width)
           .unwrap_or_else(|| {
-            bubble_line_count(
-              bubble,
-              width,
-              state.expanded_collapses.contains(&bubble.id),
-            )
+            let expanded = state.expanded_collapses.contains(&bubble.id);
+            let session = state.collapse_session_state(bubble);
+            bubble_line_count(bubble, width, expanded, session)
           });
       total += count;
       count
@@ -146,11 +144,9 @@ pub fn visible_lines(
       skip -= count;
       continue; // 整气泡在视口上方
     }
-    let mut rows = DialogView::bubble_lines(
-      bubble,
-      width,
-      state.expanded_collapses.contains(&bubble.id),
-    );
+    let expanded = state.expanded_collapses.contains(&bubble.id);
+    let session = state.collapse_session_state(bubble);
+    let mut rows = DialogView::bubble_lines(bubble, width, expanded, session);
     rows.push(Line::from("")); // 气泡间分隔空行（计入行数缓存）
     for line in rows {
       if skip > 0 {
@@ -260,10 +256,11 @@ impl DialogView {
     bubble: &crate::state::ChatBubble,
     width: u16,
     expanded: bool,
+    session: CollapseSessionState<'_>,
   ) -> Vec<Line<'static>> {
     // Collapse 折叠面板（首版接 subagent 结果）与 bubble_line_count
     // 共用同一份视觉行真值
-    if let Some(panel) = collapse_panel_for_bubble(bubble, expanded) {
+    if let Some(panel) = collapse_panel_for_bubble(bubble, expanded, session) {
       return panel.lines(width);
     }
     let w = usize::from(width);
@@ -518,8 +515,16 @@ mod tests {
       let bubble = ChatBubble { id: i as u64, body };
       // 渲染行数 = bubble_lines（自折行后的视觉行）+ 分隔空行；
       // 与 bubble_line_count 共用 hard_wrap，必须严格相等
-      let rendered = DialogView::bubble_lines(&bubble, W, false).len() + 1;
-      let estimated = bubble_line_count(&bubble, W, false);
+      let rendered = DialogView::bubble_lines(
+        &bubble,
+        W,
+        false,
+        CollapseSessionState::default(),
+      )
+      .len()
+        + 1;
+      let estimated =
+        bubble_line_count(&bubble, W, false, CollapseSessionState::default());
       assert_eq!(
         estimated, rendered,
         "case {i}: line count mismatch: estimated={estimated} rendered={rendered}"

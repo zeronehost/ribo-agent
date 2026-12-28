@@ -395,7 +395,7 @@ REPL 启动时的会话键；`/sessions <名称>` 可切换或新建会话。
 
 ## memory 层
 
-长期记忆：从会话历史中提取记忆条目，注入系统提示。默认关闭——注入会改变模型输入，属于高影响行为，需要显式开启。
+长期记忆：从会话历史中提取记忆条目，注入系统提示。默认关闭——注入会改变模型输入，属于高影响行为，需要显式开启。启用后记忆文件落 `<harness.root>/.ribo/memory/`（`records.jsonl` 与 `cursor.json`）；旧布局 `<harness.root>/memory/` 不读取、不迁移、不兼容。
 
 ### memory.enabled
 
@@ -724,7 +724,18 @@ URL 装配期校验：只接受 `http` / `https`；scheme 缺失、主机名空�
 - 类型：`bool`
 - 默认值：`true`
 
-全局域开关。`false` 时禁用；目录不存在时自动禁用（非致命，不会主动创建）。
+全局域开关（含代码信任闸门与全局配置层合并）。`false` 时禁用；目录不存在时自动禁用（非致命，不会主动创建）。**不控制日志落点**，日志根由 `global.logs_to_global` 独立决定。
+
+### global.logs_to_global
+
+- 类型：`bool`
+- 默认值：`false`
+
+日志根独立开关，只在项目 `ribo.toml` 中读取（与 `global.enabled` 一样不从全局 `settings.toml` 读取）：
+- `false`（默认）：日志写 `<harness.root>/.ribo/logs/cli.log.<日期>`；
+- `true`：日志写 `<global-dir>/logs/cli.log.<日期>`（目录由 `--global-dir` / `[global].dir` / 平台默认配置目录 + `/ribo` 解析；不可用时回退项目 `.ribo/logs` 并记告警）。
+
+与 `global.enabled` 完全正交：关闭全局域仍可单独开启全局日志；启用全局域（信任闸门生效）默认也不会把日志写进全局目录，避免无项目配置的临时运行污染用户级目录。
 
 ### global.dir
 

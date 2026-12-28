@@ -26,7 +26,8 @@ use ra_tools::{
 };
 
 use crate::{
-  error::subagent_error, traits::SessionProvider, types::RunAttribution,
+  emit::SessionEventHub, error::subagent_error, traits::SessionProvider,
+  types::RunAttribution,
 };
 
 /// 子代理运行边界：跑一个完整子回合并保证落盘。
@@ -94,6 +95,8 @@ pub struct SubagentTool {
   schema: ToolSchema,
   /// 会话表：取父账本、创建带标记的子会话。
   sessions: Arc<dyn SessionProvider>,
+  /// 可选会话事件中心：子会话 key 确定时向父会话发通知，供 TUI 实时订阅。
+  session_events: Option<SessionEventHub>,
   /// 进程内原子序号：`run_id` 缺失时生成 key 后缀，跨父会话不撞 key。
   seq: AtomicU64,
 }
@@ -130,8 +133,19 @@ sub-agent cannot see this conversation."
         constrained_sampling: None,
       },
       sessions,
+      session_events: None,
       seq: AtomicU64::new(0),
     }
+  }
+
+  /// 注入共享会话事件中心：子会话 key 确定后向父会话频道发通知。
+  ///
+  /// 通知帧 `kind = "subagent_session_started"` 携带 `subagent_session_key`
+  /// 与 `tool_call_id`，宿主据此提前订阅子 key 的事件流做实时展示；
+  /// 未注入时零行为变化。
+  pub fn with_session_event_hub(mut self, hub: SessionEventHub) -> Self {
+    self.session_events = Some(hub);
+    self
   }
 
   /// 构造子会话 key：`{parent_key}/sub/{parent_run_id}/{tool_call_id}`。
@@ -256,6 +270,20 @@ impl AgentTool for SubagentTool {
       .await
       .map_err(|err| subagent_error(err.message()))?;
     drop(parent);
+
+    // ===== 实时展示通知 =====
+    // 子 key 一经确定即通知父会话频道：宿主可提前订阅子 key 事件流，
+    // 无需等工具结束时 details 才拿到 key。无订阅者时静默丢弃。
+    if let Some(hub) = &self.session_events {
+      hub.emit_notification(
+        parent_key,
+        serde_json::json!({
+          "kind": "subagent_session_started",
+          "subagent_session_key": child_key,
+          "tool_call_id": tool_call_id,
+        }),
+      );
+    }
 
     // ===== 取消联动阶段 =====
     // 父令牌触发时直接 abort 子会话取消根（不走 Harness::stop——
@@ -706,5 +734,41 @@ mod tests {
       keys[1].rsplit('/').nth(1),
       "norun 序号应不同: {keys:?}"
     );
+  }
+
+  // 场景：注入共享事件中心后，子 key 确定即向父会话频道发通知。
+  // 预期：通知含 kind、完整子 key 与 tool_call_id；订阅方无需等工具结束。
+  #[tokio::test]
+  async fn execute_notifies_parent_when_child_key_is_ready() {
+    let sessions = Arc::new(SessionManager::new());
+    sessions.get_or_create("p").await.expect("父会话创建");
+    let hub = SessionEventHub::new(16);
+    let mut rx = hub.subscribe_notifications("p");
+
+    let runner = Arc::new(MockRunner::ok(vec![text_assistant(
+      StopReason::Stop,
+      "sub reply",
+    )]));
+    let runtime =
+      SubagentRuntime::new(Arc::clone(&runner) as Arc<dyn SubagentRunner>);
+    let tool = SubagentTool::new(runtime.downgrade(), sessions.clone())
+      .with_session_event_hub(hub);
+
+    let ctx = ToolContext::new(CancellationToken::new(), Arc::new(|_| {}))
+      .with_identity_parts(
+        Some("p".to_string()),
+        None,
+        Some("run_9".into()),
+        None,
+      );
+    tool
+      .execute("call_1", task_args("do it"), &ctx)
+      .await
+      .expect("派生应成功");
+
+    let frame = rx.try_recv().expect("应收到子会话开始通知");
+    assert_eq!(frame["kind"], "subagent_session_started");
+    assert_eq!(frame["subagent_session_key"], "p/sub/run_9/call_1");
+    assert_eq!(frame["tool_call_id"], "call_1");
   }
 }

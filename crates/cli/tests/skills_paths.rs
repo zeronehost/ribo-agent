@@ -36,6 +36,7 @@ fn outcome_with(
     origins: Default::default(),
     code_trust,
     fs_mounts: Default::default(),
+    log_root_choice: Default::default(),
     fatal_error: None,
   }
 }

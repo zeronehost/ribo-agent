@@ -298,6 +298,7 @@ async fn assemble_full_agent_loop_invokes_plugin_tool() {
     origins: Default::default(),
     code_trust: None,
     fs_mounts: Default::default(),
+    log_root_choice: Default::default(),
     fatal_error: None,
   };
 

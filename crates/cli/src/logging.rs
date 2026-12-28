@@ -1,6 +1,8 @@
 //! 日志落文件：stdout 只留对话渲染（模式显式化后固定）。
 //!
-//! 经 `tracing-appender` 写入 `<root>/logs/cli.log.<日期>`（按日滚动），
+//! 经 `tracing-appender` 写入 `<root>/logs/cli.log.<日期>`（按日滚动）。
+//! 生产入口传 `outcome.log_root()`：默认 `<harness.root>/.ribo`，
+//! 显式开启 `[global].logs_to_global` 时传全局域目录；
 //! 生产入口经 `try_init` 全局兜底；E2E 用 `rolling::never` 构造独立
 //! 订阅器（进程内多测试并存）。
 
@@ -37,10 +39,12 @@ pub fn init_file_logging(
   Ok(guard)
 }
 
-/// 按「全局优先、项目兜底」初始化日志。
+/// 按「首选目录优先、项目 `.ribo/` 兜底」初始化日志。
 ///
-/// `preferred` 为全局域目录（Global 域启用时），`fallback` 为项目根。
-/// 全局目录不可创建/不可写时（如只读共享目录、权限不足）不阻断启动，
+/// `preferred` 为 `outcome.log_root()`（默认项目 `.ribo/`，显式开启
+/// `[global].logs_to_global` 时为全局域目录），`fallback` 为
+/// `outcome.log_fallback_root()`（固定项目 `.ribo/`）。
+/// 首选目录不可创建/不可写时（如只读共享目录、权限不足）不阻断启动，
 /// 回退到 `fallback` 并在 stderr 提示；两者都失败才返回错误。
 ///
 /// # Errors

@@ -121,7 +121,9 @@ include_environment = true     # 默认 true，系统提示注入 <environment> 
 
 # ── global 层（全局域，跨项目共享；默认启用）─────────────────
 # [global]
-# enabled = true                 # 默认 true；目录不存在时自动禁用（非致命）
+# enabled = true                 # 默认 true；全局域/信任闸门开关，目录不存在时自动禁用（非致命）
+# logs_to_global = false         # 默认 false；独立控制日志根：true 才写 <global-dir>/logs，
+#                                # false 写 <harness.root>/.ribo/logs（与 enabled 正交）
 # dir = "/home/you/.config/ribo" # 可选；须绝对路径（~ 不展开）；--global-dir 优先；
 #                                # 未设置时用平台默认配置目录 + /ribo。
 #                                # 全局配置 settings.toml、auth.toml 与信任记录
@@ -186,7 +188,8 @@ include_environment = true     # 默认 true，系统提示注入 <environment> 
     ├── skills/            # 项目技能（固定扫描根）
     ├── plugins/           # 插件 wasm（固定扫描目录；缺失 = 软跳过）
     ├── sessions/          # 会话存储
-    ├── logs/              # 日志（全局域启用时日志写全局目录）
+    ├── memory/            # 长期记忆（records.jsonl / cursor.json，[memory] 启用时）
+    ├── logs/              # 日志（默认落点；仅 [global] logs_to_global = true 时改写全局目录）
     └── trusted_keys.json  # 插件签名公钥白名单（require_signature=true 时必须存在）
 ```
 
@@ -271,7 +274,8 @@ note = "reviewed by reading plugins/*.wasm"
 | 产物 | 位置 | 说明 |
 | :--- | :--- | :--- |
 | 会话存储 | `<root>/.ribo/sessions/{hash前2}/{hash}.jsonl` | JSONL 会话流，程序自动读写；文件名取会话键的 blake3 哈希，原始键在首行 meta |
-| 日志 | `<root>/.ribo/logs/cli.log.<日期>`（或全局域 logs/） | 按日滚动，非阻塞写入线程持有 |
+| 长期记忆 | `<root>/.ribo/memory/records.jsonl`、`cursor.json` | `[memory] enabled = true` 时由投影器写入；旧 `<root>/memory/` 不读取、不迁移 |
+| 日志 | `<root>/.ribo/logs/cli.log.<日期>`（仅 `[global] logs_to_global = true` 时为 `<global-dir>/logs/`） | 按日滚动，非阻塞写入线程持有；全局目录不可写时回退项目 `.ribo/logs` |
 
 ## 相关章节
 

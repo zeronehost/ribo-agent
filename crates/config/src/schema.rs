@@ -123,9 +123,11 @@ impl Default for WebhookEndpointSchema {
   }
 }
 
-/// global 层：全局域开关与目录。
+/// global 层：全局域开关、目录与日志根选择。
 ///
-/// `enabled` 默认 `true`，但全局目录不存在时自动禁用（非致命，不主动创建）。
+/// `enabled` 默认 `true`，但全局目录不存在时自动禁用（非致命，不主动创建），
+/// 控制全局配置层、凭证与代码信任闸门；`logs_to_global` 默认 `false`，
+/// 独立控制运行日志是否写全局目录，不影响信任闸门。
 /// `dir` 由 `--global-dir` 覆盖；未设置时用平台默认配置目录 + `/ribo`。
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 #[serde(default)]
@@ -134,6 +136,9 @@ pub struct GlobalSchema {
   pub enabled: bool,
   /// 全局域目录；`None` 表示走平台默认配置目录。
   pub dir: Option<PathBuf>,
+  /// 日志是否写全局域目录（默认 `false` → `<harness.root>/.ribo/logs`）。
+  /// 与 `enabled` 独立：关闭全局域仍可显式开启全局日志，反之亦然。
+  pub logs_to_global: bool,
 }
 
 impl Default for GlobalSchema {
@@ -141,6 +146,7 @@ impl Default for GlobalSchema {
     Self {
       enabled: true,
       dir: None,
+      logs_to_global: false,
     }
   }
 }

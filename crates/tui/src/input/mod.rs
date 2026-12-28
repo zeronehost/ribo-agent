@@ -26,6 +26,8 @@ pub enum AppInput {
   MouseUp,
   /// 终端尺寸变化。
   Resize(u16, u16),
+  /// 内部异步动作：读取子会话轨迹并内联进折叠面板 `(气泡 id, session_key)`。
+  LoadSubagentSession(u64, String),
 }
 
 /// 过滤出键盘 / 鼠标 / 尺寸事件（其余事件直接忽略）。

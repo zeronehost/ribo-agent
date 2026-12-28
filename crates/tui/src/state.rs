@@ -14,6 +14,17 @@ use ra_cli::config::assemble::TurnHandle;
 use ra_config::ConfigMode;
 use ratatui_textarea::TextArea;
 
+/// 子代理会话轨迹的只读加载状态（按 `session_key` 缓存；键不存在即未请求）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TranscriptLoadState {
+  /// 异步读取中（同 key 重复点击不重复发起）。
+  Loading,
+  /// 已格式化的只读轨迹文本（内联到折叠面板）。
+  Ready(String),
+  /// 读取失败文案。
+  Error(String),
+}
+
 /// 全局可变状态树：所有事件与按键的最终落点。
 pub struct AppState {
   /// 对话区状态（气泡队列 + 流式指针）。
@@ -63,6 +74,20 @@ pub struct AppState {
   /// 折叠标题在对话内容中的绝对行区间 `(起始行, 标题行数, 气泡 id)`，
   /// 与行数缓存同步重建，供鼠标点击命中。
   pub collapse_headers: Vec<(usize, usize, u64)>,
+  /// 按 `session_key` 缓存的子代理轨迹加载状态与文本（只读、内存态）。
+  /// 展开态始终展示已缓存轨迹，不再按气泡单独折叠。
+  pub subagent_transcripts: HashMap<String, TranscriptLoadState>,
+  /// 实时跟随中的子会话：`session_key → 父气泡 id`（子代理 AgentEnd 后移除并自动折叠）。
+  pub live_subagent_sessions: HashMap<String, u64>,
+  /// 实时子会话的增量消息块：每块与 `format_transcript_message` 同口径，
+  /// 拼接后写入 `subagent_transcripts` 的 `Ready` 文本。
+  pub live_subagent_blocks: HashMap<String, Vec<String>>,
+  /// 通知早于 `ToolExecutionStart` 到达时的暂存映射：`tool_call_id → session_key`。
+  pub pending_subagent_starts: HashMap<String, String>,
+  /// 已启动事件转发 listener 的子会话 key（幂等去重，避免重复订阅）。
+  pub live_subagent_listeners: HashSet<String>,
+  /// 父工具已结束、待异步只读校准并自动折叠的实时子会话 key。
+  pub pending_finalize_subagents: HashSet<String>,
   /// 对话区粘底滚动状态机（含行数缓存）。
   pub scroll: ChatScrollState,
   /// Ctrl-C 超时（进入「再按一次即强退」子状态的等待时长）。
@@ -124,6 +149,12 @@ impl AppState {
       input_dragging: false,
       expanded_collapses: HashSet::new(),
       collapse_headers: Vec::new(),
+      subagent_transcripts: HashMap::new(),
+      live_subagent_sessions: HashMap::new(),
+      live_subagent_blocks: HashMap::new(),
+      pending_subagent_starts: HashMap::new(),
+      live_subagent_listeners: HashSet::new(),
+      pending_finalize_subagents: HashSet::new(),
       scroll: ChatScrollState::default(),
       ctrl_c_timeout: Duration::from_secs(2),
       exiting: false,
@@ -143,6 +174,18 @@ impl AppState {
     } else {
       None
     }
+  }
+
+  /// 取单个折叠气泡的子会话轨迹上下文（渲染与估算共用）。
+  pub fn collapse_session_state(
+    &self,
+    bubble: &ChatBubble,
+  ) -> crate::collapse::CollapseSessionState<'_> {
+    crate::collapse::collapse_session_state(
+      bubble,
+      self.expanded_collapses.contains(&bubble.id),
+      &self.subagent_transcripts,
+    )
   }
 }
 #[derive(Default)]
