@@ -86,8 +86,13 @@ fn markdown_row_count(text: &str, width: usize) -> usize {
 ///
 /// 与 `DialogView` 的 `bubble_lines`（自折行渲染）**共用 `hard_wrap`**，
 /// 行数与实际渲染严格一致——这是滚动偏移与粘底的唯一真值。
-pub fn bubble_line_count(bubble: &ChatBubble, width: u16) -> usize {
-  let width = usize::from(width.max(4));
+pub fn bubble_line_count(
+  bubble: &ChatBubble,
+  width: u16,
+  expanded: bool,
+) -> usize {
+  let width_u16 = width.max(4);
+  let width = usize::from(width_u16);
   let mut count = 0usize;
   match &bubble.body {
     ChatBubbleBody::User(text) => {
@@ -111,23 +116,34 @@ pub fn bubble_line_count(bubble: &ChatBubble, width: u16) -> usize {
         count += logical_wrapped_rows(err, width);
       }
     }
-    ChatBubbleBody::ToolResult {
-      tool,
-      text,
-      is_error,
-      running,
-      ..
-    } => {
-      // 前缀与渲染端 bubble_lines 一致：✗ 失败 / … 执行中 / ✓ 完成
-      let marker = if *is_error {
-        "✗"
-      } else if *running {
-        "…"
+    ChatBubbleBody::ToolResult { .. } => {
+      // Collapse 折叠面板与 DialogView::bubble_lines 共用同一份视觉行真值
+      if let Some(panel) =
+        crate::collapse::collapse_panel_for_bubble(bubble, expanded)
+      {
+        count += panel.lines(width_u16).len();
       } else {
-        "✓"
-      };
-      count += hard_wrap(&format!("tool {marker} {tool} › "), width).len();
-      count += logical_wrapped_rows(text, width);
+        let ChatBubbleBody::ToolResult {
+          tool,
+          text,
+          is_error,
+          running,
+          ..
+        } = &bubble.body
+        else {
+          unreachable!()
+        };
+        // 前缀与渲染端 bubble_lines 一致：✗ 失败 / … 执行中 / ✓ 完成
+        let marker = if *is_error {
+          "✗"
+        } else if *running {
+          "…"
+        } else {
+          "✓"
+        };
+        count += hard_wrap(&format!("tool {marker} {tool} › "), width).len();
+        count += logical_wrapped_rows(text, width);
+      }
     }
     ChatBubbleBody::Compaction { failed } => {
       // 前缀与文案常量与渲染端 bubble_lines 共用（口径一致）
@@ -194,21 +210,33 @@ pub fn join_text(content: &[ra_core::message::Content]) -> String {
 ///
 /// 返回全部气泡在当前宽度下的总视觉行数（粘底滚动上限依据）。
 pub fn refresh_line_cache(state: &mut AppState, width: u16) -> usize {
+  let width = width.max(4);
   // 流式直写过的气泡先失效（本轮已更新内容）
   for id in state.chat.take_invalidated() {
     state.scroll.line_cache.remove(&id);
   }
   let mut total = 0usize;
+  state.collapse_headers.clear();
   for bubble in &state.chat.messages {
+    let expanded = state.expanded_collapses.contains(&bubble.id);
     let cached = state.scroll.cached_lines(bubble.id, width);
     let count = match cached {
       Some(count) => count,
       None => {
-        let count = bubble_line_count(bubble, width);
+        let count = bubble_line_count(bubble, width, expanded);
         state.scroll.store_lines(bubble.id, width, count);
         count
       }
     };
+    if let Some(panel) =
+      crate::collapse::collapse_panel_for_bubble(bubble, expanded)
+    {
+      state.collapse_headers.push((
+        total,
+        panel.header_line_count(width),
+        bubble.id,
+      ));
+    }
     total += count;
   }
   total
@@ -302,7 +330,7 @@ mod tests {
   #[test]
   fn ascii_short_text_counts_two_lines() {
     let b = bubble(ChatBubbleBody::User("ok".to_string()));
-    assert_eq!(bubble_line_count(&b, 80), 3);
+    assert_eq!(bubble_line_count(&b, 80, false), 3);
   }
 
   // 场景：CJK 宽字符按显示宽度折行（宽度 2/字符）。
@@ -311,16 +339,16 @@ mod tests {
   #[test]
   fn cjk_counts_by_display_width() {
     let b = bubble(ChatBubbleBody::User("汉".repeat(40)));
-    assert_eq!(bubble_line_count(&b, 80), 3);
+    assert_eq!(bubble_line_count(&b, 80, false), 3);
     let b = bubble(ChatBubbleBody::User("汉".repeat(81)));
-    assert_eq!(bubble_line_count(&b, 80), 5);
+    assert_eq!(bubble_line_count(&b, 80, false), 5);
   }
 
   // 场景：空正文占 1 行 + 前缀 + 分隔 = 3 行。
   #[test]
   fn empty_body_counts_one_line() {
     let b = bubble(ChatBubbleBody::User(String::new()));
-    assert_eq!(bubble_line_count(&b, 80), 3);
+    assert_eq!(bubble_line_count(&b, 80, false), 3);
   }
 
   // 场景：ensure_closed_fence 补闭合不影响原文。

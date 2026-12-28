@@ -3,6 +3,8 @@
 //! 全部接受 `&mut AppState` + `&CliSession`，供既有 `App` 门面与
 //! ratatui-kit 运行时共用，保证批内事件应用与统计读回口径逐字节一致。
 
+use std::collections::HashMap;
+
 use ra_agent::events::AgentEvent;
 use ra_cli::config::assemble::CliSession;
 
@@ -77,7 +79,11 @@ pub fn apply_session_history(
 ) {
   state.chat.clear();
   state.scroll.clear_cache();
+  state.expanded_collapses.clear();
   tracing::info!(%key, messages = messages.len(), "session history loaded");
+  // 转录中 task 只存在于对应的 assistant ToolCall 参数里，按 call_id
+  // 关联到后续 ToolResult，历史回放也能展示子代理折叠摘要。
+  let mut subagent_tasks: HashMap<String, String> = HashMap::new();
   for message in messages {
     let bubble = match message {
       ra_core::message::Message::User(user) => {
@@ -90,6 +96,14 @@ pub fn apply_session_history(
         ChatBubbleBody::User(text)
       }
       ra_core::message::Message::Assistant(assistant) => {
+        for block in &assistant.content {
+          if let ra_core::message::Content::ToolCall(call) = block
+            && let Some(task) =
+              event_reducer::subagent_task_from_args(&call.name, &call.arguments)
+          {
+            subagent_tasks.insert(call.id.clone(), task);
+          }
+        }
         let text = render_helpers::join_text(&assistant.content);
         let thinking = assistant
           .content
@@ -107,12 +121,18 @@ pub fn apply_session_history(
         }
       }
       ra_core::message::Message::ToolResult(result) => {
+        let task = subagent_tasks.remove(&result.tool_call_id);
         ChatBubbleBody::ToolResult {
           call_id: Some(result.tool_call_id.clone()),
           tool: result.tool_name.clone(),
           text: render_helpers::join_text(&result.content),
           is_error: result.is_error,
           running: false, // 历史回放均为终态
+          subagent: event_reducer::subagent_meta(
+            &result.tool_name,
+            task,
+            result.details.as_ref(),
+          ),
         }
       }
     };

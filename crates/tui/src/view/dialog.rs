@@ -17,6 +17,7 @@ use ratatui_kit::ratatui::widgets::{
 };
 
 use super::View;
+use crate::collapse::collapse_panel_for_bubble;
 use crate::render_helpers::{
   bubble_line_count, ensure_closed_fence, hard_wrap, split_markdown_fences,
 };
@@ -115,10 +116,17 @@ pub fn visible_lines(
     .messages
     .iter()
     .map(|bubble| {
-      let count = state
-        .scroll
-        .cached_lines(bubble.id, width)
-        .unwrap_or_else(|| bubble_line_count(bubble, width));
+      let count =
+        state
+          .scroll
+          .cached_lines(bubble.id, width)
+          .unwrap_or_else(|| {
+            bubble_line_count(
+              bubble,
+              width,
+              state.expanded_collapses.contains(&bubble.id),
+            )
+          });
       total += count;
       count
     })
@@ -138,7 +146,11 @@ pub fn visible_lines(
       skip -= count;
       continue; // 整气泡在视口上方
     }
-    let mut rows = DialogView::bubble_lines(bubble, width);
+    let mut rows = DialogView::bubble_lines(
+      bubble,
+      width,
+      state.expanded_collapses.contains(&bubble.id),
+    );
     rows.push(Line::from("")); // 气泡间分隔空行（计入行数缓存）
     for line in rows {
       if skip > 0 {
@@ -247,7 +259,13 @@ impl DialogView {
   fn bubble_lines(
     bubble: &crate::state::ChatBubble,
     width: u16,
+    expanded: bool,
   ) -> Vec<Line<'static>> {
+    // Collapse 折叠面板（首版接 subagent 结果）与 bubble_line_count
+    // 共用同一份视觉行真值
+    if let Some(panel) = collapse_panel_for_bubble(bubble, expanded) {
+      return panel.lines(width);
+    }
     let w = usize::from(width);
     let mut lines: Vec<Line<'static>> = Vec::new();
     match &bubble.body {
@@ -484,6 +502,7 @@ mod tests {
         text: "file content".into(),
         is_error: false,
         running: false,
+        subagent: None,
       },
       // 执行中的工具气泡
       ChatBubbleBody::ToolResult {
@@ -492,14 +511,15 @@ mod tests {
         text: "执行中…".into(),
         is_error: false,
         running: true,
+        subagent: None,
       },
     ];
     for (i, body) in cases.into_iter().enumerate() {
       let bubble = ChatBubble { id: i as u64, body };
       // 渲染行数 = bubble_lines（自折行后的视觉行）+ 分隔空行；
       // 与 bubble_line_count 共用 hard_wrap，必须严格相等
-      let rendered = DialogView::bubble_lines(&bubble, W).len() + 1;
-      let estimated = bubble_line_count(&bubble, W);
+      let rendered = DialogView::bubble_lines(&bubble, W, false).len() + 1;
+      let estimated = bubble_line_count(&bubble, W, false);
       assert_eq!(
         estimated, rendered,
         "case {i}: line count mismatch: estimated={estimated} rendered={rendered}"

@@ -225,6 +225,7 @@ mod tests {
   };
   use ra_provider::adapters::mock::MockStep;
   use ratatui::backend::TestBackend;
+  use ratatui::layout::Rect;
 
   use super::*;
   use crate::state::ChatBubbleBody;
@@ -1552,5 +1553,191 @@ mod tests {
         .selection_range(),
       Some(((0, 0), (0, 6)))
     );
+  }
+
+  // 场景：OSC 52 剪贴板序列对 UTF-8 正确做 base64 编码。
+  #[test]
+  fn osc52_encodes_utf8_payload() {
+    assert_eq!(crate::mouse::base64_encode(b"Hi!"), "SGkh");
+    assert_eq!(
+      crate::mouse::osc52_sequence("Hi!"),
+      "\x1b]52;c;SGkh\x07"
+    );
+  }
+
+  // 场景：subagent 工具事件 → Collapse 折叠面板（task / outcome / session_key）。
+  // 预期：默认折叠仅显示一行摘要；点击标题展开正文与轨迹入口，再点收起；
+  // 标题点击不启动文本拖选。
+  #[test]
+  fn subagent_events_drive_collapse_toggle() {
+    let (mut app, _dir) = test_app();
+    let width = app.state.dialog_width.max(40);
+    app.state.dialog_area = Rect::new(0, 0, width + 3, 12);
+    app.state.scroll.follow_end = false;
+    app.state.scroll.offset = 0;
+
+    app.apply_event(&AgentEvent::ToolExecutionStart {
+      tool_call_id: "sub1".into(),
+      tool_name: "subagent".into(),
+      args: serde_json::json!({"task": "查询项目结构"}),
+    });
+    let result = ra_tools::types::ToolExecutionResult {
+      content: vec![ra_tools::types::ToolOutput::Text(TextContent {
+        content: "子代理最终回复".into(),
+        signature: None,
+      })],
+      details: Some(serde_json::json!({
+        "outcome": "completed",
+        "subagent_session_key": "test/sub/run_1/sub1",
+      })),
+      ..Default::default()
+    };
+    app.apply_event(&AgentEvent::ToolExecutionEnd {
+      tool_call_id: "sub1".into(),
+      tool_name: "subagent".into(),
+      result: Arc::new(result),
+      is_error: false,
+    });
+
+    let id = app.state.chat.messages[0].id;
+    assert!(matches!(
+      &app.state.chat.messages[0].body,
+      Body::ToolResult { subagent: Some(meta), .. }
+        if meta.task.as_deref() == Some("查询项目结构")
+          && meta.outcome.as_deref() == Some("completed")
+          && meta.session_key.as_deref() == Some("test/sub/run_1/sub1")
+    ));
+    assert!(!app.state.expanded_collapses.contains(&id), "默认折叠");
+
+    let collapsed_total =
+      render_helpers::refresh_line_cache(&mut app.state, width);
+    let (start, header_len, _) = app
+      .state
+      .collapse_headers
+      .iter()
+      .copied()
+      .find(|(_, _, bubble_id)| *bubble_id == id)
+      .expect("collapse header");
+    assert_eq!(header_len, 1);
+    let join_lines = |state: &AppState| {
+      let (_, _, lines) = dialog::visible_lines(state, width, 10);
+      lines
+        .iter()
+        .flat_map(|line| line.spans.iter())
+        .map(|span| span.content.as_ref())
+        .collect::<Vec<_>>()
+        .join("")
+    };
+    let header = join_lines(&app.state);
+    assert!(header.contains("▸ tool ✓ subagent › completed · 查询项目结构"));
+    assert!(!header.contains("子代理最终回复"), "折叠态不展示正文");
+
+    // 点击标题（dialog_area.y + 1 为 Block 内区首行）
+    app.on_mouse_down(2, start as u16 + 1);
+    assert!(app.state.expanded_collapses.contains(&id), "点击标题应展开");
+    assert!(app.state.dialog_selection.is_none(), "标题点击不启动拖选");
+    let expanded_total =
+      render_helpers::refresh_line_cache(&mut app.state, width);
+    assert!(expanded_total > collapsed_total, "展开后行数应增加");
+    let expanded = join_lines(&app.state);
+    assert!(expanded.contains("子代理最终回复"));
+    assert!(
+      expanded.contains("session › test/sub/run_1/sub1（轨迹入口，待接入）")
+    );
+
+    app.on_mouse_down(2, start as u16 + 1);
+    assert!(!app.state.expanded_collapses.contains(&id), "再点应收起");
+    assert_eq!(
+      render_helpers::refresh_line_cache(&mut app.state, width),
+      collapsed_total
+    );
+    assert!(!join_lines(&app.state).contains("子代理最终回复"));
+  }
+
+  // 场景：普通工具结果不带折叠元数据；点击对话区照常启动文本选区。
+  #[test]
+  fn ordinary_tool_result_is_not_collapsible() {
+    let (mut app, _dir) = test_app();
+    let width = app.state.dialog_width.max(40);
+    app.state.dialog_area = Rect::new(0, 0, width + 3, 10);
+    app.state.chat.push(Body::ToolResult {
+      call_id: Some("c1".into()),
+      tool: "read".into(),
+      text: "普通结果".into(),
+      is_error: false,
+      running: false,
+      subagent: None,
+    });
+    let total = render_helpers::refresh_line_cache(&mut app.state, width);
+    assert!(app.state.collapse_headers.is_empty());
+    assert!(total > 0);
+    app.on_mouse_down(2, 1);
+    assert!(app.state.dialog_selection.is_some(), "普通气泡应可拖选");
+  }
+
+  // 场景：历史转录回放恢复 subagent 折叠元数据（含从 ToolCall 关联的 task）。
+  #[tokio::test]
+  async fn subagent_history_replay_restores_collapse_meta() {
+    let (mut app, dir) = test_app();
+    let sessions = dir.path().join(".ribo/sessions");
+    let path = ra_harness::JsonlSessionStore::new(&sessions)
+      .session_file_path("test")
+      .expect("session path");
+    std::fs::create_dir_all(path.parent().expect("session dir"))
+      .expect("mkdir sessions");
+    let message_line = |msg: &ra_core::message::Message| {
+      format!(
+        "{{\"v\":1,\"type\":\"message\",\"ts\":0,\"message\":{}}}\n",
+        serde_json::to_string(msg).expect("serialize message")
+      )
+    };
+    let mut assistant_message =
+      AssistantMessage::empty("mock", "mock-model", 0);
+    assistant_message.content = vec![ra_core::message::Content::ToolCall(
+      ra_core::message::ToolCall {
+        id: "sub1".into(),
+        name: "subagent".into(),
+        arguments: serde_json::json!({"task": "回放任务"}),
+        signature: None,
+        namespace: None,
+      },
+    )];
+    assistant_message.stop_reason = StopReason::ToolUse;
+    let assistant = Message::Assistant(assistant_message);
+    let tool_result = Message::ToolResult(ToolResultMessage {
+      tool_call_id: "sub1".into(),
+      tool_name: "subagent".into(),
+      is_error: false,
+      timestamp: 0,
+      content: vec![ra_core::message::Content::Text(TextContent {
+        content: "回放回复".into(),
+        signature: None,
+      })],
+      details: Some(serde_json::json!({
+        "outcome": "completed",
+        "subagent_session_key": "test/sub/run_1/sub1",
+      })),
+      usage: None,
+      added_tool_names: Vec::new(),
+      visibility: None,
+    });
+    let mut jsonl = String::from(
+      "{\"v\":1,\"type\":\"meta\",\"key\":\"test\",\"created_at\":0}\n",
+    );
+    jsonl.push_str(&message_line(&assistant));
+    jsonl.push_str(&message_line(&tool_result));
+    std::fs::write(path, jsonl).expect("write jsonl");
+
+    app.state.status.session_key = "test".into();
+    app.load_session_history().await;
+    assert_eq!(app.state.chat.messages.len(), 2);
+    assert!(matches!(
+      &app.state.chat.messages[1].body,
+      Body::ToolResult { subagent: Some(meta), text, .. }
+        if text == "回放回复"
+          && meta.task.as_deref() == Some("回放任务")
+          && meta.outcome.as_deref() == Some("completed")
+          && meta.session_key.as_deref() == Some("test/sub/run_1/sub1")
+    ));
   }
 }

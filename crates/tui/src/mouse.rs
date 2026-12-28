@@ -192,6 +192,22 @@ pub fn on_down(state: &mut AppState, column: u16, row: u16) {
       (column - text_area.x).min(text_area.width.saturating_sub(1)),
       (row - text_area.y).min(text_area.height.saturating_sub(1)),
     );
+    // 2a) Collapse 折叠面板标题：点击切换展开态，不启动文本拖选。
+    // collapse_headers 由 refresh_line_cache 按当前宽度与展开态同步重建。
+    let abs_row = offset + usize::from(point.1);
+    let collapse_id = state
+      .collapse_headers
+      .iter()
+      .copied()
+      .find(|(start, len, _)| abs_row >= *start && abs_row < *start + *len)
+      .map(|(_, _, id)| id);
+    if let Some(id) = collapse_id {
+      if !state.expanded_collapses.remove(&id) {
+        state.expanded_collapses.insert(id);
+      }
+      state.chat.invalidate_cache(id);
+      return;
+    }
     state.dialog_selection = Some(DialogSelection {
       start: point,
       end: point,

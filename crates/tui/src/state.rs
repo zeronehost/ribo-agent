@@ -5,7 +5,7 @@
 //! 可直接挂入 ratatui-kit 的响应式 `State<AppState>` 由渲染循环与异步
 //! 事件任务共享（写时唤醒重绘，读时渲染视图）。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -58,6 +58,11 @@ pub struct AppState {
   pub dialog_selection: Option<DialogSelection>,
   /// 输入框鼠标拖选进行中。
   pub input_dragging: bool,
+  /// 已展开的 Collapse 折叠面板气泡 id（默认折叠）。
+  pub expanded_collapses: HashSet<u64>,
+  /// 折叠标题在对话内容中的绝对行区间 `(起始行, 标题行数, 气泡 id)`，
+  /// 与行数缓存同步重建，供鼠标点击命中。
+  pub collapse_headers: Vec<(usize, usize, u64)>,
   /// 对话区粘底滚动状态机（含行数缓存）。
   pub scroll: ChatScrollState,
   /// Ctrl-C 超时（进入「再按一次即强退」子状态的等待时长）。
@@ -117,6 +122,8 @@ impl AppState {
       scrollbar_drag: None,
       dialog_selection: None,
       input_dragging: false,
+      expanded_collapses: HashSet::new(),
+      collapse_headers: Vec::new(),
       scroll: ChatScrollState::default(),
       ctrl_c_timeout: Duration::from_secs(2),
       exiting: false,
@@ -226,6 +233,8 @@ pub enum ChatBubbleBody {
     is_error: bool,
     /// 是否仍在执行中（Start 后、End 前为真）。
     running: bool,
+    /// 子代理折叠元数据：仅 `subagent` 工具结果填充；`None` 为普通工具结果。
+    subagent: Option<SubagentMeta>,
   },
   /// 上下文压缩痕迹：对话流中的持久提示，不显示摘要内容与条数。
   /// `failed == true` 表示摘要失败、本轮已回退滑窗。
@@ -233,6 +242,20 @@ pub enum ChatBubbleBody {
     /// 是否失败回退。
     failed: bool,
   },
+}
+
+/// 子代理工具结果的折叠元数据。
+///
+/// `session_key` 为完整子会话轨迹的预留入口，后续接入轨迹读取时
+/// 直接据此定位子会话转录，无需再改气泡结构。
+#[derive(Clone, Debug, Default)]
+pub struct SubagentMeta {
+  /// 子任务描述（来自 `ToolExecutionStart.args.task` 或转录中 tool_use 参数）。
+  pub task: Option<String>,
+  /// 子任务结局（来自 `details.outcome`：completed / aborted / failed）。
+  pub outcome: Option<String>,
+  /// 子会话 key（来自 `details.subagent_session_key`）。
+  pub session_key: Option<String>,
 }
 
 impl ChatBubbleBody {

@@ -23,6 +23,7 @@ use ra_core::error::for_error;
 
 mod app;
 mod approval;
+mod collapse;
 mod command_dispatch;
 mod event_reducer;
 mod input;

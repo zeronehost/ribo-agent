@@ -8,7 +8,7 @@ use ra_agent::events::AgentEvent;
 use ra_agent::turn_state::TurnProgress;
 
 use crate::render_helpers;
-use crate::state::{AppState, ChatBubbleBody, TurnState};
+use crate::state::{AppState, ChatBubbleBody, SubagentMeta, TurnState};
 
 /// 装配警告浮层文本：非空返回带计数的逐条列表，空返回 `None`。
 pub fn warnings_overlay_text(warnings: &[String]) -> Option<String> {
@@ -21,6 +21,55 @@ pub fn warnings_overlay_text(warnings: &[String]) -> Option<String> {
     text.push_str(&format!("  - {warning}\n"));
   }
   Some(text)
+}
+
+/// 从工具调用参数（`ToolExecutionStart.args`）提取 `subagent` 的任务描述。
+pub(crate) fn subagent_task_from_args(
+  tool: &str,
+  args: &serde_json::Value,
+) -> Option<String> {
+  if tool != "subagent" {
+    return None;
+  }
+  args
+    .get("task")
+    .and_then(|v| v.as_str())
+    .map(str::to_string)
+}
+
+/// 从工具结果 `details` 提取子代理 outcome 与子会话 key。
+pub(crate) fn subagent_details(
+  details: Option<&serde_json::Value>,
+) -> (Option<String>, Option<String>) {
+  let Some(details) = details else {
+    return (None, None);
+  };
+  let outcome = details
+    .get("outcome")
+    .and_then(|v| v.as_str())
+    .map(str::to_string);
+  let session_key = details
+    .get("subagent_session_key")
+    .and_then(|v| v.as_str())
+    .map(str::to_string);
+  (outcome, session_key)
+}
+
+/// 组装子代理折叠元数据；仅 `subagent` 工具返回 `Some`。
+pub(crate) fn subagent_meta(
+  tool: &str,
+  task: Option<String>,
+  details: Option<&serde_json::Value>,
+) -> Option<SubagentMeta> {
+  if tool != "subagent" {
+    return None;
+  }
+  let (outcome, session_key) = subagent_details(details);
+  Some(SubagentMeta {
+    task,
+    outcome,
+    session_key,
+  })
 }
 
 /// 审批卡片正文：请求详情 + 键位提示（渲染与测试共用同一构造）。
@@ -149,16 +198,30 @@ pub fn apply_event(state: &mut AppState, event: &AgentEvent) {
           .tool_bubble_index(&result.tool_call_id)
           .and_then(|pos| {
             let bubble = state.chat.messages.get_mut(pos)?;
+            let mut meta = None;
             if let ChatBubbleBody::ToolResult {
               text: slot,
               is_error,
               running,
+              subagent,
               ..
             } = &mut bubble.body
             {
               *slot = text.clone();
               *is_error = result.is_error;
               *running = false;
+              meta = subagent.take();
+            }
+            if let Some(mut meta) = meta {
+              let (outcome, session_key) =
+                subagent_details(result.details.as_ref());
+              meta.outcome = outcome.or(meta.outcome);
+              meta.session_key = session_key.or(meta.session_key);
+              if let ChatBubbleBody::ToolResult { subagent, .. } =
+                &mut bubble.body
+              {
+                *subagent = Some(meta);
+              }
             }
             Some(bubble.id)
           });
@@ -171,6 +234,11 @@ pub fn apply_event(state: &mut AppState, event: &AgentEvent) {
             text,
             is_error: result.is_error,
             running: false,
+            subagent: subagent_meta(
+              &result.tool_name,
+              None,
+              result.details.as_ref(),
+            ),
           });
         }
       }
@@ -220,16 +288,18 @@ pub fn apply_event(state: &mut AppState, event: &AgentEvent) {
     AgentEvent::ToolExecutionStart {
       tool_call_id,
       tool_name,
-      ..
+      args,
     } => {
       // 工具调用按发生序内联到对话：插入「执行中」气泡，
       // 后续 ToolExecutionEnd / 回灌消息按 call_id 更新同一气泡。
+      let task = subagent_task_from_args(tool_name, args);
       let _id = state.chat.push(ChatBubbleBody::ToolResult {
         call_id: Some(tool_call_id.clone()),
         tool: tool_name.clone(),
         text: "执行中…".into(),
         is_error: false,
         running: true,
+        subagent: subagent_meta(tool_name, task, None),
       });
     }
     AgentEvent::ToolExecutionEnd {
@@ -248,16 +318,30 @@ pub fn apply_event(state: &mut AppState, event: &AgentEvent) {
       let bubble_id =
         state.chat.tool_bubble_index(tool_call_id).and_then(|pos| {
           let bubble = state.chat.messages.get_mut(pos)?;
+          let mut meta = None;
           if let ChatBubbleBody::ToolResult {
             text,
             is_error: slot_error,
             running,
+            subagent,
             ..
           } = &mut bubble.body
           {
             *text = render_helpers::join_text(&contents);
             *slot_error = *is_error;
             *running = false;
+            meta = subagent.take();
+          }
+          if let Some(mut meta) = meta {
+            let (outcome, session_key) =
+              subagent_details(result.details.as_ref());
+            meta.outcome = outcome.or(meta.outcome);
+            meta.session_key = session_key.or(meta.session_key);
+            if let ChatBubbleBody::ToolResult { subagent, .. } =
+              &mut bubble.body
+            {
+              *subagent = Some(meta);
+            }
           }
           Some(bubble.id)
         });
