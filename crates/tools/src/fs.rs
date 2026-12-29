@@ -535,7 +535,20 @@ mod tests {
     assert!(err.to_string().contains(ESCAPE_OUTSIDE), "got: {err}");
 
     // 绝对路径从根组件起向上越过，命中词法遍历分支
-    let err = root.resolve("/../../x").unwrap_err();
+    // （Windows 绝对路径含盘符前缀，需要多一次 `..` 才越过根组件）
+    #[cfg(unix)]
+    let traversal = "/../../x".to_string();
+    #[cfg(windows)]
+    let traversal = {
+      let prefix = root
+        .root()
+        .components()
+        .next()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .unwrap_or_else(|| "C:".to_string());
+      format!("{prefix}\\..\\..\\..\\x")
+    };
+    let err = root.resolve(&traversal).unwrap_err();
     assert!(err.to_string().contains(ESCAPE_TRAVERSAL), "got: {err}");
   }
 

@@ -83,13 +83,11 @@ criterion = "0.5"
 # TUI（ra-tui 专用）
 # ratatui-kit 0.12 依赖 ratatui 0.30.x、crossterm 0.29，并 re-export 两者；
 # ratatui-textarea 与 ratatui-kit::ratatui 共用 ratatui-core / ratatui-widgets，
-# 改版本会破坏 Input::from(KeyEvent) 的类型匹配。test-util 供组件离屏渲染测试。
-ratatui-kit = { version = "0.12.0", features = ["test-util"] }
+# 改版本会破坏 Input::from(KeyEvent) 的类型匹配。atom 提供进程级共享状态，
+# test-util 供组件离屏渲染测试。
+ratatui-kit = { version = "0.12.0", features = ["atom", "test-util"] }
 crossterm = "0.29"
 ratatui-textarea = { version = "0.9.4", features = ["crossterm"] }
-# 声明式 TUI 组件框架（ra-tui 专用）：依赖 ratatui 0.30.1 / crossterm 0.29，
-# 与上面的版本三件套兼容；仅启用 atom（进程级共享状态）与 test-util（离屏测试）。
-ratatui-kit = { version = "0.12.0", features = ["atom"] }
 anyhow = "1"
 unicode-width = "0.2"
 portable-pty = "0.9"

@@ -8,9 +8,10 @@ use std::collections::HashMap;
 use ra_agent::events::AgentEvent;
 use ra_cli::config::assemble::CliSession;
 
+use crate::collapse::{file_lines_summary, tool_lines_seed};
 use crate::event_reducer;
 use crate::render_helpers;
-use crate::state::{AppState, ChatBubbleBody};
+use crate::state::{AppState, ChatBubbleBody, ToolLinesSeed};
 
 /// 异步读取压缩三态统计（不触碰 UI 状态，语义同上）。
 pub async fn fetch_compaction_stats(
@@ -80,10 +81,12 @@ pub fn apply_session_history(
   state.chat.clear();
   state.scroll.clear_cache();
   state.expanded_collapses.clear();
+  state.pending_tool_lines.clear();
   tracing::info!(%key, messages = messages.len(), "session history loaded");
-  // 转录中 task 只存在于对应的 assistant ToolCall 参数里，按 call_id
-  // 关联到后续 ToolResult，历史回放也能展示子代理折叠摘要。
+  // 转录中 task 与文件读写行数种子只存在于对应的 assistant ToolCall
+  // 参数里，按 call_id 关联到后续 ToolResult，历史回放同样脱敏展示。
   let mut subagent_tasks: HashMap<String, String> = HashMap::new();
+  let mut tool_lines: HashMap<String, ToolLinesSeed> = HashMap::new();
   for message in messages {
     let bubble = match message {
       ra_core::message::Message::User(user) => {
@@ -97,35 +100,48 @@ pub fn apply_session_history(
       }
       ra_core::message::Message::Assistant(assistant) => {
         for block in &assistant.content {
-          if let ra_core::message::Content::ToolCall(call) = block
-            && let Some(task) =
-              event_reducer::subagent_task_from_args(&call.name, &call.arguments)
-          {
-            subagent_tasks.insert(call.id.clone(), task);
+          if let ra_core::message::Content::ToolCall(call) = block {
+            if let Some(task) = event_reducer::subagent_task_from_args(
+              &call.name,
+              &call.arguments,
+            ) {
+              subagent_tasks.insert(call.id.clone(), task);
+            }
+            if let Some(seed) =
+              tool_lines_seed(&call.name, Some(&call.arguments))
+            {
+              tool_lines.insert(call.id.clone(), seed);
+            }
           }
         }
         let text = render_helpers::join_text(&assistant.content);
-        let thinking = assistant
-          .content
-          .iter()
-          .filter_map(|b| match b {
-            ra_core::message::Content::Thinking(t) => Some(t.content.clone()),
-            _ => None,
-          })
-          .collect::<Vec<_>>()
-          .join("\n");
+        // 历史回放：推理过程独立成折叠气泡，默认折叠（不进 expanded_collapses）
+        let thinking = event_reducer::thinking_text(&assistant.content);
+        if !thinking.is_empty() {
+          state.chat.push(ChatBubbleBody::Thinking {
+            text: thinking,
+            running: false,
+          });
+        }
         ChatBubbleBody::Assistant {
           text,
-          thinking,
-          error: None,
+          error: assistant.error_message.clone(),
         }
       }
       ra_core::message::Message::ToolResult(result) => {
         let task = subagent_tasks.remove(&result.tool_call_id);
+        let text = render_helpers::join_text(&result.content);
+        let seed = tool_lines.remove(&result.tool_call_id);
+        let lines_summary = file_lines_summary(
+          &result.tool_name,
+          seed,
+          result.details.as_ref(),
+          &text,
+        );
         ChatBubbleBody::ToolResult {
           call_id: Some(result.tool_call_id.clone()),
           tool: result.tool_name.clone(),
-          text: render_helpers::join_text(&result.content),
+          text,
           is_error: result.is_error,
           running: false, // 历史回放均为终态
           subagent: event_reducer::subagent_meta(
@@ -133,6 +149,7 @@ pub fn apply_session_history(
             task,
             result.details.as_ref(),
           ),
+          lines_summary,
         }
       }
     };

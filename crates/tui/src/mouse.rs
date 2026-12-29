@@ -1,7 +1,7 @@
 //! 鼠标交互：滚轮滚动、滚动条拖拽与悬停、对话区/输入框文本选区以及
 //! OSC 52 剪贴板复制。
 
-use ratatui::layout::Rect;
+use ratatui_kit::ratatui::layout::Rect;
 use ratatui_textarea::CursorMove;
 
 use crate::event_reducer;

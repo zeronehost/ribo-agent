@@ -3136,7 +3136,6 @@ dependencies = [
  "ra-harness",
  "ra-provider",
  "ra-tools",
- "ratatui",
  "ratatui-kit",
  "ratatui-textarea",
  "serde_json",

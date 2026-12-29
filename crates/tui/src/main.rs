@@ -114,7 +114,7 @@ async fn main() -> ExitCode {
   }
   tracing::info!(
     config = %config_path.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),
-    harness_root = %root.display(),
+    harness_root = %outcome.harness.root.display(),
     cwd = %std::env::current_dir().map(|p| p.display().to_string()).unwrap_or_default(),
     "resolved harness root"
   );

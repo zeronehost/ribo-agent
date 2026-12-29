@@ -18,7 +18,7 @@ use ra_cli::config::assemble::CliSession;
 use ratatui_kit::prelude::*;
 use tokio::sync::{broadcast, mpsc};
 
-use crate::app::approval_request;
+use crate::app::{approval_request, live_subagent};
 use crate::approval;
 use crate::event_reducer;
 use crate::input::{AppInput, to_app_input};
@@ -141,6 +141,11 @@ async fn run_event_loop(payload: RuntimePayload, state: State<AppState>) {
   } = payload;
   state.write().ctrl_c_timeout = ctrl_c_timeout;
   tracing::info!("event loop start");
+  let mut subagent_notifications = session
+    .harness
+    .subscribe_session_notifications(&state.read().status.session_key);
+  let (subagent_stream_tx, mut subagent_stream) =
+    mpsc::unbounded_channel::<live_subagent::SubagentStreamItem>();
 
   // 冷启动即有转录（磁盘回放）：先加载历史气泡 + ctx 占比再绘制首帧。
   // 两个异步加载（session_messages / session_compaction_stats 内部均为
@@ -225,8 +230,21 @@ async fn run_event_loop(payload: RuntimePayload, state: State<AppState>) {
           Some(AppInput::MouseMove(col, row)) => {
             crate::mouse::on_move(&mut state.write(), col, row);
           }
-          Some(AppInput::MouseDown(col, row)) => {
-            crate::mouse::on_down(&mut state.write(), col, row);
+          Some(AppInput::MouseDown(column, row)) => {
+            let load = {
+              let mut guard = state.write();
+              live_subagent::on_mouse_down(&mut guard, column, row)
+            };
+            if let Some(AppInput::LoadSubagentSession(bubble_id, key)) = load
+            {
+              let result = session.harness.read_session_messages(&key).await;
+              live_subagent::apply_loaded_transcript(
+                &mut state.write(),
+                bubble_id,
+                key,
+                result,
+              );
+            }
           }
           Some(AppInput::MouseDrag(col, row)) => {
             crate::mouse::on_drag(&mut state.write(), col, row);
@@ -237,6 +255,15 @@ async fn run_event_loop(payload: RuntimePayload, state: State<AppState>) {
           Some(AppInput::Resize(w, h)) => {
             tracing::debug!(width = w, height = h, "terminal resized");
           }
+          Some(AppInput::LoadSubagentSession(bubble_id, key)) => {
+            let result = session.harness.read_session_messages(&key).await;
+            live_subagent::apply_loaded_transcript(
+              &mut state.write(),
+              bubble_id,
+              key,
+              result,
+            );
+          }
         }
       }
       event = session.events.recv() => {
@@ -244,12 +271,21 @@ async fn run_event_loop(payload: RuntimePayload, state: State<AppState>) {
           Ok(first) => {
             // 事件批应用为纯同步（短守卫）；统计读回的 await 不持锁
             //（同上：持守卫跨 await 会冻结渲染循环）
-            {
+            let pending_finalize: Vec<String> = {
               let mut guard = state.write();
-              event_reducer::apply_event(&mut guard, &first);
+              apply_event_with_subagent(&mut guard, &first);
               while let Ok(next) = session.events.try_recv() {
-                event_reducer::apply_event(&mut guard, &next);
+                apply_event_with_subagent(&mut guard, &next);
               }
+              guard.pending_finalize_subagents.drain().collect()
+            };
+            for key in pending_finalize {
+              let result = session.harness.read_session_messages(&key).await;
+              live_subagent::apply_finalize_result(
+                &mut state.write(),
+                &key,
+                result,
+              );
             }
             let key = state.read().status.session_key.clone();
             let compaction =
@@ -272,6 +308,43 @@ async fn run_event_loop(payload: RuntimePayload, state: State<AppState>) {
           approval::on_approval_request(&mut state.write(), req);
         }
       }
+      frame = subagent_notifications.recv() => {
+        if let Ok(frame) = frame {
+          let key = {
+            let mut guard = state.write();
+            live_subagent::on_subagent_session_started(&mut guard, &frame)
+          };
+          if let Some(key) = key {
+            live_subagent::spawn_subagent_stream_listener(
+              &session,
+              key.clone(),
+              subagent_stream_tx.clone(),
+            );
+            let result = session.harness.read_session_messages(&key).await;
+            live_subagent::apply_resync_result(
+              &mut state.write(),
+              &key,
+              result,
+            );
+          }
+        }
+      }
+      item = subagent_stream.recv() => {
+        if let Some(item) = item {
+          let resync = {
+            let mut guard = state.write();
+            live_subagent::apply_subagent_stream(&mut guard, item)
+          };
+          if let Some(key) = resync {
+            let result = session.harness.read_session_messages(&key).await;
+            live_subagent::apply_resync_result(
+              &mut state.write(),
+              &key,
+              result,
+            );
+          }
+        }
+      }
     }
     if state.read().exiting {
       tracing::info!("exiting flag set, leaving event loop");
@@ -280,6 +353,48 @@ async fn run_event_loop(payload: RuntimePayload, state: State<AppState>) {
   }
 
   exit_flow(&state, &mut session, &mut input_rx).await;
+}
+
+/// 应用单条事件并补齐子代理实时轨迹钩子。
+fn apply_event_with_subagent(
+  state: &mut AppState,
+  event: &ra_agent::events::AgentEvent,
+) {
+  event_reducer::apply_event(state, event);
+  match event {
+    ra_agent::events::AgentEvent::ToolExecutionStart {
+      tool_call_id, ..
+    } => {
+      live_subagent::consume_pending_subagent_start(state, tool_call_id);
+    }
+    ra_agent::events::AgentEvent::ToolExecutionEnd { tool_call_id, .. } => {
+      mark_finalize_for_call(state, tool_call_id);
+    }
+    ra_agent::events::AgentEvent::MessageStart {
+      message: ra_core::message::Message::ToolResult(result),
+    } => {
+      mark_finalize_for_call(state, &result.tool_call_id);
+    }
+    _ => {}
+  }
+}
+
+/// 父 `ToolResult` 气泡已带子会话 key 时标记待终态校准。
+fn mark_finalize_for_call(state: &mut AppState, call_id: &str) {
+  let key = state.chat.tool_bubble_index(call_id).and_then(|pos| {
+    state
+      .chat
+      .messages
+      .get(pos)
+      .and_then(|bubble| match &bubble.body {
+        crate::state::ChatBubbleBody::ToolResult {
+          subagent: Some(meta),
+          ..
+        } => meta.session_key.clone(),
+        _ => None,
+      })
+  });
+  live_subagent::mark_live_finalize_if_present(state, key.as_deref());
 }
 
 /// 退出流程（四步；与旧 `App::exit_flow` 同源语义）。
@@ -462,7 +577,6 @@ mod kit_tests {
     let mut state = sample_default_state();
     state.chat.push(ChatBubbleBody::Assistant {
       text: text.into(),
-      thinking: String::new(),
       error: None,
     });
     state
@@ -481,8 +595,8 @@ mod kit_tests {
       let dialog_area_w = w - sidebar;
       assert_eq!(
         RootLayout::dialog_width(w),
-        dialog_area_w.saturating_sub(2).max(4),
-        "width {w}: dialog_width 与 DialogView 内宽不等式被破坏"
+        dialog_area_w.saturating_sub(3).max(4),
+        "width {w}: dialog_width 与 DialogView 文本区宽度不一致"
       );
     }
   }

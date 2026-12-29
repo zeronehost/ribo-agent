@@ -19,13 +19,13 @@ use ra_cli::config::assemble::CliSession;
 use tokio::sync::broadcast;
 
 #[cfg(test)]
+use self::live_subagent::SubagentStreamItem;
+#[cfg(test)]
 use crate::approval;
 #[cfg(test)]
 use crate::event_reducer;
 #[cfg(test)]
 use crate::input::AppInput;
-#[cfg(test)]
-use self::live_subagent::SubagentStreamItem;
 #[cfg(test)]
 use crate::render_helpers;
 #[cfg(test)]
@@ -45,16 +45,16 @@ pub(crate) async fn approval_request(
   }
 }
 
-/// 子代理会话轨迹实时状态与只读加载（仅测试门面使用）。
-#[cfg(test)]
-mod live_subagent {
-  //! 子代理会话轨迹的实时状态、只读加载与事件流转发。
+/// 子代理会话轨迹实时状态与只读加载（测试门面与 kit 运行时共用）。
+pub(crate) mod live_subagent {
+  // 子代理会话轨迹的实时状态、只读加载与事件流转发。
 
   use ra_agent::events::AgentEvent;
   use ra_core::error::RiboResult;
   use ra_core::message::Message;
   use tokio::sync::{broadcast, mpsc};
 
+  use crate::input::AppInput;
   use crate::render_helpers;
   use crate::state::{AppState, ChatBubbleBody, TranscriptLoadState};
   use crate::transcript::{
@@ -63,8 +63,7 @@ mod live_subagent {
   };
 
   /// 父会话宿主通知中「子会话 key 已确定」的帧类型名。
-  pub const SUBAGENT_STARTED_NOTIFICATION: &str =
-    "subagent_session_started";
+  pub const SUBAGENT_STARTED_NOTIFICATION: &str = "subagent_session_started";
 
   /// 子会话事件流项：`key` 为完整子会话键。
   #[derive(Debug)]
@@ -132,25 +131,26 @@ mod live_subagent {
     if let Some(&id) = state.live_subagent_sessions.get(key) {
       return Some(id);
     }
-    let bubble_id =
-      state.chat.tool_bubble_index(call_id).and_then(|pos| {
-        let bubble = state.chat.messages.get_mut(pos)?;
-        let ChatBubbleBody::ToolResult {
-          subagent: Some(meta),
-          ..
-        } = &mut bubble.body
-        else {
-          return None;
-        };
-        meta.session_key = Some(key.to_string());
-        Some(bubble.id)
-      })?;
+    let bubble_id = state.chat.tool_bubble_index(call_id).and_then(|pos| {
+      let bubble = state.chat.messages.get_mut(pos)?;
+      let ChatBubbleBody::ToolResult {
+        subagent: Some(meta),
+        ..
+      } = &mut bubble.body
+      else {
+        return None;
+      };
+      meta.session_key = Some(key.to_string());
+      Some(bubble.id)
+    })?;
 
     state.expanded_collapses.insert(bubble_id);
     state
       .subagent_transcripts
       .insert(key.to_string(), TranscriptLoadState::Ready(String::new()));
-    state.live_subagent_sessions.insert(key.to_string(), bubble_id);
+    state
+      .live_subagent_sessions
+      .insert(key.to_string(), bubble_id);
     state
       .live_subagent_blocks
       .insert(key.to_string(), Vec::new());
@@ -267,11 +267,7 @@ mod live_subagent {
   }
 
   /// 把增量块列表拼接为展示文本并失效行数缓存。
-  fn refresh_live_transcript(
-    state: &mut AppState,
-    key: &str,
-    bubble_id: u64,
-  ) {
+  fn refresh_live_transcript(state: &mut AppState, key: &str, bubble_id: u64) {
     let text = state
       .live_subagent_blocks
       .get(key)
@@ -309,9 +305,10 @@ mod live_subagent {
     result: RiboResult<Vec<Message>>,
   ) {
     let entry = match result {
-      Ok(messages) => TranscriptLoadState::Ready(
-        format_subagent_transcript(&messages, MAX_TRANSCRIPT_BYTES),
-      ),
+      Ok(messages) => TranscriptLoadState::Ready(format_subagent_transcript(
+        &messages,
+        MAX_TRANSCRIPT_BYTES,
+      )),
       Err(err) => {
         tracing::warn!(%key, %err, "read subagent session transcript failed");
         TranscriptLoadState::Error(err.to_string())
@@ -400,18 +397,110 @@ mod live_subagent {
       && start <= offset_before
     {
       let delta = after as i64 - before as i64;
-      let max_offset = after
-        .saturating_sub(crate::event_reducer::dialog_visible_rows(state));
+      let max_offset =
+        after.saturating_sub(crate::event_reducer::dialog_visible_rows(state));
       let updated = (offset_before as i64 + delta).clamp(0, max_offset as i64);
       state.scroll.offset = updated as u16;
     }
     state.dialog_selection = None;
   }
+
+  /// 鼠标左键按下：命中折叠标题则切换展开态并返回需要异步加载的轨迹请求；
+  /// 否则交给通用鼠标处理。
+  pub(crate) fn on_mouse_down(
+    state: &mut AppState,
+    column: u16,
+    row: u16,
+  ) -> Option<AppInput> {
+    if state.pending_approval.is_some() && !state.approval_editing {
+      crate::mouse::on_down(state, column, row);
+      return None;
+    }
+    if let Some(geo) = crate::mouse::scrollbar_geometry(state) {
+      let track = geo.track;
+      if column == track.x
+        && row >= track.y
+        && row < track.y.saturating_add(track.height)
+      {
+        crate::mouse::on_down(state, column, row);
+        return None;
+      }
+    }
+    let text_area = crate::view::dialog::dialog_text_area(state.dialog_area);
+    if !crate::app::rect_contains(text_area, column, row) {
+      crate::mouse::on_down(state, column, row);
+      return None;
+    }
+    let width = state.dialog_width;
+    let total = render_helpers::refresh_line_cache(state, width);
+    let visible = crate::event_reducer::dialog_visible_rows(state);
+    let max_offset = total.saturating_sub(visible);
+    let offset = if state.scroll.follow_end {
+      max_offset
+    } else {
+      usize::from(state.scroll.offset).min(max_offset)
+    };
+    let point = (
+      (column - text_area.x).min(text_area.width.saturating_sub(1)),
+      (row - text_area.y).min(text_area.height.saturating_sub(1)),
+    );
+    let abs_row = offset + usize::from(point.1);
+    let header_hit = state
+      .collapse_headers
+      .iter()
+      .copied()
+      .find(|(start, len, _)| abs_row >= *start && abs_row < *start + *len);
+    let Some((start, _, id)) = header_hit else {
+      crate::mouse::on_down(state, column, row);
+      return None;
+    };
+    state.scrollbar_drag = None;
+    state.dialog_selection = None;
+    state.input_dragging = false;
+    state
+      .editor
+      .lock()
+      .expect("editor mutex poisoned")
+      .cancel_selection();
+    let load =
+      if state.expanded_collapses.remove(&id) {
+        None
+      } else {
+        state.expanded_collapses.insert(id);
+        let key = state.chat.messages.iter().find(|b| b.id == id).and_then(
+          |b| match &b.body {
+            ChatBubbleBody::ToolResult {
+              subagent: Some(meta),
+              ..
+            } => meta.session_key.clone(),
+            _ => None,
+          },
+        );
+        if let Some(key) = key
+          && !matches!(
+            state.subagent_transcripts.get(&key),
+            Some(TranscriptLoadState::Ready(_) | TranscriptLoadState::Loading)
+          )
+        {
+          state
+            .subagent_transcripts
+            .insert(key.clone(), TranscriptLoadState::Loading);
+          Some(AppInput::LoadSubagentSession(id, key))
+        } else {
+          None
+        }
+      };
+    invalidate_collapse_cache(state, id, Some(start));
+    load
+  }
 }
 
 /// 屏幕坐标是否落在区域内部（0-based 列/行）。
-#[cfg(test)]
-fn rect_contains(area: ratatui::layout::Rect, column: u16, row: u16) -> bool {
+pub(crate) fn rect_contains(
+  area: ratatui_kit::ratatui::layout::Rect,
+  column: u16,
+  row: u16,
+) -> bool {
   column >= area.x
     && row >= area.y
     && column < area.x.saturating_add(area.width)
@@ -516,9 +605,9 @@ impl App {
   /// 生产路径由 ratatui-kit `RootView` 桥接管（`kit.rs`）；本方法保留为
   /// 测试辅助——`batch_applies_then_draws_once` 验证「批处理 → 至多一次
   /// draw」契约与宽度等式。
-  pub(crate) fn draw<B: ratatui::backend::Backend>(
+  pub(crate) fn draw<B: ratatui_kit::ratatui::backend::Backend>(
     &mut self,
-    terminal: &mut ratatui::Terminal<B>,
+    terminal: &mut ratatui_kit::ratatui::Terminal<B>,
   ) -> anyhow::Result<()>
   where
     B::Error: Send + Sync + 'static,
@@ -577,110 +666,7 @@ impl App {
 
   /// 鼠标按下：优先处理折叠标题点击，其余委托 [`crate::mouse::on_down`]。
   fn on_mouse_down(&mut self, column: u16, row: u16) -> Option<AppInput> {
-    if let Some(result) = self.handle_collapse_header_click(column, row) {
-      return result;
-    }
-    crate::mouse::on_down(&mut self.state, column, row);
-    None
-  }
-
-  /// 点击折叠标题时切换展开态并返回需要异步加载的轨迹请求。
-  ///
-  /// 返回外层 `Some` 表示命中标题（内层为可选加载请求）；`None` 表示未命中。
-  fn handle_collapse_header_click(
-    &mut self,
-    column: u16,
-    row: u16,
-  ) -> Option<Option<AppInput>> {
-    if self.state.pending_approval.is_some() && !self.state.approval_editing
-    {
-      return None;
-    }
-    if let Some(geo) = crate::mouse::scrollbar_geometry(&mut self.state) {
-      let track = geo.track;
-      if column == track.x
-        && row >= track.y
-        && row < track.y.saturating_add(track.height)
-      {
-        return None;
-      }
-    }
-    let text_area =
-      crate::view::dialog::dialog_text_area(self.state.dialog_area);
-    if !rect_contains(text_area, column, row) {
-      return None;
-    }
-    let width = self.state.dialog_width;
-    let total = render_helpers::refresh_line_cache(&mut self.state, width);
-    let visible = event_reducer::dialog_visible_rows(&self.state);
-    let max_offset = total.saturating_sub(visible);
-    let offset = if self.state.scroll.follow_end {
-      max_offset
-    } else {
-      usize::from(self.state.scroll.offset).min(max_offset)
-    };
-    let point = (
-      (column - text_area.x).min(text_area.width.saturating_sub(1)),
-      (row - text_area.y).min(text_area.height.saturating_sub(1)),
-    );
-    let abs_row = offset + usize::from(point.1);
-    let header_hit = self
-      .state
-      .collapse_headers
-      .iter()
-      .copied()
-      .find(|(start, len, _)| abs_row >= *start && abs_row < *start + *len);
-    let (start, _, id) = header_hit?;
-    self.state.scrollbar_drag = None;
-    self.state.dialog_selection = None;
-    self.state.input_dragging = false;
-    self
-      .state
-      .editor
-      .lock()
-      .expect("editor mutex poisoned")
-      .cancel_selection();
-    let load = if self.state.expanded_collapses.remove(&id) {
-      None
-    } else {
-      self.state.expanded_collapses.insert(id);
-      let key = self
-        .state
-        .chat
-        .messages
-        .iter()
-        .find(|b| b.id == id)
-        .and_then(|b| match &b.body {
-          crate::state::ChatBubbleBody::ToolResult {
-            subagent: Some(meta),
-            ..
-          } => meta.session_key.clone(),
-          _ => None,
-        });
-      if let Some(key) = key
-        && !matches!(
-          self.state.subagent_transcripts.get(&key),
-          Some(
-            crate::state::TranscriptLoadState::Ready(_)
-              | crate::state::TranscriptLoadState::Loading
-          )
-        )
-      {
-        self
-          .state
-          .subagent_transcripts
-          .insert(key.clone(), crate::state::TranscriptLoadState::Loading);
-        Some(AppInput::LoadSubagentSession(id, key))
-      } else {
-        None
-      }
-    };
-    live_subagent::invalidate_collapse_cache(
-      &mut self.state,
-      id,
-      Some(start),
-    );
-    Some(load)
+    live_subagent::on_mouse_down(&mut self.state, column, row)
   }
 
   /// 鼠标拖动（委托 [`crate::mouse::on_drag`]）。
@@ -734,11 +720,8 @@ impl App {
 
   /// 父 `ToolResult` 气泡已带子会话 key 时标记待终态校准。
   fn mark_finalize_for_call(&mut self, call_id: &str) {
-    let key = self
-      .state
-      .chat
-      .tool_bubble_index(call_id)
-      .and_then(|pos| {
+    let key =
+      self.state.chat.tool_bubble_index(call_id).and_then(|pos| {
         self.state.chat.messages.get(pos).and_then(|bubble| {
           match &bubble.body {
             crate::state::ChatBubbleBody::ToolResult {
@@ -883,11 +866,7 @@ impl App {
     key: String,
     tx: mpsc::UnboundedSender<SubagentStreamItem>,
   ) {
-    live_subagent::spawn_subagent_stream_listener(
-      &self.session,
-      key,
-      tx,
-    );
+    live_subagent::spawn_subagent_stream_listener(&self.session, key, tx);
   }
 
   /// 广播滞后时只读重同步子会话转录。
@@ -905,11 +884,7 @@ impl App {
       return;
     }
     let result = self.session.harness.read_session_messages(key).await;
-    live_subagent::apply_finalize_result(
-      &mut self.state,
-      key,
-      result,
-    );
+    live_subagent::apply_finalize_result(&mut self.state, key, result);
   }
 
   /// 取出后台事件泵独占持有的事件源（测试端到端事件循环用）。
@@ -944,13 +919,13 @@ mod tests {
     ToolResultMessage, Usage, UserContent, UserMessage,
   };
   use ra_provider::adapters::mock::MockStep;
-  use ratatui::backend::TestBackend;
-  use ratatui::layout::Rect;
+  use ratatui_kit::ratatui::backend::TestBackend;
+  use ratatui_kit::ratatui::layout::Rect;
 
-  use super::*;
   use super::live_subagent::{
-    SubagentStreamEvent, SUBAGENT_STARTED_NOTIFICATION,
+    SUBAGENT_STARTED_NOTIFICATION, SubagentStreamEvent,
   };
+  use super::*;
   use crate::state::ChatBubbleBody;
   use crate::state::ChatBubbleBody as Body;
   use crate::state::ScrollbarHover;
@@ -1170,7 +1145,8 @@ mod tests {
   fn batch_applies_then_draws_once() {
     let (mut app, _dir) = test_app();
     let mut terminal =
-      ratatui::Terminal::new(TestBackend::new(80, 24)).expect("test backend");
+      ratatui_kit::ratatui::Terminal::new(TestBackend::new(80, 24))
+        .expect("test backend");
 
     app.apply_event(&AgentEvent::AgentStart);
     app.apply_event(&AgentEvent::TurnStart);
@@ -1364,7 +1340,8 @@ mod tests {
     app.state.status.total_input = 123;
     app.state.status.total_output = 45;
     let mut terminal =
-      ratatui::Terminal::new(TestBackend::new(100, 30)).expect("backend");
+      ratatui_kit::ratatui::Terminal::new(TestBackend::new(100, 30))
+        .expect("backend");
     app.draw(&mut terminal).expect("draw");
     let buf = terminal.backend().buffer();
     let text: String = buf.content().iter().map(|c| c.symbol()).collect();
@@ -1393,7 +1370,8 @@ mod tests {
 
     // 窄屏：侧栏隐藏，不显示 provider 文本
     let mut narrow =
-      ratatui::Terminal::new(TestBackend::new(50, 24)).expect("backend");
+      ratatui_kit::ratatui::Terminal::new(TestBackend::new(50, 24))
+        .expect("backend");
     app.draw(&mut narrow).expect("narrow draw");
     let text: String = narrow
       .backend()
@@ -1536,7 +1514,8 @@ mod tests {
     }
     app.state.scroll.follow_end = true;
     let mut terminal =
-      ratatui::Terminal::new(TestBackend::new(100, 24)).expect("backend");
+      ratatui_kit::ratatui::Terminal::new(TestBackend::new(100, 24))
+        .expect("backend");
     app.draw(&mut terminal).expect("draw");
     let text: String = terminal
       .backend()
@@ -1575,7 +1554,6 @@ mod tests {
     // 模拟 assistant 流式快照 + 终态补充内容
     let id = app.state.chat.push(Body::Assistant {
       text: "partial".into(),
-      thinking: String::new(),
       error: None,
     });
     app.state.chat.streaming_id = Some(id);
@@ -1589,7 +1567,8 @@ mod tests {
     );
 
     let mut terminal =
-      ratatui::Terminal::new(TestBackend::new(100, 24)).expect("backend");
+      ratatui_kit::ratatui::Terminal::new(TestBackend::new(100, 24))
+        .expect("backend");
     app.draw(&mut terminal).expect("draw");
     let text: String = terminal
       .backend()
@@ -1618,13 +1597,13 @@ mod tests {
       text: "TAIL-SENTINEL\n".to_string()
         + &"超长内容行。".repeat(300)
         + "\nEND-MARKER",
-      thinking: String::new(),
       error: None,
     });
     app.state.scroll.follow_end = true;
 
     let mut terminal =
-      ratatui::Terminal::new(TestBackend::new(100, 24)).expect("backend");
+      ratatui_kit::ratatui::Terminal::new(TestBackend::new(100, 24))
+        .expect("backend");
     app.draw(&mut terminal).expect("draw");
     let text: String = terminal
       .backend()
@@ -1679,7 +1658,8 @@ mod tests {
   fn compaction_bubble_persists_in_dialog_flow() {
     let (mut app, _dir) = test_app();
     let mut terminal =
-      ratatui::Terminal::new(TestBackend::new(100, 30)).expect("backend");
+      ratatui_kit::ratatui::Terminal::new(TestBackend::new(100, 30))
+        .expect("backend");
 
     app.apply_event(&AgentEvent::Compaction { failed: false });
     // 气泡已入流且类型正确（文案由 dialog 渲染；事件无摘要内容字段）
@@ -1775,6 +1755,7 @@ mod tests {
       args_display: "{\"path\": \"/etc/hosts\"}".to_string(),
       suggested_edit: None,
       reason: "系统目录写入需人工确认".to_string(),
+      question: None,
     }
   }
 
@@ -2006,7 +1987,8 @@ mod tests {
     set_running(&mut app);
     app.on_approval_request(sample_request("req-t7"));
     let mut terminal =
-      ratatui::Terminal::new(TestBackend::new(100, 30)).expect("backend");
+      ratatui_kit::ratatui::Terminal::new(TestBackend::new(100, 30))
+        .expect("backend");
     app.draw(&mut terminal).expect("draw");
     let text: String = terminal
       .backend()
@@ -2046,17 +2028,19 @@ mod tests {
       .join("\n");
     app.on_approval_request(req);
     let mut terminal =
-      ratatui::Terminal::new(TestBackend::new(80, 12)).expect("backend");
+      ratatui_kit::ratatui::Terminal::new(TestBackend::new(80, 12))
+        .expect("backend");
 
-    let buffer_text = |terminal: &ratatui::Terminal<TestBackend>| -> String {
-      terminal
-        .backend()
-        .buffer()
-        .content()
-        .iter()
-        .map(|c| c.symbol())
-        .collect()
-    };
+    let buffer_text =
+      |terminal: &ratatui_kit::ratatui::Terminal<TestBackend>| -> String {
+        terminal
+          .backend()
+          .buffer()
+          .content()
+          .iter()
+          .map(|c| c.symbol())
+          .collect()
+      };
 
     app.draw(&mut terminal).expect("draw");
     let initial = buffer_text(&terminal);
@@ -2158,7 +2142,8 @@ mod tests {
     let (mut app, _dir) = test_app();
     app.state.chat.push(Body::User("行".repeat(600)));
     let width = app.state.dialog_width;
-    app.state.dialog_area = ratatui::layout::Rect::new(0, 0, width + 3, 10);
+    app.state.dialog_area =
+      ratatui_kit::ratatui::layout::Rect::new(0, 0, width + 3, 10);
     let geo = app.scrollbar_geometry().expect("scrollable");
     let max_offset = geo.content_length - 1;
     let track_x = geo.track.x;
@@ -2193,7 +2178,8 @@ mod tests {
     set_running(&mut app);
     app.state.chat.push(Body::User("行".repeat(600)));
     let width = app.state.dialog_width;
-    app.state.dialog_area = ratatui::layout::Rect::new(0, 0, width + 3, 10);
+    app.state.dialog_area =
+      ratatui_kit::ratatui::layout::Rect::new(0, 0, width + 3, 10);
     let geo = app.scrollbar_geometry().expect("scrollable");
 
     app.on_mouse_down(geo.track.x + 1, geo.track.y);
@@ -2211,7 +2197,8 @@ mod tests {
     let (mut app, _dir) = test_app();
     app.state.chat.push(Body::User("行".repeat(600)));
     let width = app.state.dialog_width;
-    app.state.dialog_area = ratatui::layout::Rect::new(0, 0, width + 3, 10);
+    app.state.dialog_area =
+      ratatui_kit::ratatui::layout::Rect::new(0, 0, width + 3, 10);
     let geo = app.scrollbar_geometry().expect("scrollable");
     let thumb_row = geo.track.y + geo.thumb_start as u16;
 
@@ -2237,7 +2224,8 @@ mod tests {
     app.state.chat.push(Body::User("你好 world".into()));
     app.state.chat.push(Body::User("行".repeat(600)));
     let width = app.state.dialog_width;
-    app.state.dialog_area = ratatui::layout::Rect::new(0, 0, width + 3, 10);
+    app.state.dialog_area =
+      ratatui_kit::ratatui::layout::Rect::new(0, 0, width + 3, 10);
     app.state.scroll.follow_end = false;
     app.state.scroll.offset = 0;
 
@@ -2262,7 +2250,8 @@ mod tests {
   fn mouse_drag_selects_editor_text() {
     let (mut app, _dir) = test_app();
     input_view::set_editor_text(&app.state, "hello world");
-    app.state.input_area = ratatui::layout::Rect::new(0, 20, 40, 3);
+    app.state.input_area =
+      ratatui_kit::ratatui::layout::Rect::new(0, 20, 40, 3);
 
     app.on_mouse_down(1, 21);
     app.on_mouse_drag(7, 21);
@@ -2283,10 +2272,7 @@ mod tests {
   #[test]
   fn osc52_encodes_utf8_payload() {
     assert_eq!(crate::mouse::base64_encode(b"Hi!"), "SGkh");
-    assert_eq!(
-      crate::mouse::osc52_sequence("Hi!"),
-      "\x1b]52;c;SGkh\x07"
-    );
+    assert_eq!(crate::mouse::osc52_sequence("Hi!"), "\x1b]52;c;SGkh\x07");
   }
 
   // 场景：subagent 工具事件 → Collapse 折叠面板（task / outcome / session_key）。
@@ -2378,25 +2364,45 @@ mod tests {
     assert!(!join_lines(&app.state).contains("子代理最终回复"));
   }
 
-  // 场景：普通工具结果不带折叠元数据；点击对话区照常启动文本选区。
+  // 场景：普通工具调用默认折叠，标题仅显示工具名与状态；点击标题展开调用结果。
   #[test]
-  fn ordinary_tool_result_is_not_collapsible() {
+  fn ordinary_tool_result_collapses_by_default() {
     let (mut app, _dir) = test_app();
     let width = app.state.dialog_width.max(40);
     app.state.dialog_area = Rect::new(0, 0, width + 3, 10);
-    app.state.chat.push(Body::ToolResult {
+    let id = app.state.chat.push(Body::ToolResult {
       call_id: Some("c1".into()),
-      tool: "read".into(),
+      tool: "echo".into(),
       text: "普通结果".into(),
       is_error: false,
       running: false,
       subagent: None,
+      lines_summary: None,
     });
-    let total = render_helpers::refresh_line_cache(&mut app.state, width);
-    assert!(app.state.collapse_headers.is_empty());
-    assert!(total > 0);
+    let collapsed_total =
+      render_helpers::refresh_line_cache(&mut app.state, width);
+    assert_eq!(app.state.collapse_headers.len(), 1);
+    assert!(!app.state.expanded_collapses.contains(&id), "默认折叠");
+    let join_lines = |state: &AppState| {
+      let (_, _, lines) = dialog::visible_lines(state, width, 10);
+      lines
+        .iter()
+        .flat_map(|line| line.spans.iter())
+        .map(|span| span.content.as_ref())
+        .collect::<Vec<_>>()
+        .join("")
+    };
+    let collapsed = join_lines(&app.state);
+    assert!(collapsed.contains("▸ tool ✓ echo › 已完成"));
+    assert!(!collapsed.contains("普通结果"), "折叠态不显示调用结果");
+
     app.on_mouse_down(2, 1);
-    assert!(app.state.dialog_selection.is_some(), "普通气泡应可拖选");
+    assert!(app.state.expanded_collapses.contains(&id), "点击标题应展开");
+    assert!(app.state.dialog_selection.is_none(), "标题命中不启动拖选");
+    let expanded_total =
+      render_helpers::refresh_line_cache(&mut app.state, width);
+    assert!(expanded_total > collapsed_total, "展开后行数应增加");
+    assert!(join_lines(&app.state).contains("result › 普通结果"));
   }
 
   // 场景：历史转录回放恢复 subagent 折叠元数据（含从 ToolCall 关联的 task）。
@@ -2493,6 +2499,7 @@ mod tests {
         outcome: Some("completed".into()),
         session_key: key.map(str::to_string),
       }),
+      lines_summary: None,
     });
     app.state.dialog_area = Rect::new(0, 0, 100, 30);
     app.prepare_frame(100, 30);
@@ -2681,6 +2688,7 @@ mod tests {
         outcome: Some("completed".into()),
         session_key: Some(key.into()),
       }),
+      lines_summary: None,
     });
     // 构造窄屏与极小视口（visible = height - 2 = 2 行）
     app.state.dialog_area = Rect::new(0, 0, 60, 4);

@@ -128,10 +128,9 @@ impl RootLayout {
     )
   }
 
-  /// 对话区 Block 内区（`use_scrollbar` 组件的精确落位，与轨道几何同口径）。
-  pub fn dialog_inner_area(&self, area: Rect, state: &AppState) -> Rect {
-    let dialog_area = self.dialog_area(area, state);
-    ratatui_kit::ratatui::widgets::Block::bordered().inner(dialog_area)
+  /// 兼容测试门面的渲染入口（绘制滚动条）。
+  pub fn render(&self, frame: &mut Frame, state: &AppState) {
+    self.render_with_scrollbar(frame, state, true);
   }
 
   /// 渲染一帧（动态约束 → 布局切分 → 逐区绘制 → 浮层叠加）。
@@ -166,8 +165,54 @@ impl RootLayout {
     if let Some(text) = &state.overlay_text {
       render_text_overlay(frame, area, "提示", text, state.overlay_scroll);
     }
-    // 审批弹框由组件树的 `Modal` 基础弹层在最顶层绘制（见 `crate::component`）
+    // 审批 / 提问弹框置顶绘制：与通用浮层同一行窗口口径，模态接管期间
+    // 按键由 `approval::handle_approval_key` 独占。
+    if let Some(req) = &state.pending_approval
+      && (req.question.is_some() || !state.approval_editing)
+    {
+      let editor_text = if state.question_editing {
+        crate::view::input::editor_text(state)
+      } else {
+        String::new()
+      };
+      let (width, height, visible) = interaction_card_layout(
+        req,
+        area.width,
+        area.height,
+        state.overlay_scroll,
+        state.question_editing,
+        &editor_text,
+      );
+      let title = if req.question.is_some() {
+        "人工参与"
+      } else {
+        "待审批"
+      };
+      render_card_popup(frame, area, title, width, height, &visible);
+    }
   }
+}
+
+/// 按已计算好的几何绘制居中弹窗（Clear 清底 + 边框 + 预折行正文）。
+fn render_card_popup(
+  frame: &mut Frame,
+  area: Rect,
+  title: &str,
+  width: u16,
+  height: u16,
+  visible: &str,
+) {
+  use ratatui_kit::ratatui::widgets::{Block, Clear, Paragraph};
+  let width = width.min(area.width);
+  let height = height.min(area.height);
+  let x = area.x + area.width.saturating_sub(width) / 2;
+  let y = area.y + area.height.saturating_sub(height) / 2;
+  let popup = Rect::new(x, y, width, height);
+  frame.render_widget(Clear, popup);
+  let block = Block::bordered().title(title);
+  let inner = block.inner(popup);
+  frame.render_widget(block, popup);
+  frame.render_widget(Paragraph::new(visible), inner);
 }
 
 /// 审批卡片正文（委托纯函数 [`crate::event_reducer::approval_card`]）。
