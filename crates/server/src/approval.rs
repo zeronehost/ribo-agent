@@ -13,7 +13,9 @@ use std::collections::{HashMap, hash_map::Entry};
 use std::sync::{Arc, Mutex};
 
 use ra_agent::emit::SessionEventHub;
-use ra_tools::approval::{ApprovalChannel, ApprovalOutcome, ApprovalRequest};
+use ra_tools::approval::{
+  ApprovalChannel, ApprovalOutcome, ApprovalRequest, CUSTOM_OPTION, HumanAnswer,
+};
 use tokio::sync::oneshot;
 
 /// 未决审批的应答端：会话键归属 + oneshot 发送端。
@@ -113,8 +115,22 @@ impl HttpApprovalRouter {
   }
 }
 
-/// 构造 `approval_request` 投影帧（SSE 帧载荷；`type` 即 SSE event 标签）。
+/// 构造交互通知投影帧（SSE 帧载荷；`type` 即 SSE event 标签）。
+///
+/// 普通工具审批发 `approval_request`；人类参与提问发 `human_question`，
+/// 其 `options` 已含强制自定义项 `CUSTOM_OPTION`。
 fn approval_frame(req: &ApprovalRequest) -> serde_json::Value {
+  if let Some(question) = &req.question {
+    return serde_json::json!({
+      "type": "human_question",
+      "request_id": req.request_id,
+      "tool": req.tool,
+      "call_id": req.call_id,
+      "question": question.question,
+      "options": question.display_options(),
+      "custom_option": CUSTOM_OPTION,
+    });
+  }
   serde_json::json!({
     "type": "approval_request",
     "request_id": req.request_id,
@@ -162,6 +178,13 @@ impl ApprovalChannel for HttpApprovalRouter {
     }
     Some(outcome)
   }
+
+  async fn ask(&self, req: ApprovalRequest) -> Option<HumanAnswer> {
+    match self.request(req).await? {
+      ApprovalOutcome::Answer(answer) => Some(answer),
+      _ => None,
+    }
+  }
 }
 
 #[cfg(test)]
@@ -183,6 +206,7 @@ mod tests {
       args_display: "{}".to_string(),
       suggested_edit: None,
       reason: String::new(),
+      question: None,
     }
   }
 
@@ -306,5 +330,49 @@ mod tests {
       calls.as_slice(),
       [("fs.write".to_string(), "alice/work".to_string())]
     );
+  }
+
+  // 场景：人类参与提问经 HTTP 通道发出并收到回答回执。
+  // 预期：通知帧类型为 human_question、选项含强制自定义项；
+  // decide(answer) 后 ask() 返回对应 HumanAnswer。
+  #[tokio::test]
+  async fn ask_notifies_human_question_and_delivers_answer() {
+    let router = HttpApprovalRouter::new(SessionEventHub::new(16));
+    let mut notes = router.hub.subscribe_notifications("alice/work");
+    let channel = Arc::new(router.clone());
+    let handle = tokio::spawn(async move {
+      channel
+        .ask(ApprovalRequest {
+          request_id: "req-h1".to_string(),
+          session_key: "alice/work".to_string(),
+          run_id: None,
+          tool: "ask_user".to_string(),
+          call_id: "c1".to_string(),
+          args_display: String::new(),
+          suggested_edit: None,
+          reason: String::new(),
+          question: Some(ra_tools::approval::HumanQuestion {
+            question: "选哪种实现？".to_string(),
+            options: vec!["方案 A".to_string(), "方案 B".to_string()],
+          }),
+        })
+        .await
+    });
+
+    let frame = notes.recv().await.expect("提问通知帧已广播");
+    assert_eq!(frame["type"], "human_question");
+    assert_eq!(frame["question"], "选哪种实现？");
+    assert_eq!(frame["custom_option"], CUSTOM_OPTION);
+    let options = frame["options"].as_array().expect("选项数组");
+    assert_eq!(options.len(), 3);
+    assert_eq!(options[2], CUSTOM_OPTION);
+
+    assert!(router.decide(
+      "alice/work",
+      "req-h1",
+      ApprovalOutcome::Answer(HumanAnswer::custom("保留旧接口"))
+    ));
+    let answer = handle.await.expect("no panic").expect("回答送达");
+    assert_eq!(answer, HumanAnswer::custom("保留旧接口"));
   }
 }

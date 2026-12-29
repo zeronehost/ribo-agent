@@ -71,7 +71,9 @@ pub use self::session_store::{
 pub use self::skills::{
   Skill, SkillDiagnostic, SkillDiagnosticCode, SkillRoot, SkillsLoader,
 };
-pub use self::system_prompt::{SystemPromptBuilder, escape_xml};
+pub use self::system_prompt::{
+  PLANNING_INSTRUCTION, SUBAGENT_INSTRUCTION, SystemPromptBuilder, escape_xml,
+};
 
 /// `JsonlSessionStore` 的逐轮落盘适配：
 /// 实现 [`RunPersister`]，把循环在轮次边界传入的累计产出写入会话

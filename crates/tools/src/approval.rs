@@ -51,11 +51,94 @@ pub const SENSITIVE_KEYS: &[&str] = &[
   "access_key",
 ];
 
+/// 人类参与提问的候选选项上限（TUI 用数字键 `1`..`9` 直接选择）。
+pub const MAX_HUMAN_OPTIONS: usize = 9;
+
+/// 选项模式强制追加的自定义项文案：用户可输入自己的需求。
+///
+/// 模型提交 `options` 时，界面必须在候选末尾提供该项，保证用户永远
+/// 不被模型预设选项框住。
+pub const CUSTOM_OPTION: &str = "自定义（输入你的需求）";
+
+/// 人类参与提问：由模型在不确定如何决策时发起。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HumanQuestion {
+  /// 向用户展示的问题正文。
+  pub question: String,
+  /// 模型给出的候选选项；为空表示自由输入模式。
+  ///
+  /// 不含强制自定义项——展示端由 [`Self::display_options`] 统一补齐。
+  pub options: Vec<String>,
+}
+
+impl HumanQuestion {
+  /// 界面实际展示的选项列表：去重、剔除模型自带的自定义项，并在末尾
+  /// **强制**追加 [`CUSTOM_OPTION`]（仅 `options` 非空时为选项模式）。
+  pub fn display_options(&self) -> Vec<String> {
+    if self.options.is_empty() {
+      return Vec::new();
+    }
+    let mut out = Vec::with_capacity(self.options.len() + 1);
+    for option in &self.options {
+      let trimmed = option.trim();
+      if !trimmed.is_empty()
+        && !Self::is_custom_option(trimmed)
+        && !out.iter().any(|existing: &String| existing == trimmed)
+      {
+        out.push(trimmed.to_string());
+      }
+    }
+    out.push(CUSTOM_OPTION.to_string());
+    out
+  }
+
+  /// 判断选项文案是否属于模型自带的「自定义」语义（避免重复展示）。
+  pub fn is_custom_option(text: &str) -> bool {
+    let lower = text.trim().to_ascii_lowercase();
+    lower == "custom"
+      || lower.contains("自定义")
+      || lower.contains("自行输入")
+      || lower.contains("输入你")
+  }
+}
+
+/// 人工参与的回答回执。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HumanAnswer {
+  /// 选中的预设选项；自定义输入或自由输入时为 `None`。
+  pub selected: Option<String>,
+  /// 最终回答文本（预设选项为选项原文；自定义 / 自由输入为用户键入）。
+  pub text: String,
+}
+
+impl HumanAnswer {
+  /// 选中一个预设选项。
+  pub fn chosen(option: impl Into<String>) -> Self {
+    let text = option.into();
+    Self {
+      selected: Some(text.clone()),
+      text,
+    }
+  }
+
+  /// 用户自定义输入或自由回答。
+  pub fn custom(text: impl Into<String>) -> Self {
+    Self {
+      selected: None,
+      text: text.into(),
+    }
+  }
+}
+
 /// 一次审批请求：工具执行前由 manager 构造并经通道发出。
 ///
 /// 所有标识字段取自 [`crate::context::ToolContext`] 与当前调用；
 /// `args_display` 是给审批者看的展示视图（敏感键打码、非敏感原文、
 /// 4KB 截断），审计落盘仍走键名摘要，两套视图不可混用。
+///
+/// `question: Some(...)` 表示该请求是「人类参与提问」而非工具风险审批：
+/// 由 `ask_user` 工具经 [`ApprovalChannel::ask`] 发出，等待
+/// [`ApprovalOutcome::Answer`]。
 #[derive(Debug, Clone)]
 pub struct ApprovalRequest {
   /// 全局唯一请求标识，决策关联键（响应 / 审计 / 界面回显共用）。
@@ -75,6 +158,8 @@ pub struct ApprovalRequest {
   pub suggested_edit: Option<Value>,
   /// 触发审批的原因（策略 note / 钩子说明），供界面与审计展示。
   pub reason: String,
+  /// 人类参与提问载荷；`None` 为普通工具风险审批。
+  pub question: Option<HumanQuestion>,
 }
 
 /// 人工决策回执。
@@ -98,6 +183,8 @@ pub enum ApprovalOutcome {
     /// 人工备注。
     note: Option<String>,
   },
+  /// 人类参与提问的回答（选项 / 自定义 / 自由输入）。
+  Answer(HumanAnswer),
 }
 
 /// 即席授权的生成种类（由通道实现方转换为宿主授权记录）。
@@ -141,6 +228,17 @@ pub trait ApprovalChannel: Send + Sync {
   /// - `None`：通道故障——调用方按 fail-closed 拒绝处理
   ///   （reason = `approval unavailable`），不得重试、不得放行。
   async fn request(&self, req: ApprovalRequest) -> Option<ApprovalOutcome>;
+
+  /// 人类参与提问并等待回答（`req.question` 必须非空）。
+  ///
+  /// 默认返回 `None`（通道不支持 / 故障），`ask_user` 工具据此降级为
+  /// 「无人工通道」提示，由模型自行决策继续。交互宿主覆写本方法，
+  /// 复用 [`Self::request`] 的挂起 / 应答表，只接受
+  /// [`ApprovalOutcome::Answer`] 回执。
+  async fn ask(&self, req: ApprovalRequest) -> Option<HumanAnswer> {
+    let _ = req;
+    None
+  }
 }
 
 /// 链尾风险策略评估动作。
@@ -368,6 +466,31 @@ mod tests {
   fn args_display_matches_case_insensitive_keys() {
     let args = json!({ "ApiKey": "value" });
     assert!(args_display(&args).contains("***"));
+  }
+
+  // 场景：选项模式必须包含强制自定义项，去重并剔除模型自带的自定义项。
+  // 预期：展示选项末尾恒为 CUSTOM_OPTION；空选项（自由输入）不追加选项。
+  #[test]
+  fn human_question_display_options_always_include_custom() {
+    let question = HumanQuestion {
+      question: "选哪种方案？".into(),
+      options: vec![
+        "方案 A".into(),
+        "方案 A".into(),
+        "自定义（由用户填写）".into(),
+        "方案 B".into(),
+      ],
+    };
+    assert_eq!(
+      question.display_options(),
+      vec!["方案 A", "方案 B", CUSTOM_OPTION]
+    );
+
+    let free = HumanQuestion {
+      question: "请说明偏好".into(),
+      options: vec![],
+    };
+    assert!(free.display_options().is_empty());
   }
 
   // 场景：请求标识唯一性。

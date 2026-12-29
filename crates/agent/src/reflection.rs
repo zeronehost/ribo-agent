@@ -17,8 +17,8 @@ use ra_provider::{
 
 use crate::{
   planning::{
-    budget_below_reserve, into_plain_assistant_message, plan_markdown_text,
-    render_plan_steps,
+    PlanStep, PlanStepStatus, budget_below_reserve,
+    into_plain_assistant_message, plan_markdown_text, render_plan_steps,
   },
   session::Session,
   types::{AgentContext, LoopConfig, LoopDeps},
@@ -229,18 +229,25 @@ pub(crate) async fn reflect_phase(
           .and_then(|v| v.as_array())
           .filter(|steps| !steps.is_empty())
           .and_then(|steps| {
-            let steps: Vec<String> = steps
+            let steps: Vec<PlanStep> = steps
               .iter()
               .filter_map(|step| step.as_str())
-              .map(|step| truncate_chars(step, MAX_REVISED_STEP_CHARS))
+              .map(|step| {
+                PlanStep::new(
+                  truncate_chars(step, MAX_REVISED_STEP_CHARS),
+                  PlanStepStatus::Pending,
+                )
+              })
               .collect();
-            (steps.iter().any(|step| !step.trim().is_empty())).then(|| {
-              let goal = previous_plan_goal.unwrap_or(FALLBACK_REVISED_GOAL);
-              into_plain_assistant_message(
-                out.message.clone(),
-                render_plan_steps(goal, &steps),
-              )
-            })
+            (steps.iter().any(|step| !step.title.trim().is_empty())).then(
+              || {
+                let goal = previous_plan_goal.unwrap_or(FALLBACK_REVISED_GOAL);
+                into_plain_assistant_message(
+                  out.message.clone(),
+                  render_plan_steps(goal, &steps),
+                )
+              },
+            )
           })
       } else {
         None

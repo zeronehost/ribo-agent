@@ -87,6 +87,15 @@ fn markdown_row_count(text: &str, width: usize) -> usize {
 
 /// 单个气泡在给定宽度下折成的视觉行数（含角色前缀行 + 分隔空行）。
 ///
+/// 空正文且无错误的助手气泡不占视觉行（工具调用轮常产出纯空白 Text 块，
+/// 不应渲染空 `assistant ›` 卡片）。渲染端与行数估算端共用此判定。
+pub fn is_empty_assistant(bubble: &ChatBubble) -> bool {
+  matches!(
+    &bubble.body,
+    ChatBubbleBody::Assistant { text, error: None } if text.trim().is_empty()
+  )
+}
+
 /// 与 `DialogView` 的 `bubble_lines`（自折行渲染）**共用 `hard_wrap`**，
 /// 行数与实际渲染严格一致——这是滚动偏移与粘底的唯一真值。
 pub fn bubble_line_count(
@@ -95,24 +104,23 @@ pub fn bubble_line_count(
   expanded: bool,
   session: CollapseSessionState<'_>,
 ) -> usize {
+  if is_empty_assistant(bubble) {
+    return 0;
+  }
   let width_u16 = width.max(4);
   let width = usize::from(width_u16);
   let mut count = 0usize;
+  // Collapse 折叠面板（Thinking / ToolResult）与 DialogView::bubble_lines
+  // 共用同一份视觉行真值
+  if let Some(panel) = collapse_panel_for_bubble(bubble, expanded, session) {
+    return panel.lines(width_u16).len() + 1;
+  }
   match &bubble.body {
     ChatBubbleBody::User(text) => {
       count += hard_wrap("you › ", width).len();
       count += logical_wrapped_rows(text, width);
     }
-    ChatBubbleBody::Assistant {
-      text,
-      thinking,
-      error,
-    } => {
-      if !thinking.is_empty() {
-        count += hard_wrap("think › ", width).len();
-        // 渲染端对 thinking 也做 ensure_closed_fence（口径一致）
-        count += logical_wrapped_rows(&ensure_closed_fence(thinking).0, width);
-      }
+    ChatBubbleBody::Assistant { text, error } => {
       count += hard_wrap("assistant › ", width).len();
       count += markdown_row_count(text, width);
       if let Some(err) = error {
@@ -120,33 +128,8 @@ pub fn bubble_line_count(
         count += logical_wrapped_rows(err, width);
       }
     }
-    ChatBubbleBody::ToolResult { .. } => {
-      // Collapse 折叠面板与 DialogView::bubble_lines 共用同一份视觉行真值
-      if let Some(panel) = collapse_panel_for_bubble(bubble, expanded, session)
-      {
-        count += panel.lines(width_u16).len();
-      } else {
-        let ChatBubbleBody::ToolResult {
-          tool,
-          text,
-          is_error,
-          running,
-          ..
-        } = &bubble.body
-        else {
-          unreachable!()
-        };
-        // 前缀与渲染端 bubble_lines 一致：✗ 失败 / … 执行中 / ✓ 完成
-        let marker = if *is_error {
-          "✗"
-        } else if *running {
-          "…"
-        } else {
-          "✓"
-        };
-        count += hard_wrap(&format!("tool {marker} {tool} › "), width).len();
-        count += logical_wrapped_rows(text, width);
-      }
+    ChatBubbleBody::Thinking { .. } | ChatBubbleBody::ToolResult { .. } => {
+      unreachable!("collapse panels handled above")
     }
     ChatBubbleBody::Compaction { failed } => {
       // 前缀与文案常量与渲染端 bubble_lines 共用（口径一致）

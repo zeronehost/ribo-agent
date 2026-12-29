@@ -61,9 +61,11 @@ stdin 逐行读 NDJSON 命令，stdout 逐行回 NDJSON 响应与事件。stdin 
 | `parent_id` | string? | `prompt` 的分支父节点 ID |
 | `provider` / `model` | string | `set_model` 参数：目标模型二元组，`provider` 省略时沿用装配默认 provider；未知模型回 `agent.model_not_found`，运行中回 `agent.session_busy` |
 | `request_id` | string | `approve` 的目标请求 ID（来自 `approval_request` 帧），缺失或空白回 `rpc.bad_request` |
-| `action` | string | `approve` 的决策：`approve` / `deny` / `edit` |
+| `action` | string | `approve` 的决策：`approve` / `deny` / `edit` / `answer` |
 | `args` | object | `action=edit` 时的改后完整参数；缺失回 `rpc.bad_request` |
 | `note` | string? | `deny` / `edit` 的人工备注 |
+| `selected` | string? | `action=answer` 时选中的预设选项（来自 `human_question` 帧的 `options`） |
+| `answer` | string? | `action=answer` 时的自定义 / 自由输入回答；与 `selected` 均空回 `rpc.bad_request` |
 
 响应对象：`{"type":"result","id":...,"ok":...,"code":...}`（`ok=true` 时省略 `code`）；`list_sessions` 额外带 `sessions` 数组，`status` 带 `provider` / `model` / `session`。运行期事件先原样流出（附加同一 `id`），再写最终 result。协议错误是 `{"type":"error","code":"rpc.unknown_command"|"rpc.bad_request","id":...}`。
 
@@ -76,6 +78,8 @@ stdin 逐行读 NDJSON 命令，stdout 逐行回 NDJSON 响应与事件。stdin 
 ```
 
 客户端以 `{"type":"approve","id":"<关联ID>","request_id":"...","action":"approve|deny|edit"}` 回传决策，回合在工具链内挂起等待；`request_id` 不存在 / 已决策 / 已超时统一回 `{"ok":false,"code":"approval.not_found"}`，不泄露通道内部状态。等待超时（`[approval].timeout_secs`，默认 120s）fail-closed 拒绝，等待期间 `abort` 以 `provider.cancelled` 收敛。
+
+模型调用 `ask_user` 时同样经审批桥挂起，并推送 `human_question` NDJSON 帧（`question`、`options` 含强制追加的 `custom_option`），客户端以 `{"type":"approve","id":"<关联ID>","request_id":"...","action":"answer","selected":"..."}` 或 `"answer": "<自定义需求>"` 回传回答；回答作为工具结果回灌模型，已有计划且 `planning = true` 时追加重新规划指令。超时或通道不可用时工具降级为自行决策。
 
 同一时刻至多一个 prompt 在跑；运行期收到新 prompt 回 `rpc.busy`，不排队。`abort` 调用会话取消，运行中的 prompt 以 `{"ok":false,"code":"provider.cancelled"}` 收尾，进程继续接受下一命令。当前版本不复用 REPL 的 TUI 渲染，也不做多路复用并发 prompt。
 

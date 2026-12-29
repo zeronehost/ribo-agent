@@ -18,6 +18,24 @@ You are a capable AI agent operating in a terminal workspace. \
 Use the available tools to inspect files and run commands; \
 prefer minimal, verifiable changes and report what you did.";
 
+/// `[session] planning = true` 时注入的规划指引段。
+///
+/// 只表达「按任务复杂度自主决定是否规划」，不强制每轮调用 `plan`；
+/// 作为静态段注入系统提示，保证同一会话内逐字节稳定（不随回合变化）。
+pub const PLANNING_INSTRUCTION: &str = "\
+<planning-guidance>
+根据任务复杂度自行决定是否使用 `plan` 工具进行规划：复杂、多步骤任务先提交目标与有序步骤，并在推进过程中按实际完成情况更新步骤状态；简单请求无需规划，直接完成即可。
+</planning-guidance>";
+
+/// 主会话恒注入的子代理委派指引段（无需配置开关）。
+///
+/// 与 [`PLANNING_INSTRUCTION`] 同口径：只表达「按任务复杂度自主决定是否
+/// 委派」，不强制派生；作为静态段注入，保证同一会话内逐字节稳定。
+pub const SUBAGENT_INSTRUCTION: &str = "\
+<subagent-guidance>
+根据任务复杂度自行决定是否使用 `subagent` 工具委派子代理：边界清晰、自包含、需要较多独立探索或多步骤执行的子任务适合委派，并给出完整背景、目标与产出要求；简单直接或强依赖当前对话上下文的任务直接完成即可，无需委派。子代理看不到当前对话，也不能再派生子代理。
+</subagent-guidance>";
+
 /// 系统提示组装器。
 ///
 /// 段落顺序：模板 → 环境 → 技能清单 → 自定义段 → 会话摘要。
@@ -64,6 +82,20 @@ impl SystemPromptBuilder {
   /// 追加自定义段（按添加顺序拼接）。
   pub fn with_custom_section(mut self, section: impl Into<String>) -> Self {
     self.custom.push(section.into());
+    self
+  }
+
+  /// 按 `[session] planning` 开关注入规划指引段（关闭时不注入）。
+  pub fn with_planning(mut self, enabled: bool) -> Self {
+    if enabled {
+      self.custom.push(PLANNING_INSTRUCTION.to_string());
+    }
+    self
+  }
+
+  /// 注入子代理委派指引段（主会话恒注入，按任务复杂度自主决定是否委派）。
+  pub fn with_subagent_guidance(mut self) -> Self {
+    self.custom.push(SUBAGENT_INSTRUCTION.to_string());
     self
   }
 
@@ -443,5 +475,66 @@ mod tests {
       _ => panic!("expected Text"),
     };
     assert!(text.contains("TPL\n\nC1\n\nC2"));
+  }
+
+  /// planning 开启时注入按任务复杂度使用 plan 的指引；关闭时完全不注入。
+  #[test]
+  fn planning_flag_injects_stable_guidance_section() {
+    let builder = SystemPromptBuilder::new()
+      .with_template("TPL")
+      .with_environment(false)
+      .with_planning(true);
+    let first = builder.build(&[], None);
+    let second = builder.build(&[], None);
+    assert_eq!(first, second, "系统提示逐字节稳定");
+    let text = match &first[0] {
+      Content::Text(t) => &t.content,
+      _ => panic!("expected Text"),
+    };
+    assert!(text.contains("<planning-guidance>"));
+    assert!(text.contains("plan"));
+    assert!(text.contains("复杂"));
+    assert!(text.contains("简单请求无需规划"));
+
+    let without = SystemPromptBuilder::new()
+      .with_template("TPL")
+      .with_environment(false)
+      .with_planning(false)
+      .build(&[], None);
+    let text = match &without[0] {
+      Content::Text(t) => &t.content,
+      _ => panic!("expected Text"),
+    };
+    assert!(!text.contains("<planning-guidance>"));
+    assert!(!text.contains("PLANNING_INSTRUCTION"));
+  }
+
+  /// 子代理委派指引为静态段：逐字节稳定，且只随调用注入。
+  #[test]
+  fn subagent_guidance_is_stable_and_opt_in() {
+    let builder = SystemPromptBuilder::new()
+      .with_template("TPL")
+      .with_environment(false)
+      .with_subagent_guidance();
+    let first = builder.build(&[], None);
+    let second = builder.build(&[], None);
+    assert_eq!(first, second, "系统提示逐字节稳定");
+    let text = match &first[0] {
+      Content::Text(t) => &t.content,
+      _ => panic!("expected Text"),
+    };
+    assert!(text.contains(SUBAGENT_INSTRUCTION));
+    assert!(text.contains("根据任务复杂度"));
+    assert!(text.contains("简单直接或强依赖当前对话上下文"));
+
+    let without = SystemPromptBuilder::new()
+      .with_template("TPL")
+      .with_environment(false)
+      .build(&[], None);
+    let text = match &without[0] {
+      Content::Text(t) => &t.content,
+      _ => panic!("expected Text"),
+    };
+    assert!(!text.contains("<subagent-guidance>"));
   }
 }

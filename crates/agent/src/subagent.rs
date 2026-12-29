@@ -115,9 +115,12 @@ impl SubagentTool {
       schema: ToolSchema {
         name: "subagent".to_string(),
         description: "Delegate a self-contained subtask to a sub-agent. \
-The sub-agent runs an independent session with a restricted toolset and \
-returns its final text answer. Provide a complete task description; the \
-sub-agent cannot see this conversation."
+Decide by task complexity: use this only for independent, well-scoped \
+subtasks that benefit from a separate context and tool loop; simple or \
+context-dependent requests should be handled directly. The sub-agent runs \
+an independent session with a restricted toolset and returns its final text \
+answer. Provide a complete task description; the sub-agent cannot see this \
+conversation."
           .to_string(),
         input_schema: Schema(serde_json::json!({
           "type": "object",
@@ -450,6 +453,16 @@ mod tests {
   /// 构造 task 参数。
   fn task_args(task: &str) -> serde_json::Value {
     serde_json::json!({ "task": task })
+  }
+
+  // 场景：subagent 工具描述向模型表达「按任务复杂度自主决定是否委派」。
+  #[test]
+  fn schema_description_states_complexity_based_delegation() {
+    let (tool, _sessions, _runner, _runtime) =
+      tool_with(MockRunner::ok(Vec::new()));
+    let description = &tool.schema().description;
+    assert!(description.contains("Decide by task complexity"));
+    assert!(description.contains("handled directly"));
   }
 
   // 场景：child_key 三段构造与 norun 序号兜底。

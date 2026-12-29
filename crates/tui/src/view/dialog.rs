@@ -19,7 +19,8 @@ use ratatui_kit::ratatui::widgets::{
 use super::View;
 use crate::collapse::{CollapseSessionState, collapse_panel_for_bubble};
 use crate::render_helpers::{
-  bubble_line_count, ensure_closed_fence, hard_wrap, split_markdown_fences,
+  bubble_line_count, ensure_closed_fence, hard_wrap, is_empty_assistant,
+  split_markdown_fences,
 };
 use crate::state::{AppState, ChatBubbleBody, ScrollbarHover};
 
@@ -258,7 +259,10 @@ impl DialogView {
     expanded: bool,
     session: CollapseSessionState<'_>,
   ) -> Vec<Line<'static>> {
-    // Collapse 折叠面板（首版接 subagent 结果）与 bubble_line_count
+    if is_empty_assistant(bubble) {
+      return Vec::new();
+    }
+    // Collapse 折叠面板（Thinking / ToolResult）与 bubble_line_count
     // 共用同一份视觉行真值
     if let Some(panel) = collapse_panel_for_bubble(bubble, expanded, session) {
       return panel.lines(width);
@@ -270,21 +274,7 @@ impl DialogView {
         push_prefix(&mut lines, "you › ", Color::Cyan, w);
         push_text(&mut lines, text, Style::default(), w);
       }
-      ChatBubbleBody::Assistant {
-        text,
-        thinking,
-        error,
-      } => {
-        if !thinking.is_empty() {
-          push_prefix(&mut lines, "think › ", Color::DarkGray, w);
-          let (rendered, _) = ensure_closed_fence(thinking);
-          push_text(
-            &mut lines,
-            &rendered,
-            Style::default().fg(Color::DarkGray),
-            w,
-          );
-        }
+      ChatBubbleBody::Assistant { text, error } => {
         push_prefix(&mut lines, "assistant › ", Color::Green, w);
         let (rendered, _) = ensure_closed_fence(text);
         push_markdown(&mut lines, &rendered, w);
@@ -293,29 +283,8 @@ impl DialogView {
           push_text(&mut lines, err, Style::default().fg(Color::Red), w);
         }
       }
-      ChatBubbleBody::ToolResult {
-        tool,
-        text,
-        is_error,
-        running,
-        ..
-      } => {
-        let color = if *is_error {
-          Color::Red
-        } else if *running {
-          Color::Cyan
-        } else {
-          Color::Yellow
-        };
-        let marker = if *is_error {
-          "✗"
-        } else if *running {
-          "…"
-        } else {
-          "✓"
-        };
-        push_prefix(&mut lines, &format!("tool {marker} {tool} › "), color, w);
-        push_text(&mut lines, text, Style::default().fg(color), w);
+      ChatBubbleBody::Thinking { .. } | ChatBubbleBody::ToolResult { .. } => {
+        unreachable!("collapse panels handled above")
       }
       // 压缩痕迹——持久系统行，不显示摘要内容 / 截断条数；
       // 失败回退用黄色（降级告警）与成功暗色区分
@@ -479,19 +448,25 @@ mod tests {
       ChatBubbleBody::User("汉".repeat(80)),
       ChatBubbleBody::Assistant {
         text: "前置\n```rust\nfn main() {}\n```\n后置".into(),
-        thinking: String::new(),
         error: None,
       },
       // 未闭合栅栏：ensure_closed_fence 补一行
       ChatBubbleBody::Assistant {
         text: "```rust\nfn main() {".into(),
-        thinking: String::new(),
         error: None,
       },
       ChatBubbleBody::Assistant {
         text: "answer".into(),
-        thinking: "thinking...".into(),
         error: Some("boom".into()),
+      },
+      // 推理折叠面板（运行中 / 已完成，含未闭合栅栏）
+      ChatBubbleBody::Thinking {
+        text: "thinking...\n```rust\nlet x = 1;".into(),
+        running: true,
+      },
+      ChatBubbleBody::Thinking {
+        text: "汉".repeat(80),
+        running: false,
       },
       ChatBubbleBody::ToolResult {
         call_id: Some("c1".into()),
@@ -500,6 +475,7 @@ mod tests {
         is_error: false,
         running: false,
         subagent: None,
+        lines_summary: None,
       },
       // 执行中的工具气泡
       ChatBubbleBody::ToolResult {
@@ -509,26 +485,47 @@ mod tests {
         is_error: false,
         running: true,
         subagent: None,
+        lines_summary: None,
+      },
+      // 带状态的计划步骤列表
+      ChatBubbleBody::ToolResult {
+        call_id: Some("c3".into()),
+        tool: "plan".into(),
+        text: "## 目标\n\n整理目录\n\n## 步骤\n\n1. [done] 列出文件\n2. [in_progress] 归类移动\n3. [error] 校验结果\n4. [pending] 汇总报告\n".into(),
+        is_error: false,
+        running: false,
+        subagent: None,
+        lines_summary: None,
+      },
+      // 空白正文且无错误：完全不占行
+      ChatBubbleBody::Assistant {
+        text: "\n ".into(),
+        error: None,
       },
     ];
     for (i, body) in cases.into_iter().enumerate() {
       let bubble = ChatBubble { id: i as u64, body };
       // 渲染行数 = bubble_lines（自折行后的视觉行）+ 分隔空行；
-      // 与 bubble_line_count 共用 hard_wrap，必须严格相等
-      let rendered = DialogView::bubble_lines(
-        &bubble,
-        W,
-        false,
-        CollapseSessionState::default(),
-      )
-      .len()
-        + 1;
-      let estimated =
-        bubble_line_count(&bubble, W, false, CollapseSessionState::default());
-      assert_eq!(
-        estimated, rendered,
-        "case {i}: line count mismatch: estimated={estimated} rendered={rendered}"
-      );
+      // 与 bubble_line_count 共用 hard_wrap，折叠/展开两态必须严格相等
+      for expanded in [false, true] {
+        let rows = DialogView::bubble_lines(
+          &bubble,
+          W,
+          expanded,
+          CollapseSessionState::default(),
+        );
+        let rendered = if rows.is_empty() { 0 } else { rows.len() + 1 };
+        let estimated = bubble_line_count(
+          &bubble,
+          W,
+          expanded,
+          CollapseSessionState::default(),
+        );
+        assert_eq!(
+          estimated, rendered,
+          "case {i} expanded={expanded}: line count mismatch: estimated={estimated} rendered={rendered}"
+        );
+      }
     }
   }
 

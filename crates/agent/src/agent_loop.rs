@@ -42,6 +42,8 @@ use crate::{
     session_busy, tool_exec_error,
   },
   events::AgentEvent,
+  human::append_replan_instruction_to_results,
+  planning::plan_markdown_text,
   reflection::{
     ReflectionOutcome, latest_plan_goal, reflect_phase, should_reflect,
   },
@@ -712,8 +714,28 @@ async fn run_loop(
         return Err(repeated_truncation(consecutive_truncated_turns));
       }
       enter_and_emit(&mut tracker, TurnPhase::ExecutingTools, turns, emitter);
-      let batch =
+      let mut batch =
         execute_tool_batch(deps, &calls, truncated, config, emitter).await;
+      // 人类参与回答后，若当前上下文已有计划且规划开关开启，则在同一
+      // ToolResult 末尾追加重新规划指令——模型下一轮据此调用 plan 提交
+      // 修订后的完整步骤与状态；随转录持久化，回合内重建上下文不丢失。
+      let has_plan = config.planning
+        && (context
+          .messages
+          .iter()
+          .any(|message| plan_markdown_text(message).is_some())
+          || batch.messages.iter().any(|result| {
+            !result.is_error
+              && result.tool_name == crate::planning::PLAN_TOOL_NAME
+              && result.content.iter().any(|block| match block {
+                Content::Text(text) => {
+                  text.content.contains(crate::planning::PLAN_MARKER_GOAL)
+                    && text.content.contains(crate::planning::PLAN_MARKER_STEPS)
+                }
+                _ => false,
+              })
+          }));
+      append_replan_instruction_to_results(&mut batch.messages, has_plan);
 
       // 工具维度只记调用数与成败（不记 token——无法可靠归因）。
       for result in &batch.messages {
@@ -3868,8 +3890,8 @@ mod tests {
       "## 目标\n\n整理目录\n\n## 步骤\n\n1. 列出文件\n2. 归类移动\n"
     );
     assert!(plans[1].contains("## 目标\n\n整理目录\n\n## 步骤\n\n"));
-    assert!(plans[1].contains("1. api_key=[REDACTED] 换路径\n"));
-    assert!(plans[1].contains("2. token=[REDACTED] 重试\n"));
+    assert!(plans[1].contains("1. [pending] api_key=[REDACTED] 换路径\n"));
+    assert!(plans[1].contains("2. [pending] token=[REDACTED] 重试\n"));
     assert!(!plans[1].contains("sk-abcdefghijklmnopqrstuvwxyz"));
     assert!(!plans[1].contains("secret5678"));
     let found = diagnoses(&report.new_messages);
@@ -3907,6 +3929,99 @@ mod tests {
       .count();
     assert_eq!(plans, 1);
     assert!(diagnoses(&report.new_messages).is_empty());
+  }
+
+  // 场景：人类参与回答后，已有计划且 planning 开 → 结果末尾追加重规划指令；
+  // planning 关时不追加。
+  #[tokio::test]
+  async fn human_answer_appends_replan_instruction_only_when_planned() {
+    use crate::human::{ASK_USER_TOOL_NAME, REPLAN_INSTRUCTION};
+
+    let ask_tool = |call_id: &str| {
+      complete_step(
+        StopReason::ToolUse,
+        assistant_with_tool_calls(vec![tool_call(
+          call_id,
+          ASK_USER_TOOL_NAME,
+          serde_json::json!({"question": "选哪个方案？", "options": ["A", "B"]}),
+        )]),
+      )
+    };
+    let run = test_run_tuned(
+      vec![
+        ask_tool("c1"),
+        complete_step(StopReason::Stop, text_assistant("done")),
+      ],
+      |session| {
+        MockTools::new(ToolBehavior::Ok)
+          .with_session(session)
+          .with_mode(ASK_USER_TOOL_NAME, ToolExecutionMode::Sequential)
+          .with_call_behavior("c1", ToolBehavior::Answer("方案 B"))
+      },
+      |config| config.with_planning(true),
+    );
+    run
+      .session
+      .append_messages(&[Message::Assistant(text_assistant(
+        "## 目标\n\n整理目录\n\n## 步骤\n\n1. [pending] 列出文件\n",
+      ))]);
+    let report = drive(&run, input()).await.expect("回合完成");
+    let answer = report
+      .new_messages
+      .iter()
+      .find_map(|message| match message {
+        Message::ToolResult(result)
+          if result.tool_name == ASK_USER_TOOL_NAME =>
+        {
+          Some(result.clone())
+        }
+        _ => None,
+      })
+      .expect("ask_user 工具结果");
+    let joined: String = answer
+      .content
+      .iter()
+      .filter_map(|block| match block {
+        Content::Text(text) => Some(text.content.as_str()),
+        _ => None,
+      })
+      .collect();
+    assert!(joined.contains("方案 B"));
+    assert!(joined.contains(REPLAN_INSTRUCTION));
+
+    // planning 关闭时不追加
+    let no_planning = test_run_tuned(
+      vec![
+        ask_tool("c2"),
+        complete_step(StopReason::Stop, text_assistant("done")),
+      ],
+      |session| {
+        MockTools::new(ToolBehavior::Ok)
+          .with_session(session)
+          .with_mode(ASK_USER_TOOL_NAME, ToolExecutionMode::Sequential)
+          .with_call_behavior("c2", ToolBehavior::Answer("方案 A"))
+      },
+      |config| config.with_planning(false),
+    );
+    no_planning
+      .session
+      .append_messages(&[Message::Assistant(text_assistant(
+        "## 目标\n\n整理目录\n\n## 步骤\n\n1. [pending] 列出文件\n",
+      ))]);
+    let report = drive(&no_planning, input()).await.expect("回合完成");
+    let answer = report
+      .new_messages
+      .iter()
+      .find_map(|message| match message {
+        Message::ToolResult(result)
+          if result.tool_name == ASK_USER_TOOL_NAME =>
+        {
+          Some(result.clone())
+        }
+        _ => None,
+      })
+      .expect("ask_user 工具结果");
+    assert_eq!(answer.content.len(), 1);
   }
 
   // 场景：C 工具失败经验记录、脱敏、成功按工具名清除与同批次顺序。

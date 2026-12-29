@@ -68,7 +68,7 @@ pub struct ApprovalGrantBody {
 /// 审批决策请求体（`POST /v1/sessions/{key}/approvals/{request_id}`）。
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct ApprovalBody {
-  /// 决策动作：`approve` / `deny` / `edit`。
+  /// 决策动作：`approve` / `deny` / `edit` / `answer`（人类参与回答）。
   pub action: Option<String>,
   /// 人工备注：deny 并入拒绝理由回灌模型；edit 随参数一并传递。
   pub note: Option<String>,
@@ -76,4 +76,8 @@ pub struct ApprovalBody {
   pub args: Option<serde_json::Value>,
   /// `action = approve` 时的即席授权指令（缺省 = 仅本次批准不落盘）。
   pub grant: Option<ApprovalGrantBody>,
+  /// `action = answer` 时选中的预设选项（自定义 / 自由输入留空）。
+  pub selected: Option<String>,
+  /// `action = answer` 时的回答正文（自定义 / 自由输入必填）。
+  pub answer: Option<String>,
 }

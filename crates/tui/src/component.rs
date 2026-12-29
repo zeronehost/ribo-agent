@@ -4,15 +4,18 @@
 //! `use_event_handler` 接收键鼠与尺寸事件，用 `use_future` 驱动后台事件泵；
 //! `AppCanvas` 把既有 `RootLayout` 的帧绘制接入 `ComponentDrawer`，并在对话区
 //! 内区挂载 `DialogScrollbar`（框架的 `use_scrollbar` 负责悬停与拖拽）。
+//! `ApprovalModal` 基于框架的 `Modal` 基础弹层绘制审批弹框并独占审批期输入。
 //! 业务状态与交互逻辑仍集中在 [`crate::app::App`]，由此与测试共用真值。
 
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use ratatui_kit::ratatui::{
-  layout::Rect,
+  layout::{Constraint, Rect},
   style::{Color, Modifier, Style},
   symbols::scrollbar::Set,
+  text::Line,
+  widgets::Paragraph,
 };
 use ratatui_kit::{layout_style::LayoutStyle, prelude::*};
 use tokio::sync::{Mutex, broadcast, mpsc};
@@ -211,6 +214,117 @@ impl Component for DialogScrollbar {
   }
 }
 
+/// 审批弹框组件属性。
+#[derive(Default, ratatui_kit::Props)]
+pub struct ApprovalModalProps {
+  pub runtime: Option<AppRuntime>,
+}
+
+/// 审批弹框：基于 ratatui-kit `Modal` 基础弹层的模态遮罩 + 居中卡片。
+///
+/// - `open` = 有挂起审批且非改参编辑态；弹窗几何、预折行与滚动窗口由
+///   [`crate::view::approval_card_layout`] 统一提供，与审批键/滚轮偏移同口径。
+/// - `use_input_layer(open, true)` 与 `Modal(layer: Some(layer))` 配对建立独占输入层，
+///   截断背景层（含对话滚动条）；审批事件经 `input_tx` 交事件泵串行处理，
+///   保持 `App` 内既有的决策、滚动、超时 fail-closed 语义不变。
+/// - 遮罩变暗、区域清除、居中定位与绘制区改写全部由 `Modal` 负责。
+#[component]
+pub fn ApprovalModal(
+  props: &ApprovalModalProps,
+  mut hooks: Hooks,
+) -> impl Into<AnyElement<'static>> {
+  let runtime = props.runtime.clone().expect("runtime required");
+  // 尺寸取上一帧真实组件区域，启动瞬间为 0 时退回终端尺寸；均不可用才用兜底值。
+  // hook 调用顺序必须稳定，不能条件调用。
+  let prev = hooks.use_previous_size();
+  let (tw, th) = hooks.use_terminal_size();
+  let (term_w, term_h) = if prev.width > 0 && prev.height > 0 {
+    (prev.width, prev.height)
+  } else if tw > 0 && th > 0 {
+    (tw, th)
+  } else {
+    (80, 24)
+  };
+
+  let (open, card, title, border_color) = runtime
+    .app
+    .try_lock()
+    .ok()
+    .map(|app| {
+      let open =
+        app.state.pending_approval.is_some() && !app.state.approval_editing;
+      let mut title = "待审批";
+      let mut border_color = Color::Yellow;
+      let card = open.then(|| {
+        let req = app
+          .state
+          .pending_approval
+          .as_ref()
+          .expect("checked by open");
+        if req.question.is_some() {
+          title = "人工参与";
+          border_color = Color::Cyan;
+        }
+        crate::view::interaction_card_layout(
+          req,
+          term_w,
+          term_h,
+          app.state.overlay_scroll,
+          app.state.question_editing,
+          &crate::view::input::editor_text(&app.state),
+        )
+      });
+      (open, card, title, border_color)
+    })
+    .unwrap_or((false, None, "待审批", Color::Yellow));
+
+  let layer = hooks.use_input_layer(open, true);
+  let handler_runtime = runtime.clone();
+  hooks.use_event_handler(
+    EventScope::Layer(layer),
+    EventPriority::High,
+    move |event| {
+      let Some(input) = to_app_input(event) else {
+        return EventResult::Ignored;
+      };
+      // 退出等待期的第二次 Ctrl-C：事件泵已转入 exit_flow，不再读 input_rx，
+      // 须与背景层同口径直走强退通知通道。
+      if matches!(&input, AppInput::Key(k) if keybindings::is_ctrl_c(k))
+        && handler_runtime
+          .app
+          .try_lock()
+          .is_ok_and(|app| app.state.exiting)
+      {
+        let _ = handler_runtime.ctrl_c_tx.send(());
+        return EventResult::Consumed;
+      }
+      // 鼠标移动不改变审批状态；root 层已被截断，放行不会漏给背景，
+      // 也避免每格移动触发无谓重绘。
+      if matches!(input, AppInput::MouseMove(_, _)) {
+        return EventResult::Ignored;
+      }
+      let _ = handler_runtime.input_tx.send(input);
+      EventResult::Consumed
+    },
+  );
+
+  let (popup_width, popup_height, visible) =
+    card.unwrap_or((0, 0, String::new()));
+  element!(Modal(
+    open: open,
+    layer: Some(layer),
+    width: Constraint::Length(popup_width),
+    height: Constraint::Length(popup_height),
+  ) {
+    Border(
+      border_style: Some(Style::default().fg(border_color)),
+      top_title: Line::styled(title, Style::default().fg(border_color)),
+    ) {
+      widget(Paragraph::new(visible))
+    }
+  })
+}
+
 /// 应用根组件：托管事件循环、状态唤醒与退出收尾。
 #[component]
 pub fn RiboApp(
@@ -229,11 +343,12 @@ pub fn RiboApp(
   let mut exit_code = hooks.use_state(|| None::<i32>);
   let mut exit = hooks.use_exit();
 
-  // 键鼠与尺寸事件：滚动条轨道与 Moved 悬停交给框架 use_scrollbar，
+  // 键鼠与尺寸事件：注册在 root 层（EventScope::Current），使审批 Modal
+  // 的独占层能截断背景输入；滚动条轨道与 Moved 悬停交给框架 use_scrollbar，
   // 其余事件投入通道由事件泵串行处理（保留 async 命令语义）。
   let handler_runtime = runtime.clone();
   hooks.use_event_handler(
-    EventScope::Global,
+    EventScope::Current,
     EventPriority::High,
     move |event| {
       let Some(input) = to_app_input(event) else {
@@ -420,5 +535,9 @@ pub fn RiboApp(
     exit();
   }
 
-  element!(AppCanvas(runtime: Some(runtime.clone())))
+  // 审批弹框画在 AppCanvas 之上（后画者在上），Modal 自带遮罩与独占输入层
+  element!(Fragment {
+    AppCanvas(runtime: Some(runtime.clone()))
+    ApprovalModal(runtime: Some(runtime.clone()))
+  })
 }

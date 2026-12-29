@@ -40,11 +40,14 @@ pub struct AppState {
   /// 通用浮层（含审批卡片）的垂直滚动偏移（视觉行数）；
   /// 新浮层 / 新审批请求到达时归零，渲染时按实际折行行数 clamp。
   pub overlay_scroll: u16,
-  /// 当前展示的待审批请求（`None` = 无挂起；非空时审批浮层接管按键）。
+  /// 当前展示的待审批请求（`None` = 无挂起；非空时审批 Modal 接管按键）。
   pub pending_approval: Option<Box<ra_tools::approval::ApprovalRequest>>,
   /// 审批改参编辑态：浮层收起、编辑器可输入 `/approve-edit <json>`；
   /// Esc 收起编辑回浮层，决策送达或回合结束即复位。
   pub approval_editing: bool,
+  /// 人类参与提问的自定义/自由输入态：Modal 保持打开，编辑器内容显示在
+  /// 弹框内；选项模式下 Esc 退回选项，决策送达或回合结束即复位。
+  pub question_editing: bool,
   /// 回合在途状态。
   pub turn: TurnState,
   /// 当前进行中阶段（`None` 表示空闲）。
@@ -88,6 +91,9 @@ pub struct AppState {
   pub live_subagent_listeners: HashSet<String>,
   /// 父工具已结束、待异步只读校准并自动折叠的实时子会话 key。
   pub pending_finalize_subagents: HashSet<String>,
+  /// `tool_call_id → 行数种子`：`ToolExecutionStart` 保存到对应工具结果到达，
+  /// 避免把工具参数中的文件内容长期留在状态树里。
+  pub pending_tool_lines: HashMap<String, ToolLinesSeed>,
   /// 对话区粘底滚动状态机（含行数缓存）。
   pub scroll: ChatScrollState,
   /// Ctrl-C 超时（进入「再按一次即强退」子状态的等待时长）。
@@ -135,6 +141,7 @@ impl AppState {
       overlay_scroll: 0,
       pending_approval: None,
       approval_editing: false,
+      question_editing: false,
       turn: TurnState::Idle,
       turn_phase: None,
       turn_progress: TurnProgress::default(),
@@ -155,6 +162,7 @@ impl AppState {
       pending_subagent_starts: HashMap::new(),
       live_subagent_listeners: HashSet::new(),
       pending_finalize_subagents: HashSet::new(),
+      pending_tool_lines: HashMap::new(),
       scroll: ChatScrollState::default(),
       ctrl_c_timeout: Duration::from_secs(2),
       exiting: false,
@@ -190,10 +198,12 @@ impl AppState {
 }
 #[derive(Default)]
 pub struct ChatState {
-  /// 气泡队列（prompt / assistant 流式 / tool_result）。
+  /// 气泡队列（prompt / thinking 折叠 / assistant 流式 / tool_result）。
   pub messages: Vec<ChatBubble>,
   /// 当前正在流式渲染的助手气泡 id（`MessageUpdate` 直写此气泡）。
   pub streaming_id: Option<u64>,
+  /// 当前正在流式推理的气泡 id（Thinking 首次出现时建立，完成即复位）。
+  pub streaming_thinking_id: Option<u64>,
   /// 气泡 id 发生器（单调递增，作行数缓存键）。
   next_id: u64,
   /// 待失效气泡 id 暂存（`invalidate_cache` 写入，缓存刷新前消费）。
@@ -209,11 +219,41 @@ impl ChatState {
     id
   }
 
+  /// 在指定气泡之前插入新气泡并返回其 id（thinking 气泡须排在 assistant 正文之前）。
+  pub fn insert_before(&mut self, before_id: u64, body: ChatBubbleBody) -> u64 {
+    let id = self.next_id;
+    self.next_id += 1;
+    let pos = self
+      .messages
+      .iter()
+      .position(|b| b.id == before_id)
+      .unwrap_or(self.messages.len());
+    self.messages.insert(pos, ChatBubble { id, body });
+    id
+  }
+
+  /// 按 id 移除气泡（空白推理占位兜底）；同步复位指向它的流式指针。
+  pub fn remove(&mut self, id: u64) -> bool {
+    let Some(pos) = self.messages.iter().position(|b| b.id == id) else {
+      return false;
+    };
+    self.messages.remove(pos);
+    self.invalidate_cache(id);
+    if self.streaming_id == Some(id) {
+      self.streaming_id = None;
+    }
+    if self.streaming_thinking_id == Some(id) {
+      self.streaming_thinking_id = None;
+    }
+    true
+  }
+
   /// 清空气泡队列（切换会话时重建历史用）；保留 `next_id` 递增
   /// 以免与行数缓存的旧条目 id 冲突。
   pub fn clear(&mut self) {
     self.messages.clear();
     self.streaming_id = None;
+    self.streaming_thinking_id = None;
     self.invalidated.clear();
   }
 
@@ -251,16 +291,21 @@ pub struct ChatBubble {
   pub body: ChatBubbleBody,
 }
 
-/// 气泡内容四型（用户 / 助手流式 / 工具结果 / 系统操作痕迹）。
+/// 气泡内容五型（用户 / 推理折叠面板 / 助手流式 / 工具结果 / 系统操作痕迹）。
 pub enum ChatBubbleBody {
   /// 用户消息。
   User(String),
-  /// 助手消息（流式直写 text/thinking；终态填 error）。
+  /// 助手推理过程（独立气泡，接入 Collapse 折叠面板）。
+  Thinking {
+    /// 推理文本（Thinking 块聚合，暗色展示）。
+    text: String,
+    /// 是否仍在推理中（开始即展开，完成即自动折叠）。
+    running: bool,
+  },
+  /// 助手消息（流式直写 text；终态填 error）。
   Assistant {
     /// 可见文本（Text 块聚合）。
     text: String,
-    /// 推理文本（Thinking 块聚合，暗色展示）。
-    thinking: String,
     /// 终端错误原因（`error_message`）。
     error: Option<String>,
   },
@@ -278,6 +323,9 @@ pub enum ChatBubbleBody {
     running: bool,
     /// 子代理折叠元数据：仅 `subagent` 工具结果填充；`None` 为普通工具结果。
     subagent: Option<SubagentMeta>,
+    /// 文件读写工具的行数摘要（如「读取 120 行（共 450 行，第 1-120 行）」）。
+    /// 仅保存计数文案，不保存文件内容；用于折叠面板展开态脱敏展示。
+    lines_summary: Option<String>,
   },
   /// 上下文压缩痕迹：对话流中的持久提示，不显示摘要内容与条数。
   /// `failed == true` 表示摘要失败、本轮已回退滑窗。
@@ -285,6 +333,15 @@ pub enum ChatBubbleBody {
     /// 是否失败回退。
     failed: bool,
   },
+}
+
+/// 文件读写工具调用参数中提取的行数种子（只保存计数，不保存文件内容）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToolLinesSeed {
+  /// `write`：写入行数。
+  Write(usize),
+  /// `edit`：单次替换的变更行数。
+  Edit(usize),
 }
 
 /// 子代理工具结果的折叠元数据。

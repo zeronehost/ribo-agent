@@ -31,6 +31,7 @@ mod input_dispatch;
 mod kit;
 mod lifecycle;
 mod mouse;
+mod plan;
 mod render_helpers;
 mod session_history;
 mod state;

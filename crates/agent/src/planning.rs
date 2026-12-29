@@ -1,9 +1,12 @@
 //! 按需规划工具与反思阶段的共用预算判定。
 //!
 //! `plan` 工具由模型按任务自行决定是否调用，不设回合前强制规划阶段；
-//! 调用参数按固定 schema 校验，渲染为目标与步骤的 Markdown 后作为工具
-//! 结果回灌，后续轮次自然可见。历史转录中的纯文本计划仍被进度注入与
-//! 反思路径识别，保证既有会话平滑过渡。
+//! 调用参数按固定 schema 校验，步骤支持带状态的 JSON 对象数组
+//! （`pending` / `in_progress` / `done` / `error`），并兼容旧字符串数组；
+//! 渲染为目标与带状态标记的 Markdown 列表后作为工具结果回灌，后续轮次
+//! 自然可见。模型再次调用 `plan` 提交最新状态即可动态调整计划，每次调用
+//! 在转录与 TUI 中各保留一份独立快照。历史转录中的纯文本计划仍被进度注入
+//! 与反思路径识别，保证既有会话平滑过渡。
 
 use ra_core::{
   error::RiboResult,
@@ -14,6 +17,7 @@ use ra_tools::{
   traits::AgentTool,
   types::{ToolExecutionResult, ToolOutput},
 };
+use serde::{Deserialize, Serialize};
 
 use crate::types::{LoopConfig, LoopDeps};
 
@@ -25,6 +29,66 @@ pub const PLAN_MARKER_GOAL: &str = "## 目标\n\n";
 /// 计划 Markdown 的步骤段标记。
 pub const PLAN_MARKER_STEPS: &str = "## 步骤\n\n";
 
+/// 计划步骤状态（JSON 枚举、渲染标记与 TUI 配色共用）。
+#[derive(
+  Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanStepStatus {
+  /// 未开始（默认颜色）。
+  #[default]
+  Pending,
+  /// 进行中（蓝色）。
+  InProgress,
+  /// 已完成（绿色）。
+  Done,
+  /// 错误（红色）。
+  Error,
+}
+
+impl PlanStepStatus {
+  /// JSON 与 Markdown 标记文本。
+  pub const fn as_str(self) -> &'static str {
+    match self {
+      Self::Pending => "pending",
+      Self::InProgress => "in_progress",
+      Self::Done => "done",
+      Self::Error => "error",
+    }
+  }
+
+  /// 从标记文本解析状态；未知值返回 `None`。
+  pub fn parse(text: &str) -> Option<Self> {
+    match text {
+      "pending" => Some(Self::Pending),
+      "in_progress" => Some(Self::InProgress),
+      "done" => Some(Self::Done),
+      "error" => Some(Self::Error),
+      _ => None,
+    }
+  }
+}
+
+/// 单条计划步骤：标题与状态；`status` 缺省为 `pending`。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanStep {
+  /// 步骤描述（≤ 200 字符）。
+  pub title: String,
+  /// 执行状态（缺省 `pending`）。
+  #[serde(default)]
+  pub status: PlanStepStatus,
+}
+
+impl PlanStep {
+  /// 构造一条计划步骤。
+  pub fn new(title: impl Into<String>, status: PlanStepStatus) -> Self {
+    Self {
+      title: title.into(),
+      status,
+    }
+  }
+}
+
 /// 结构化增强路径的预算预留阈值（token）：任一受限 token 维度剩余额度
 /// 低于该值时跳过反思（不限额维度不参与判定）。
 ///
@@ -32,7 +96,12 @@ pub const PLAN_MARKER_STEPS: &str = "## 步骤\n\n";
 /// 不保证后续循环能完成——预算不足时循环轮首检查仍会熔断。
 pub(crate) const PLAN_BUDGET_RESERVE_TOKENS: i64 = 1000;
 
-/// `plan` 工具的入参 schema。字段固定：goal 一句目标，steps 有序步骤文本；
+/// 单条步骤标题的字符上限（与 schema `maxLength` 对齐）。
+const MAX_STEP_TITLE_CHARS: usize = 200;
+
+/// `plan` 工具的入参 schema：goal 一句目标，steps 为有序步骤对象数组，
+/// 每项 `{"title": "...", "status": "pending|in_progress|done|error"}`
+/// （`status` 可选、缺省 `pending`）；兼容旧字符串数组。
 /// `maxLength` 是低成本防呆，防止超长计划文本挤占上下文。
 /// 刻意不绑工具名——计划只描述目标与步骤，工具选择留在工具循环。
 pub(crate) const PLAN_SCHEMA: &str = r#"{
@@ -41,7 +110,23 @@ pub(crate) const PLAN_SCHEMA: &str = r#"{
     "goal": { "type": "string", "maxLength": 200 },
     "steps": {
       "type": "array",
-      "items": { "type": "string", "maxLength": 200 },
+      "items": {
+        "oneOf": [
+          { "type": "string", "maxLength": 200 },
+          {
+            "type": "object",
+            "properties": {
+              "title": { "type": "string", "minLength": 1, "maxLength": 200 },
+              "status": {
+                "type": "string",
+                "enum": ["pending", "in_progress", "done", "error"]
+              }
+            },
+            "required": ["title"],
+            "additionalProperties": false
+          }
+        ]
+      },
       "minItems": 1
     }
   },
@@ -116,10 +201,12 @@ impl PlanTool {
     Self {
       schema: ToolSchema {
         name: PLAN_TOOL_NAME.to_string(),
-        description: "Record a structured plan for a multi-step task. \
-Call this only when the task benefits from an explicit goal and ordered \
-steps; simple requests do not need a plan. The rendered plan stays in the \
-conversation as your working plan."
+        description: "Record or update a structured plan for a multi-step \
+task. Call this only when the task benefits from an explicit goal and \
+ordered steps; simple requests do not need a plan. Each step is an object \
+with title and status (pending / in_progress / done / error); call this tool \
+again as the task progresses to submit the full step list with updated \
+statuses. Every call is kept as its own plan snapshot in the conversation."
           .to_string(),
         input_schema: Schema(
           serde_json::from_str(PLAN_SCHEMA)
@@ -155,27 +242,13 @@ impl AgentTool for PlanTool {
   ) -> RiboResult<ToolExecutionResult> {
     // schema 已由 ToolManager 校验；此处再解析一次作为防御，避免直接调用失效。
     let goal = args.get("goal").and_then(serde_json::Value::as_str);
-    let steps = args
-      .get("steps")
-      .and_then(serde_json::Value::as_array)
-      .and_then(|items| {
-        items
-          .iter()
-          .map(|item| item.as_str().map(str::to_string))
-          .collect::<Option<Vec<_>>>()
-      });
+    let steps = args.get("steps").and_then(parse_plan_steps);
     let (Some(goal), Some(steps)) = (goal, steps) else {
       return Err(ra_tools::error::invalid_arguments(
         PLAN_TOOL_NAME,
-        "goal and non-empty string steps are required",
+        "goal and non-empty steps (string or {title, status}) are required",
       ));
     };
-    if steps.is_empty() {
-      return Err(ra_tools::error::invalid_arguments(
-        PLAN_TOOL_NAME,
-        "steps must contain at least one item",
-      ));
-    }
 
     tracing::info!(
       session_key = ?ctx.session_key(),
@@ -224,14 +297,48 @@ pub fn plan_markdown_text(message: &Message) -> Option<String> {
     .then_some(joined)
 }
 
-/// 按计划的既定格式渲染目标与编号步骤列表（进度注入与反思判定依赖该标记）。
-pub(crate) fn render_plan_steps(goal: &str, steps: &[String]) -> String {
+/// 解析 `steps` 参数：既接受带状态的 JSON 对象数组，也兼容旧字符串数组。
+///
+/// 字符串与对象中的空白标题、空数组、未知状态均视为非法入参。
+pub fn parse_plan_steps(value: &serde_json::Value) -> Option<Vec<PlanStep>> {
+  let items = value.as_array()?;
+  if items.is_empty() {
+    return None;
+  }
+  items
+    .iter()
+    .map(|item| {
+      let (title, status) = if let Some(title) = item.as_str() {
+        (title, PlanStepStatus::Pending)
+      } else {
+        let title = item.get("title")?.as_str()?;
+        let status = match item.get("status") {
+          None => PlanStepStatus::Pending,
+          Some(value) => PlanStepStatus::parse(value.as_str()?)?,
+        };
+        (title, status)
+      };
+      let title = title.trim();
+      (!title.is_empty() && title.chars().count() <= MAX_STEP_TITLE_CHARS)
+        .then(|| PlanStep::new(title, status))
+    })
+    .collect()
+}
+
+/// 按计划的既定格式渲染目标与带状态标记的编号步骤列表
+/// （进度注入与反思判定依赖该标记）。
+pub(crate) fn render_plan_steps(goal: &str, steps: &[PlanStep]) -> String {
   let mut out = String::from(PLAN_MARKER_GOAL);
   out.push_str(goal);
   out.push_str("\n\n");
   out.push_str(PLAN_MARKER_STEPS);
   for (index, step) in steps.iter().enumerate() {
-    out.push_str(&format!("{}. {step}\n", index + 1));
+    out.push_str(&format!(
+      "{}. [{}] {}\n",
+      index + 1,
+      step.status.as_str(),
+      step.title
+    ));
   }
   out
 }
@@ -283,13 +390,47 @@ mod tests {
     };
     assert_eq!(
       text.content,
-      "## 目标\n\n整理目录\n\n## 步骤\n\n1. 列出文件\n2. 归类移动\n"
+      "## 目标\n\n整理目录\n\n## 步骤\n\n1. [pending] 列出文件\n2. [pending] 归类移动\n"
     );
     assert!(result.details.is_none());
   }
 
-  // 场景：工具声明的 schema 约束 goal 与 steps。
-  // 预期：必填字段、非空步骤、附加字段禁止均在 schema 中锁定。
+  // 场景：模型提交带状态的 JSON 对象步骤，随后更新状态。
+  // 预期：每步渲染对应状态标记，旧字符串数组兼容为 pending。
+  #[tokio::test]
+  async fn plan_tool_renders_statused_steps() {
+    let tool = PlanTool::new();
+    let result = tool
+      .execute(
+        "call_1",
+        serde_json::json!({
+          "goal": "整理目录",
+          "steps": [
+            {"title": "列出文件", "status": "done"},
+            {"title": "归类移动", "status": "in_progress"},
+            {"title": "校验结果", "status": "error"},
+            {"title": "汇总报告"}
+          ]
+        }),
+        &ToolContext::detached(),
+      )
+      .await
+      .expect("合法对象步骤应成功");
+    let ToolOutput::Text(text) = &result.content[0] else {
+      panic!("计划输出应为文本块");
+    };
+    assert_eq!(
+      text.content,
+      "## 目标\n\n整理目录\n\n## 步骤\n\n\
+       1. [done] 列出文件\n\
+       2. [in_progress] 归类移动\n\
+       3. [error] 校验结果\n\
+       4. [pending] 汇总报告\n"
+    );
+  }
+
+  // 场景：工具声明的 schema 约束 goal 与对象/字符串步骤。
+  // 预期：必填字段、非空步骤、状态枚举、附加字段禁止均在 schema 中锁定。
   #[test]
   fn plan_tool_schema_binds_goal_and_steps() {
     let schema = PlanTool::new().schema;
@@ -299,7 +440,57 @@ mod tests {
     assert_eq!(value["additionalProperties"], serde_json::json!(false));
     assert_eq!(value["properties"]["goal"]["maxLength"], 200);
     assert_eq!(value["properties"]["steps"]["minItems"], 1);
-    assert_eq!(value["properties"]["steps"]["items"]["maxLength"], 200);
+    let variants = value["properties"]["steps"]["items"]["oneOf"]
+      .as_array()
+      .expect("步骤 schema 应包含对象与字符串两支");
+    assert_eq!(variants.len(), 2);
+    assert_eq!(variants[0]["type"], "string");
+    assert_eq!(variants[0]["maxLength"], 200);
+    assert_eq!(variants[1]["required"], serde_json::json!(["title"]));
+    assert_eq!(
+      variants[1]["additionalProperties"],
+      serde_json::json!(false)
+    );
+    assert_eq!(
+      variants[1]["properties"]["status"]["enum"],
+      serde_json::json!(["pending", "in_progress", "done", "error"])
+    );
+  }
+
+  // 场景：ToolManager 用 schema 编译器校验 plan 入参。
+  // 预期：对象与字符串步骤均通过；未知状态、空标题与多余字段被拒绝。
+  #[test]
+  fn plan_tool_schema_validator_accepts_both_step_forms() {
+    let schema = PlanTool::new().schema;
+    let validator = ra_tools::schema::compile_validator(&schema.input_schema)
+      .expect("plan schema 应可编译");
+    let check = |args: serde_json::Value| {
+      ra_tools::schema::validate_arguments(PLAN_TOOL_NAME, &validator, &args)
+        .is_ok()
+    };
+    assert!(check(serde_json::json!({
+      "goal": "整理目录",
+      "steps": [
+        {"title": "列出文件", "status": "done"},
+        {"title": "归类移动"}
+      ]
+    })));
+    assert!(check(serde_json::json!({
+      "goal": "整理目录",
+      "steps": ["列出文件"]
+    })));
+    assert!(!check(serde_json::json!({
+      "goal": "整理目录",
+      "steps": [{"title": "列出文件", "status": "unknown"}]
+    })));
+    assert!(!check(serde_json::json!({
+      "goal": "整理目录",
+      "steps": [{"title": ""}]
+    })));
+    assert!(!check(serde_json::json!({
+      "goal": "整理目录",
+      "steps": [{"title": "a", "extra": 1}]
+    })));
   }
 
   // 场景：绕过 ToolManager 直接传非法入参。
@@ -313,6 +504,9 @@ mod tests {
       serde_json::json!({"goal": "整理目录", "steps": []}),
       serde_json::json!({"goal": "整理目录", "steps": [1]}),
       serde_json::json!({"steps": ["列出文件"]}),
+      serde_json::json!({"goal": "整理目录", "steps": [{"title": "  "}]}),
+      serde_json::json!({"goal": "整理目录", "steps": [{"title": "a", "status": "unknown"}]}),
+      serde_json::json!({"goal": "整理目录", "steps": [{"status": "done"}]}),
     ] {
       let err = tool
         .execute("call_1", args, &ctx)

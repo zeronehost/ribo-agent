@@ -1,5 +1,8 @@
 //! 视图层：`View` trait（即时模式、无状态渲染）与五区根布局。
 //!
+//! 审批弹框已改由组件树的 `Modal` 基础弹层绘制（见 `crate::component::ApprovalModal`），
+//! 本模块仅提供其卡片正文与几何/滚动窗口口径。
+//!
 
 pub mod dialog;
 pub mod help_overlay;
@@ -24,7 +27,7 @@ pub trait View {
 }
 
 /// 根布局：左侧状态面板 + 右侧「对话 / loading / 输入」三区
-///（工具调用已内联到对话气泡流；帮助浮层在绘制后按全屏叠加）。
+///（工具调用已内联到对话气泡流；帮助浮层按全屏叠加，审批弹框由组件树 Modal 绘制）。
 ///
 /// 窄终端（< 60 列）自动隐藏侧栏，退化为纯纵向布局——状态信息仍可
 /// 由 `/status` 浮层查看。
@@ -163,24 +166,109 @@ impl RootLayout {
     if let Some(text) = &state.overlay_text {
       render_text_overlay(frame, area, "提示", text, state.overlay_scroll);
     }
-    // 审批浮层最顶层（模态）：挂起未决策且非改参编辑态时显示
-    if let Some(req) = &state.pending_approval
-      && !state.approval_editing
-    {
-      render_text_overlay(
-        frame,
-        area,
-        "待审批",
-        &approval_card(req),
-        state.overlay_scroll,
-      );
-    }
+    // 审批弹框由组件树的 `Modal` 基础弹层在最顶层绘制（见 `crate::component`）
   }
 }
 
 /// 审批卡片正文（委托纯函数 [`crate::event_reducer::approval_card`]）。
 fn approval_card(req: &ra_tools::approval::ApprovalRequest) -> String {
   crate::event_reducer::approval_card(req)
+}
+
+/// 人类参与提问卡片正文：问题 + 选项（强制含自定义项）或自由输入提示。
+///
+/// `question_editing` 为真时在卡片内展示当前编辑文本与光标，保证整个
+/// 提问与自定义输入都在同一个 Modal 中完成。
+pub(crate) fn question_card(
+  question: &ra_tools::approval::HumanQuestion,
+  question_editing: bool,
+  editor_text: &str,
+) -> String {
+  let mut text = format!("❓ 需要你的决定\n问题：{}\n", question.question);
+  let options = question.display_options();
+  if !options.is_empty() {
+    text.push_str("\n候选选项：\n");
+    for (index, option) in options.iter().enumerate() {
+      text.push_str(&format!("  {}. {option}\n", index + 1));
+    }
+    let count = options.len();
+    let keys = if count > 9 {
+      "[1-9] / [0] 选择（0 = 第 10 项）"
+    } else {
+      "[1-9] 选择"
+    };
+    if question_editing {
+      text.push_str(&format!(
+        "\n自定义输入：{editor_text}▌\n\n[Enter] 提交  [Esc] 返回选项"
+      ));
+    } else {
+      text.push_str(&format!(
+        "\n{keys}  [c] 自定义输入\n（↑↓ / PgUp / PgDn 滚动；挂起期间回合等待）"
+      ));
+    }
+  } else {
+    text.push_str(&format!(
+      "\n请输入你的回答：\n{editor_text}▌\n\n[Enter] 提交回答（挂起期间回合等待）"
+    ));
+  }
+  text
+}
+
+/// 交互弹窗卡片正文：风险审批与人类参与提问共用入口。
+pub(crate) fn interaction_card(
+  req: &ra_tools::approval::ApprovalRequest,
+  question_editing: bool,
+  editor_text: &str,
+) -> String {
+  match &req.question {
+    Some(question) => question_card(question, question_editing, editor_text),
+    None => approval_card(req),
+  }
+}
+
+/// 交互弹窗几何与可见正文窗口，供 `Modal` 基础弹层与测试共用。
+///
+/// 弹窗宽度封顶 72 列，高度 = 预折行内容行数 + 上下边框并封顶终端高度；
+/// 按 `scroll` 取可视窗口，与 `App::on_key` / `on_mouse_scroll` 的偏移口径一致。
+pub(crate) fn interaction_card_layout(
+  req: &ra_tools::approval::ApprovalRequest,
+  terminal_width: u16,
+  terminal_height: u16,
+  scroll: u16,
+  question_editing: bool,
+  editor_text: &str,
+) -> (u16, u16, String) {
+  card_layout(
+    &interaction_card(req, question_editing, editor_text),
+    terminal_width,
+    terminal_height,
+    scroll,
+  )
+}
+
+fn card_layout(
+  card: &str,
+  terminal_width: u16,
+  terminal_height: u16,
+  scroll: u16,
+) -> (u16, u16, String) {
+  let popup_width = terminal_width.min(72);
+  let inner_width = usize::from(popup_width.saturating_sub(2).max(1));
+  let rows = crate::render_helpers::wrapped_text_rows(card, inner_width);
+  let max_inner = usize::from(terminal_height.saturating_sub(2));
+  let height =
+    (rows.len().min(max_inner) + 2).min(usize::from(terminal_height));
+  let inner_height = height.saturating_sub(2);
+  let max_scroll = rows.len().saturating_sub(inner_height);
+  let offset = usize::from(scroll).min(max_scroll);
+  let visible = rows
+    .iter()
+    .skip(offset)
+    .take(inner_height)
+    .cloned()
+    .collect::<Vec<_>>()
+    .join("\n");
+  (popup_width, height as u16, visible)
 }
 
 impl Default for RootLayout {
@@ -234,4 +322,87 @@ pub fn render_text_overlay(
   frame.render_widget(Clear, popup_area);
   frame
     .render_widget(Paragraph::new(visible.join("\n")).block(block), popup_area);
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  fn sample_request(args_display: &str) -> ra_tools::approval::ApprovalRequest {
+    ra_tools::approval::ApprovalRequest {
+      request_id: "req-geom".into(),
+      session_key: "default".into(),
+      run_id: None,
+      tool: "fs.write".into(),
+      call_id: "c1".into(),
+      args_display: args_display.into(),
+      suggested_edit: None,
+      reason: "需要人工确认".into(),
+      question: None,
+    }
+  }
+
+  fn layout(
+    req: &ra_tools::approval::ApprovalRequest,
+    w: u16,
+    h: u16,
+    scroll: u16,
+  ) -> (u16, u16, String) {
+    interaction_card_layout(req, w, h, scroll, false, "")
+  }
+
+  #[test]
+  fn approval_card_layout_clamps_width_height_and_scroll() {
+    let long = (1..=40)
+      .map(|i| format!("PARAM-LINE-{i:02}"))
+      .collect::<Vec<_>>()
+      .join("\n");
+    let req = sample_request(&long);
+
+    let (width, height, visible) = layout(&req, 100, 12, 0);
+    assert_eq!(width, 72, "弹窗宽度封顶 72");
+    assert_eq!(height, 12, "弹窗高度封顶终端高度");
+    assert!(visible.contains("req-geom"), "首屏应含卡片头部");
+    assert!(!visible.contains("PARAM-LINE-39"), "尾部应在首屏之外");
+    assert!(visible.lines().count() <= usize::from(height - 2));
+
+    // 越界滚动 clamp 到底部，尾部可见
+    let (_, _, tail) = layout(&req, 100, 12, u16::MAX);
+    assert!(tail.contains("PARAM-LINE-39"));
+
+    // 窄屏按终端宽度收缩，高度封顶终端高度
+    let (narrow_w, narrow_h, _) = layout(&req, 10, 6, 0);
+    assert_eq!(narrow_w, 10);
+    assert_eq!(narrow_h, 6);
+  }
+
+  #[test]
+  fn question_card_always_shows_custom_entry_and_editing_text() {
+    let q = ra_tools::approval::HumanQuestion {
+      question: "选哪种实现？".into(),
+      options: vec!["方案 A".into(), "自定义".into(), "方案 B".into()],
+    };
+    let card = question_card(&q, false, "");
+    assert!(card.contains("问题：选哪种实现？"));
+    assert!(card.contains("1. 方案 A"));
+    assert!(card.contains("2. 方案 B"));
+    assert!(
+      card.contains(&format!("3. {}", ra_tools::approval::CUSTOM_OPTION))
+    );
+    assert!(!card.contains("自定义\n"), "模型自带自定义项应去重");
+
+    let editing = question_card(&q, true, "保留旧接口");
+    assert!(editing.contains("自定义输入：保留旧接口▌"));
+    assert!(editing.contains("[Enter] 提交"));
+
+    let free = question_card(
+      &ra_tools::approval::HumanQuestion {
+        question: "偏好？".into(),
+        options: vec![],
+      },
+      true,
+      "",
+    );
+    assert!(free.contains("请输入你的回答：\n▌"));
+  }
 }

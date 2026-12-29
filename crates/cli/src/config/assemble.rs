@@ -83,6 +83,19 @@ workspace. The task description contains everything you need; you cannot \
 see the parent conversation. Use the available tools to complete the task, \
 then reply with a concise final answer.";
 
+/// 按 `[session] planning` 装配系统提示组装器：开启时静态注入
+/// 「按任务复杂度使用 plan 规划」指引段，关闭时不注入。
+fn cli_system_prompt_builder(
+  outcome: &LoadOutcome,
+  instructions: ra_harness::instructions::Instructions,
+) -> SystemPromptBuilder {
+  SystemPromptBuilder::new()
+    .with_template(DEFAULT_CLI_TEMPLATE)
+    .with_instructions(instructions)
+    .with_planning(outcome.session.planning)
+    .with_subagent_guidance()
+}
+
 /// 用 [`Harness`] 实现 [`SubagentRunner`](ra_agent::subagent::SubagentRunner)：
 /// 跑一个子回合并落盘（`prompt_messages_with_attribution`，parent_id 固定
 /// `None`——子会话是独立会话，不挂父消息树）。
@@ -2155,9 +2168,7 @@ fn assemble_impl(
     ));
   }
   let mut context = HarnessContext::new(
-    SystemPromptBuilder::new()
-      .with_template(DEFAULT_CLI_TEMPLATE)
-      .with_instructions(instructions),
+    cli_system_prompt_builder(outcome, instructions),
     Some(compactor.clone()),
     skills,
     ctx_cfg,
@@ -2571,6 +2582,13 @@ fn assemble_impl(
       as Arc<dyn ra_tools::traits::AgentTool>)?;
     tracing::info!("plan tool registered");
   }
+
+  // 人类参与工具：模型不确定决策时弹框提问或给出选项（含强制自定义项）。
+  // 注册在子代理白名单快照之后，仅主会话可用；非交互形态无通道时降级为
+  // 「自行决策」文本，不影响 print / json 行为。
+  manager.register(Arc::new(ra_agent::human::AskUserTool::new())
+    as Arc<dyn ra_tools::traits::AgentTool>)?;
+  tracing::info!("ask_user tool registered");
 
   // 高危工具兜底留痕：观察事件源，无钩子注册也留痕。
   // 高危名单 = fs.write / fs.edit，与钩子审计通道互为补充，不共用过滤。
@@ -3023,6 +3041,49 @@ tool_notes = true
       "推理开关本身不应产生降级告警：{:?}",
       session.warnings
     );
+  }
+
+  // 场景：[session] planning 开/关两种配置。
+  // 预期：仅开启时注入「按任务复杂度使用 plan 规划」指引；子代理委派指引
+  // 恒注入、与 planning 开关无关；关闭时系统提示不含规划指引段。
+  #[test]
+  fn planning_flag_controls_system_prompt_guidance() {
+    use ra_core::message::Content;
+    use ra_harness::{PLANNING_INSTRUCTION, instructions::Instructions};
+
+    let load = |toml: &str| {
+      let dir = tempfile::tempdir().expect("temp");
+      let path = dir.path().join("ribo.toml");
+      std::fs::write(&path, toml).expect("write");
+      LoadOutcome::load(Some(&path), None)
+    };
+    let prompt_text = |outcome: &LoadOutcome| {
+      let built = cli_system_prompt_builder(
+        outcome,
+        Instructions {
+          content: String::new(),
+          sources: Vec::new(),
+        },
+      )
+      .build(&[], None);
+      match &built[0] {
+        Content::Text(t) => t.content.clone(),
+        _ => panic!("expected text content"),
+      }
+    };
+
+    let on = load("[session]\nplanning = true\n");
+    assert!(on.session.planning);
+    let on_text = prompt_text(&on);
+    assert!(on_text.contains(PLANNING_INSTRUCTION));
+    assert!(on_text.contains(ra_harness::SUBAGENT_INSTRUCTION));
+    assert!(on_text.contains("根据任务复杂度"));
+
+    let off = load("[session]\nplanning = false\n");
+    assert!(!off.session.planning);
+    let off_text = prompt_text(&off);
+    assert!(!off_text.contains("<planning-guidance>"));
+    assert!(off_text.contains(ra_harness::SUBAGENT_INSTRUCTION));
   }
 }
 

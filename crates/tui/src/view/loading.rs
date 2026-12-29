@@ -56,7 +56,7 @@ impl View for LoadingView {
             .add_modifier(Modifier::BOLD),
         ),
         Span::styled(
-          format!("{phase}{progress}（Ctrl-C 取消）"),
+          format!("{phase}{progress}"),
           Style::default().fg(Color::DarkGray),
         ),
       ])

@@ -663,6 +663,7 @@ impl ToolManager {
         args_display: crate::approval::args_display(&current),
         suggested_edit: suggested_edit.clone(),
         reason: policy_note.clone().unwrap_or_default(),
+        question: None,
       };
       self.emit_audit(
         call,
@@ -761,6 +762,21 @@ impl ToolManager {
             &current,
           );
           return Ok(current);
+        }
+        // 风险审批路径不应收到人类提问回执；按 fail-closed 拒绝处理。
+        Some(crate::approval::ApprovalOutcome::Answer(_)) => {
+          let reason =
+            "unexpected answer outcome for tool approval; denied (fail-closed)"
+              .to_string();
+          self.emit_audit(
+            call,
+            HookPhase::Before,
+            "approval_deny",
+            Some(reason.clone()),
+            started.elapsed().as_millis(),
+            &current,
+          );
+          return Err(denied(name, reason));
         }
         // 通道故障：fail-closed 拒绝，不重试不放行
         None => {
