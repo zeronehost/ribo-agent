@@ -71,7 +71,9 @@ pub use self::session_store::{
 pub use self::skills::{
   Skill, SkillDiagnostic, SkillDiagnosticCode, SkillRoot, SkillsLoader,
 };
-pub use self::system_prompt::{SystemPromptBuilder, escape_xml};
+pub use self::system_prompt::{
+  PLANNING_INSTRUCTION, SUBAGENT_INSTRUCTION, SystemPromptBuilder, escape_xml,
+};
 
 /// `JsonlSessionStore` 的逐轮落盘适配：
 /// 实现 [`RunPersister`]，把循环在轮次边界传入的累计产出写入会话
@@ -944,6 +946,29 @@ impl Harness {
   /// 读取会话完整转录（冷启动会触发一次回放，但不产生磁盘写入）。
   pub async fn session_messages(&self, key: &str) -> RiboResult<Vec<Message>> {
     Ok(self.provider.get_or_create(key).await?.snapshot())
+  }
+
+  /// 只读读取会话转录：内存命中直接取快照，未命中仅回放磁盘。
+  ///
+  /// 与 [`Self::session_messages`] 的差别是不走 `get_or_create`：
+  /// 不物化内存会话、不调用 `store.ensure_meta` 写出空会话文件。
+  /// 供 TUI 内联展示子代理轨迹等只读浏览场景使用。
+  pub async fn read_session_messages(
+    &self,
+    key: &str,
+  ) -> RiboResult<Vec<Message>> {
+    match self.provider.get(key).await {
+      Some(session) => Ok(session.snapshot()),
+      None => {
+        if !self.store.exists(key).await {
+          return Err(context_build_error(
+            key,
+            "subagent session transcript not found",
+          ));
+        }
+        Ok(self.store.load(key).await?.messages)
+      }
+    }
   }
 
   /// 会话用量快照（`/usage` 展示入口）。

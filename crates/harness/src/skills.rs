@@ -52,7 +52,9 @@ impl SkillRoot {
 pub enum SkillDiagnosticCode {
   /// 元信息读取失败（目录缺 SKILL.md / 文件类型不可判定）。
   FileInfoFailed,
-  /// 扫描根 `read_dir` 失败（权限 / 不存在）。
+  /// 扫描根不存在（`NotFound`，尚未创建技能目录）。
+  RootMissing,
+  /// 扫描根 `read_dir` 失败（权限 / 路径不是目录）。
   ListFailed,
   /// 文件读取失败（不存在 / 非 UTF-8 / 权限）。
   ReadFailed,
@@ -65,7 +67,7 @@ pub enum SkillDiagnosticCode {
 /// 单条技能诊断（加载期产的告警，不中断整体加载）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SkillDiagnostic {
-  /// 相关路径；扫描根级失败时为 `None`。
+  /// 相关路径；扫描根级失败时为扫描根路径。
   pub location: Option<PathBuf>,
   /// 诊断码。
   pub code: SkillDiagnosticCode,
@@ -144,9 +146,14 @@ impl SkillsLoader {
           }
         }
         Err(err) => {
+          let code = if err.kind() == std::io::ErrorKind::NotFound {
+            SkillDiagnosticCode::RootMissing
+          } else {
+            SkillDiagnosticCode::ListFailed
+          };
           diagnostics.push(SkillDiagnostic {
             location: Some(root.path.clone()),
-            code: SkillDiagnosticCode::ListFailed,
+            code,
             message: format!("read_dir failed: {err}"),
           });
         }
@@ -544,10 +551,10 @@ mod tests {
     assert_eq!(skills[0].content, "Body");
   }
 
-  /// 补充：扫描根不存在 → ListFailed 诊断；其余技能仍加载（多个根）。
+  /// 补充：扫描根不存在 → RootMissing 诊断；其余技能仍加载（多个根）。
   #[test]
-  fn missing_root_yields_list_failed_and_continues() {
-    let good_root = td("missing_root_yields_list_failed");
+  fn missing_root_yields_root_missing_and_continues() {
+    let good_root = td("missing_root_yields_root_missing");
     let bad_root = good_root.join("does-not-exist");
     std::fs::write(good_root.join("ok.md"), "---\nname: ok\n---\nBody")
       .unwrap();
@@ -556,6 +563,22 @@ mod tests {
     let (skills, diagnostics) = loader.load();
 
     assert_eq!(skills.len(), 1);
+    assert_eq!(diagnostics.len(), 1);
+    assert_eq!(diagnostics[0].code, SkillDiagnosticCode::RootMissing);
+  }
+
+  /// 场景：扫描根是普通文件而非目录（非 NotFound 读取失败）。
+  ///
+  /// 预期：产出 ListFailed 而非 RootMissing，且加载继续。
+  #[test]
+  fn non_directory_root_yields_list_failed() {
+    let root = td("non_directory_root");
+    let file_root = root.join("not-a-dir");
+    std::fs::write(&file_root, "plain file").unwrap();
+
+    let (skills, diagnostics) = SkillsLoader::new(vec![file_root]).load();
+
+    assert!(skills.is_empty());
     assert_eq!(diagnostics.len(), 1);
     assert_eq!(diagnostics[0].code, SkillDiagnosticCode::ListFailed);
   }

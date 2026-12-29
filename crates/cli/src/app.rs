@@ -129,7 +129,9 @@ impl<S: LineSource + Send + 'static> Repl<S> {
           Some(line) => match parse_line(&line) {
             // 挂起审批期间普通 prompt 转 steering（人工干预入口）
             Ok(Command::Chat(text)) if !text.is_empty() => {
-              if self.pending_approval().is_some() {
+              if self.pending_question().is_some() {
+                self.handle_question_reply(&text);
+              } else if self.pending_approval().is_some() {
                 self.handle_steer(&text).await;
               } else {
                 self.handle_chat(text).await;
@@ -274,11 +276,63 @@ impl<S: LineSource + Send + 'static> Repl<S> {
     }
   }
 
+  /// 当前挂起的人类参与提问（普通审批返回 `None`）。
+  fn pending_question(&self) -> Option<&ra_tools::approval::HumanQuestion> {
+    match &self.turn {
+      TurnState::Running {
+        pending_approval: Some(req),
+        ..
+      } => req.question.as_ref(),
+      _ => None,
+    }
+  }
+
+  /// 挂起人类参与提问期间的输入：序号选择预设项，其余文本作为自定义需求。
+  fn handle_question_reply(&mut self, line: &str) {
+    let options = self
+      .pending_question()
+      .map(ra_tools::approval::HumanQuestion::display_options)
+      .unwrap_or_default();
+    match parse_question_reply(line, &options) {
+      QuestionReply::Empty => println!("回答不能为空，请重新输入。"),
+      QuestionReply::ChooseCustom => {
+        println!("已选择自定义项，请输入你的具体需求：")
+      }
+      QuestionReply::Answer(outcome) => self.send_approval_decision(outcome),
+    }
+  }
+
   /// 收到审批请求：展示卡片并进入挂起态（输入分流生效）。
   fn handle_approval_request(
     &mut self,
     req: ra_tools::approval::ApprovalRequest,
   ) {
+    if let Some(question) = &req.question {
+      println!();
+      println!("❓ 需要你的决定（request_id: {}）", req.request_id);
+      println!("   问题：{}", question.question);
+      let options = question.display_options();
+      if !options.is_empty() {
+        println!("   选项：");
+        for (index, option) in options.iter().enumerate() {
+          println!("     {}. {option}", index + 1);
+        }
+        println!(
+          "   输入序号选择，或直接输入你的需求（自定义）；/stop 取消回合"
+        );
+      } else {
+        println!("   请直接输入回答；/stop 取消回合");
+      }
+      let TurnState::Running {
+        pending_approval, ..
+      } = &mut self.turn
+      else {
+        println!("   （回合已结束，该请求将被丢弃）");
+        return;
+      };
+      *pending_approval = Some(Box::new(req));
+      return;
+    }
     println!();
     println!("⛔ 待审批 {}（request_id: {}）", req.tool, req.request_id);
     if !req.reason.is_empty() {
@@ -579,7 +633,7 @@ impl<S: LineSource + Send + 'static> Repl<S> {
 
   /// `/status`：状态摘要（会话键 / 模式 / 在途回合 / 上下文三态）。
   ///
-  /// 上下文三态（总量 / 已压缩 / 当前）读自最近一次
+  /// 上下文三态（压缩前消息估算 / 已压缩占比 / 当前请求估算）读自最近一次
   /// 上下文装配写入会话的统计；未装配过显示 ctx: —。
   async fn print_status(&mut self) {
     let in_flight = matches!(self.turn, TurnState::Running { .. });
@@ -598,7 +652,8 @@ impl<S: LineSource + Send + 'static> Repl<S> {
       self.current_key,
       self.session.warnings.len()
     );
-    // 三态：总量 token；已压缩占总量百分比；当前 token + 占窗口百分比
+    // 三态：压缩前可见消息估算 token（不含 system prompt）；已压缩占其百分比；
+    // 当前请求估算 token（system prompt + 压缩后消息）+ 占窗口百分比
     match self
       .session
       .harness
@@ -621,7 +676,7 @@ impl<S: LineSource + Send + 'static> Repl<S> {
           String::new()
         };
         println!(
-          "ctx: total={} tokens | compressed={:.0}% | current={}{}",
+          "ctx: messages={} tokens | compressed={:.0}% | current={}{}",
           stats.total_tokens,
           compressed_pct,
           stats.current_tokens,
@@ -850,5 +905,85 @@ impl LineSource for StdinLineSource {
   async fn next_line(&mut self) -> Option<String> {
     // IO 错误（stdin 关闭等）按 EOF 处理：交互进程不因管道断裂 panic
     self.lines.next_line().await.ok().flatten()
+  }
+}
+
+/// 人类参与提问的输入解析结果。
+enum QuestionReply {
+  /// 空输入，保持挂起。
+  Empty,
+  /// 选中自定义项，等待用户具体需求。
+  ChooseCustom,
+  /// 已生成回答回执。
+  Answer(ra_tools::approval::ApprovalOutcome),
+}
+
+/// 将 REPL 输入行解析为回答回执：
+/// 数字序号命中预设选项即选中；命中自定义项提示继续输入；
+/// 其余非空文本一律作为自定义需求回灌模型。
+fn parse_question_reply(line: &str, options: &[String]) -> QuestionReply {
+  use ra_tools::approval::{ApprovalOutcome, HumanAnswer, HumanQuestion};
+
+  let trimmed = line.trim();
+  if trimmed.is_empty() {
+    return QuestionReply::Empty;
+  }
+  let is_index = !options.is_empty()
+    && trimmed.len() <= 2
+    && trimmed.chars().all(|ch| ch.is_ascii_digit());
+  if is_index {
+    let index = trimmed.parse::<usize>().unwrap_or(0);
+    if let Some(option) = options.get(index.saturating_sub(1)) {
+      if HumanQuestion::is_custom_option(option) {
+        return QuestionReply::ChooseCustom;
+      }
+      return QuestionReply::Answer(ApprovalOutcome::Answer(
+        HumanAnswer::chosen(option.clone()),
+      ));
+    }
+  }
+  QuestionReply::Answer(ApprovalOutcome::Answer(HumanAnswer::custom(trimmed)))
+}
+
+#[cfg(test)]
+mod tests {
+  use ra_tools::approval::{ApprovalOutcome, CUSTOM_OPTION, HumanAnswer};
+
+  use super::*;
+
+  // 场景：序号选择预设项、选中自定义项、直接输入自定义需求。
+  #[test]
+  fn parse_question_reply_covers_choice_and_custom() {
+    let options = vec!["方案 A".into(), "方案 B".into(), CUSTOM_OPTION.into()];
+    assert!(matches!(
+      parse_question_reply("2", &options),
+      QuestionReply::Answer(ApprovalOutcome::Answer(HumanAnswer {
+        selected: Some(option),
+        ..
+      })) if option == "方案 B"
+    ));
+    assert!(matches!(
+      parse_question_reply("3", &options),
+      QuestionReply::ChooseCustom
+    ));
+    assert!(matches!(
+      parse_question_reply("保留旧接口", &options),
+      QuestionReply::Answer(ApprovalOutcome::Answer(HumanAnswer {
+        selected: None,
+        text,
+      })) if text == "保留旧接口"
+    ));
+    assert!(matches!(
+      parse_question_reply("   ", &options),
+      QuestionReply::Empty
+    ));
+    // 自由输入模式（无选项）：任意文本直接作为回答
+    assert!(matches!(
+      parse_question_reply("偏好简洁", &[]),
+      QuestionReply::Answer(ApprovalOutcome::Answer(HumanAnswer {
+        selected: None,
+        text,
+      })) if text == "偏好简洁"
+    ));
   }
 }

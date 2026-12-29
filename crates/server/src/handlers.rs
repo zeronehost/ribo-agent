@@ -131,7 +131,24 @@ fn approval_outcome(
       }),
       None => Err("edit decision requires args"),
     },
-    _ => Err("action must be approve, deny or edit"),
+    "answer" => {
+      let selected = body.selected.filter(|s| !s.trim().is_empty());
+      let text = body
+        .answer
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| selected.clone());
+      match text {
+        Some(text) => {
+          Ok(ApprovalOutcome::Answer(ra_tools::approval::HumanAnswer {
+            selected,
+            text,
+          }))
+        }
+        None => Err("answer decision requires answer or selected"),
+      }
+    }
+    _ => Err("action must be approve, deny, edit or answer"),
   }
 }
 
@@ -968,4 +985,43 @@ pub(crate) async fn post_steer(
     "http steer injection attempted"
   );
   Json(serde_json::json!({ "injected": injected })).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+  use ra_tools::approval::{ApprovalOutcome, HumanAnswer};
+
+  use super::*;
+
+  // 场景：answer 决策支持选中预设项与自定义文本；缺文本拒绝。
+  #[test]
+  fn approval_outcome_parses_answer_action() {
+    let chosen: ApprovalBody = serde_json::from_value(serde_json::json!({
+      "action": "answer",
+      "selected": "方案 B"
+    }))
+    .expect("body");
+    assert!(matches!(
+      approval_outcome(chosen).expect("valid"),
+      ApprovalOutcome::Answer(HumanAnswer { selected, text })
+        if selected.as_deref() == Some("方案 B") && text == "方案 B"
+    ));
+
+    let custom: ApprovalBody = serde_json::from_value(serde_json::json!({
+      "action": "answer",
+      "answer": "保留旧接口"
+    }))
+    .expect("body");
+    assert!(matches!(
+      approval_outcome(custom).expect("valid"),
+      ApprovalOutcome::Answer(HumanAnswer { selected: None, text })
+        if text == "保留旧接口"
+    ));
+
+    let empty: ApprovalBody = serde_json::from_value(serde_json::json!({
+      "action": "answer"
+    }))
+    .expect("body");
+    assert!(approval_outcome(empty).is_err());
+  }
 }

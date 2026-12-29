@@ -29,11 +29,13 @@ pub struct RetryPolicy {
 impl Default for RetryPolicy {
   fn default() -> Self {
     Self {
-      initial_backoff: Duration::from_millis(500),
+      initial_backoff: Duration::from_millis(
+        ra_core::defaults::RETRY_INITIAL_BACKOFF_MS,
+      ),
       max_backoff: Duration::from_secs(30),
       multiplier: 2.,
-      max_retries: 3,
-      jitter_ratio: 0.25,
+      max_retries: ra_core::defaults::RETRY_MAX_RETRIES,
+      jitter_ratio: ra_core::defaults::RETRY_JITTER_RATIO,
     }
   }
 }

@@ -15,13 +15,14 @@ path = "src/main.rs"
 
 [dependencies]
 ra-core = { workspace = true }
+ra-config = { workspace = true }
 ra-agent = { workspace = true }
 ra-cli = { workspace = true }
 ra-tools = { workspace = true }
 anyhow = { workspace = true }
 clap = { workspace = true }
 crossterm = { workspace = true }
-ratatui = { workspace = true }
+ratatui-kit = { workspace = true }
 ratatui-textarea = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }
@@ -31,5 +32,7 @@ unicode-width = { workspace = true }
 
 [dev-dependencies]
 ra-harness = { workspace = true }
+ra-provider = { workspace = true }
+ratatui-kit = { workspace = true, features = ["test-util"] }
 tempfile = { workspace = true }
 portable-pty = { workspace = true }

@@ -1,45 +1,42 @@
-//! TUI 主循环：`tokio::select!` 三源批处理 + AppState 事件映射 +
-//! Ctrl-C 生命周期。
+//! TUI 应用门面（仅测试）与审批流 select 辅助。
 //!
-//! `AppState`（含 `RefCell<TextArea>`，非 `Sync`）由本任务独占持有；
-//! 键盘 task 只投喂 `AppInput`，不触碰状态树。
+//! 生产入口在 `kit.rs`（ratatui-kit 运行时）；业务逻辑抽到
+//! `event_reducer` / `command_dispatch` / `approval` / `session_history` /
+//! `input_dispatch` 纯模块，由本门面单测直测。`AppState` 含
+//! `Mutex<TextArea>`，满足 `Send + Sync + Unpin + 'static`，可挂入响应式
+//! `State<AppState>`。
 
-use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use tokio::sync::mpsc;
+
+#[cfg(test)]
+use crossterm::event::KeyEvent;
+#[cfg(test)]
 use ra_agent::events::AgentEvent;
-use ra_agent::turn_state::TurnProgress;
-use ra_cli::commands::{Command, parse_line};
+#[cfg(test)]
 use ra_cli::config::assemble::CliSession;
-use ra_tools::approval::{ApprovalOutcome, GrantSpec, GrantSpecKind};
-use tokio::sync::{broadcast, mpsc};
-use tokio::task::JoinHandle;
 
-use crate::input::keybindings::{self, Action};
-use crate::input::{AppInput, keyboard};
-use crate::lifecycle;
+#[cfg(test)]
+use tokio::sync::broadcast;
+
+#[cfg(test)]
+use self::live_subagent::SubagentStreamItem;
+#[cfg(test)]
+use crate::approval;
+#[cfg(test)]
+use crate::event_reducer;
+#[cfg(test)]
+use crate::input::AppInput;
+#[cfg(test)]
 use crate::render_helpers;
-use crate::state::{AppState, ChatBubbleBody, TurnState};
-use crate::turn as turn_ctl;
+#[cfg(test)]
+use crate::session_history;
+#[cfg(test)]
+use crate::state::{AppState, TurnState};
+#[cfg(test)]
 use crate::view::RootLayout;
-use crate::view::input as input_view;
-
-type StdTerminal =
-  ratatui::Terminal<ratatui::backend::CrosstermBackend<std::io::Stdout>>;
-
-/// 装配警告浮层文本：非空返回带计数的逐条列表，空返回 `None`。
-fn warnings_overlay_text(warnings: &[String]) -> Option<String> {
-  if warnings.is_empty() {
-    return None;
-  }
-  let mut text =
-    format!("装配警告 {} 条（不影响运行，Esc 关闭）：\n", warnings.len());
-  for warning in warnings {
-    text.push_str(&format!("  - {warning}\n"));
-  }
-  Some(text)
-}
 
 /// 审批请求流的 select 辅助：未装配通道（`None`）时永不触发。
-async fn approval_request(
+pub(crate) async fn approval_request(
   rx: &mut Option<mpsc::UnboundedReceiver<ra_tools::approval::ApprovalRequest>>,
 ) -> Option<ra_tools::approval::ApprovalRequest> {
   match rx {
@@ -48,14 +45,479 @@ async fn approval_request(
   }
 }
 
-/// TUI 应用：状态树 + 会话门面 + 输入通道 + 视图根布局。
+/// 子代理会话轨迹实时状态与只读加载（测试门面与 kit 运行时共用）。
+pub(crate) mod live_subagent {
+  // 子代理会话轨迹的实时状态、只读加载与事件流转发。
+
+  use ra_agent::events::AgentEvent;
+  use ra_core::error::RiboResult;
+  use ra_core::message::Message;
+  use tokio::sync::{broadcast, mpsc};
+
+  use crate::input::AppInput;
+  use crate::render_helpers;
+  use crate::state::{AppState, ChatBubbleBody, TranscriptLoadState};
+  use crate::transcript::{
+    MAX_TRANSCRIPT_BYTES, format_subagent_transcript,
+    format_transcript_message, truncate_transcript_lines,
+  };
+
+  /// 父会话宿主通知中「子会话 key 已确定」的帧类型名。
+  pub const SUBAGENT_STARTED_NOTIFICATION: &str = "subagent_session_started";
+
+  /// 子会话事件流项：`key` 为完整子会话键。
+  #[derive(Debug)]
+  pub struct SubagentStreamItem {
+    /// 完整子会话键。
+    pub key: String,
+    /// 子会话事件或广播滞后信号。
+    pub event: SubagentStreamEvent,
+  }
+
+  /// 子会话事件或广播滞后信号（滞后时回落到只读转录全量重同步）。
+  #[derive(Debug)]
+  pub enum SubagentStreamEvent {
+    /// 子会话的 `AgentEvent`。
+    Agent(Box<AgentEvent>),
+    /// 广播滞后信号。
+    Lagged,
+  }
+
+  /// 为子会话启动单订阅转发 task：只投递该子 key 的事件流给事件泵汇总。
+  pub fn spawn_subagent_stream_listener(
+    session: &ra_cli::config::assemble::CliSession,
+    key: String,
+    tx: mpsc::UnboundedSender<SubagentStreamItem>,
+  ) {
+    let mut rx = session.harness.subscribe_session(&key);
+    tokio::spawn(async move {
+      loop {
+        match rx.recv().await {
+          Ok(event) => {
+            let terminal = event.is_terminal();
+            let ok = tx
+              .send(SubagentStreamItem {
+                key: key.clone(),
+                event: SubagentStreamEvent::Agent(Box::new(event)),
+              })
+              .is_ok();
+            if !ok || terminal {
+              break;
+            }
+          }
+          Err(broadcast::error::RecvError::Lagged(_)) => {
+            if tx
+              .send(SubagentStreamItem {
+                key: key.clone(),
+                event: SubagentStreamEvent::Lagged,
+              })
+              .is_err()
+            {
+              break;
+            }
+          }
+          Err(broadcast::error::RecvError::Closed) => break,
+        }
+      }
+    });
+  }
+
+  /// 把子会话 key 写入父气泡并主动展开轨迹、粘底跟随。
+  fn activate_live_subagent(
+    state: &mut AppState,
+    call_id: &str,
+    key: &str,
+  ) -> Option<u64> {
+    if let Some(&id) = state.live_subagent_sessions.get(key) {
+      return Some(id);
+    }
+    let bubble_id = state.chat.tool_bubble_index(call_id).and_then(|pos| {
+      let bubble = state.chat.messages.get_mut(pos)?;
+      let ChatBubbleBody::ToolResult {
+        subagent: Some(meta),
+        ..
+      } = &mut bubble.body
+      else {
+        return None;
+      };
+      meta.session_key = Some(key.to_string());
+      Some(bubble.id)
+    })?;
+
+    state.expanded_collapses.insert(bubble_id);
+    state
+      .subagent_transcripts
+      .insert(key.to_string(), TranscriptLoadState::Ready(String::new()));
+    state
+      .live_subagent_sessions
+      .insert(key.to_string(), bubble_id);
+    state
+      .live_subagent_blocks
+      .insert(key.to_string(), Vec::new());
+    state.scroll.follow_end = true;
+    invalidate_collapse_cache(state, bubble_id, None);
+    Some(bubble_id)
+  }
+
+  /// 父 `ToolExecutionStart` 插入气泡后消费暂存的实时子会话通知。
+  pub(crate) fn consume_pending_subagent_start(
+    state: &mut AppState,
+    call_id: &str,
+  ) {
+    if let Some(key) = state.pending_subagent_starts.remove(call_id) {
+      activate_live_subagent(state, call_id, &key);
+    }
+  }
+
+  /// 收到 `subagent_session_started` 宿主通知：写入父气泡子会话 key 并
+  /// 主动展开轨迹、粘底跟随；返回子会话 key 供事件泵启动单订阅转发。
+  pub(crate) fn on_subagent_session_started(
+    state: &mut AppState,
+    frame: &serde_json::Value,
+  ) -> Option<String> {
+    if frame["kind"].as_str() != Some(SUBAGENT_STARTED_NOTIFICATION) {
+      return None;
+    }
+    let key = frame["subagent_session_key"].as_str()?.to_string();
+    let call_id = frame["tool_call_id"].as_str()?;
+    let prefix = format!("{}/sub/", state.status.session_key);
+    if !key.starts_with(&prefix)
+      || !state.live_subagent_listeners.insert(key.clone())
+    {
+      return None;
+    }
+    if activate_live_subagent(state, call_id, &key).is_none() {
+      state
+        .pending_subagent_starts
+        .insert(call_id.to_string(), key.clone());
+    }
+    Some(key)
+  }
+
+  /// 父工具结果已带子会话 key 时，标记该实时会话待终态校准并自动折叠。
+  pub(crate) fn mark_live_finalize_if_present(
+    state: &mut AppState,
+    key: Option<&str>,
+  ) {
+    if let Some(key) = key
+      && state.live_subagent_sessions.contains_key(key)
+    {
+      state.pending_finalize_subagents.insert(key.to_string());
+    }
+  }
+
+  /// 处理子会话转发流：增量更新轨迹；`AgentEnd` 全量校准并自动折叠。
+  pub(crate) fn apply_subagent_stream(
+    state: &mut AppState,
+    item: SubagentStreamItem,
+  ) -> Option<String> {
+    let bubble_id = *state.live_subagent_sessions.get(&item.key)?;
+    match item.event {
+      SubagentStreamEvent::Lagged => Some(item.key),
+      SubagentStreamEvent::Agent(event) => {
+        match *event {
+          AgentEvent::MessageStart { message } => {
+            let block = format_transcript_message(&message);
+            if !block.is_empty()
+              && let Some(blocks) =
+                state.live_subagent_blocks.get_mut(&item.key)
+            {
+              blocks.push(block);
+              refresh_live_transcript(state, &item.key, bubble_id);
+            }
+          }
+          AgentEvent::MessageUpdate { partial } => {
+            let block = format_transcript_message(&Message::Assistant(
+              (*partial).clone(),
+            ));
+            replace_last_live_block(state, &item.key, bubble_id, block);
+          }
+          AgentEvent::MessageEnd { message } => {
+            if let Message::Assistant(_) = &message {
+              let block = format_transcript_message(&message);
+              replace_last_live_block(state, &item.key, bubble_id, block);
+            }
+          }
+          AgentEvent::AgentEnd { messages, .. } => {
+            finish_live_subagent(state, &item.key, bubble_id, &messages);
+          }
+          _ => {}
+        }
+        None
+      }
+    }
+  }
+
+  /// 流式聚合快照替换最后一条 assistant 块（MessageStart 已插入该块）。
+  fn replace_last_live_block(
+    state: &mut AppState,
+    key: &str,
+    bubble_id: u64,
+    block: String,
+  ) {
+    let Some(blocks) = state.live_subagent_blocks.get_mut(key) else {
+      return;
+    };
+    if let Some(last) = blocks.last_mut() {
+      *last = block;
+    } else if !block.is_empty() {
+      blocks.push(block);
+    }
+    refresh_live_transcript(state, key, bubble_id);
+  }
+
+  /// 把增量块列表拼接为展示文本并失效行数缓存。
+  fn refresh_live_transcript(state: &mut AppState, key: &str, bubble_id: u64) {
+    let text = state
+      .live_subagent_blocks
+      .get(key)
+      .map(|blocks| truncate_transcript_lines(blocks, MAX_TRANSCRIPT_BYTES))
+      .unwrap_or_default();
+    state
+      .subagent_transcripts
+      .insert(key.to_string(), TranscriptLoadState::Ready(text));
+    invalidate_collapse_cache(state, bubble_id, None);
+  }
+
+  /// 子代理结束：按最终转录全量校准，移除实时态并自动折叠面板。
+  fn finish_live_subagent(
+    state: &mut AppState,
+    key: &str,
+    bubble_id: u64,
+    messages: &[Message],
+  ) {
+    let text = format_subagent_transcript(messages, MAX_TRANSCRIPT_BYTES);
+    state
+      .subagent_transcripts
+      .insert(key.to_string(), TranscriptLoadState::Ready(text));
+    state.live_subagent_sessions.remove(key);
+    state.live_subagent_blocks.remove(key);
+    state.live_subagent_listeners.remove(key);
+    state.expanded_collapses.remove(&bubble_id);
+    invalidate_collapse_cache(state, bubble_id, None);
+  }
+
+  /// 收下异步只读加载结果并内联缓存到折叠面板。
+  pub(crate) fn apply_loaded_transcript(
+    state: &mut AppState,
+    bubble_id: u64,
+    key: String,
+    result: RiboResult<Vec<Message>>,
+  ) {
+    let entry = match result {
+      Ok(messages) => TranscriptLoadState::Ready(format_subagent_transcript(
+        &messages,
+        MAX_TRANSCRIPT_BYTES,
+      )),
+      Err(err) => {
+        tracing::warn!(%key, %err, "read subagent session transcript failed");
+        TranscriptLoadState::Error(err.to_string())
+      }
+    };
+    let start_row = state
+      .collapse_headers
+      .iter()
+      .find(|(_, _, id)| *id == bubble_id)
+      .map(|(start, _, _)| *start);
+    state.subagent_transcripts.insert(key, entry);
+    invalidate_collapse_cache(state, bubble_id, start_row);
+  }
+
+  /// 收下只读快照重同步结果并重置增量块列表，避免重复追加。
+  pub(crate) fn apply_resync_result(
+    state: &mut AppState,
+    key: &str,
+    result: RiboResult<Vec<Message>>,
+  ) {
+    let Some(&bubble_id) = state.live_subagent_sessions.get(key) else {
+      return;
+    };
+    let entry = match result {
+      Ok(messages) => {
+        let blocks: Vec<String> = messages
+          .iter()
+          .map(format_transcript_message)
+          .filter(|block| !block.is_empty())
+          .collect();
+        let text = truncate_transcript_lines(&blocks, MAX_TRANSCRIPT_BYTES);
+        state.live_subagent_blocks.insert(key.to_string(), blocks);
+        TranscriptLoadState::Ready(text)
+      }
+      Err(err) => {
+        tracing::warn!(%key, %err, "resync subagent session failed");
+        TranscriptLoadState::Error(err.to_string())
+      }
+    };
+    state.subagent_transcripts.insert(key.to_string(), entry);
+    invalidate_collapse_cache(state, bubble_id, None);
+  }
+
+  /// 收下终态只读校准结果并自动折叠。
+  pub(crate) fn apply_finalize_result(
+    state: &mut AppState,
+    key: &str,
+    result: RiboResult<Vec<Message>>,
+  ) {
+    let Some(&bubble_id) = state.live_subagent_sessions.get(key) else {
+      return;
+    };
+    let text = match result {
+      Ok(messages) => {
+        format_subagent_transcript(&messages, MAX_TRANSCRIPT_BYTES)
+      }
+      Err(err) => {
+        tracing::warn!(%key, %err, "finalize subagent session failed");
+        format!("轨迹读取失败：{err}")
+      }
+    };
+    state
+      .subagent_transcripts
+      .insert(key.to_string(), TranscriptLoadState::Ready(text));
+    state.live_subagent_sessions.remove(key);
+    state.live_subagent_blocks.remove(key);
+    state.live_subagent_listeners.remove(key);
+    state.expanded_collapses.remove(&bubble_id);
+    invalidate_collapse_cache(state, bubble_id, None);
+  }
+
+  /// 折叠面板内容变化后失效该气泡行数缓存，并对非粘底视口做行偏移补偿。
+  pub(crate) fn invalidate_collapse_cache(
+    state: &mut AppState,
+    bubble_id: u64,
+    start_row: Option<usize>,
+  ) {
+    let width = state.dialog_width;
+    let before = render_helpers::refresh_line_cache(state, width);
+    let offset_before = usize::from(state.scroll.offset);
+    let follow_end = state.scroll.follow_end;
+    state.chat.invalidate_cache(bubble_id);
+    let after = render_helpers::refresh_line_cache(state, width);
+    if !follow_end
+      && let Some(start) = start_row
+      && start <= offset_before
+    {
+      let delta = after as i64 - before as i64;
+      let max_offset =
+        after.saturating_sub(crate::event_reducer::dialog_visible_rows(state));
+      let updated = (offset_before as i64 + delta).clamp(0, max_offset as i64);
+      state.scroll.offset = updated as u16;
+    }
+    state.dialog_selection = None;
+  }
+
+  /// 鼠标左键按下：命中折叠标题则切换展开态并返回需要异步加载的轨迹请求；
+  /// 否则交给通用鼠标处理。
+  pub(crate) fn on_mouse_down(
+    state: &mut AppState,
+    column: u16,
+    row: u16,
+  ) -> Option<AppInput> {
+    if state.pending_approval.is_some() && !state.approval_editing {
+      crate::mouse::on_down(state, column, row);
+      return None;
+    }
+    if let Some(geo) = crate::mouse::scrollbar_geometry(state) {
+      let track = geo.track;
+      if column == track.x
+        && row >= track.y
+        && row < track.y.saturating_add(track.height)
+      {
+        crate::mouse::on_down(state, column, row);
+        return None;
+      }
+    }
+    let text_area = crate::view::dialog::dialog_text_area(state.dialog_area);
+    if !crate::app::rect_contains(text_area, column, row) {
+      crate::mouse::on_down(state, column, row);
+      return None;
+    }
+    let width = state.dialog_width;
+    let total = render_helpers::refresh_line_cache(state, width);
+    let visible = crate::event_reducer::dialog_visible_rows(state);
+    let max_offset = total.saturating_sub(visible);
+    let offset = if state.scroll.follow_end {
+      max_offset
+    } else {
+      usize::from(state.scroll.offset).min(max_offset)
+    };
+    let point = (
+      (column - text_area.x).min(text_area.width.saturating_sub(1)),
+      (row - text_area.y).min(text_area.height.saturating_sub(1)),
+    );
+    let abs_row = offset + usize::from(point.1);
+    let header_hit = state
+      .collapse_headers
+      .iter()
+      .copied()
+      .find(|(start, len, _)| abs_row >= *start && abs_row < *start + *len);
+    let Some((start, _, id)) = header_hit else {
+      crate::mouse::on_down(state, column, row);
+      return None;
+    };
+    state.scrollbar_drag = None;
+    state.dialog_selection = None;
+    state.input_dragging = false;
+    state
+      .editor
+      .lock()
+      .expect("editor mutex poisoned")
+      .cancel_selection();
+    let load =
+      if state.expanded_collapses.remove(&id) {
+        None
+      } else {
+        state.expanded_collapses.insert(id);
+        let key = state.chat.messages.iter().find(|b| b.id == id).and_then(
+          |b| match &b.body {
+            ChatBubbleBody::ToolResult {
+              subagent: Some(meta),
+              ..
+            } => meta.session_key.clone(),
+            _ => None,
+          },
+        );
+        if let Some(key) = key
+          && !matches!(
+            state.subagent_transcripts.get(&key),
+            Some(TranscriptLoadState::Ready(_) | TranscriptLoadState::Loading)
+          )
+        {
+          state
+            .subagent_transcripts
+            .insert(key.clone(), TranscriptLoadState::Loading);
+          Some(AppInput::LoadSubagentSession(id, key))
+        } else {
+          None
+        }
+      };
+    invalidate_collapse_cache(state, id, Some(start));
+    load
+  }
+}
+
+/// 屏幕坐标是否落在区域内部（0-based 列/行）。
+pub(crate) fn rect_contains(
+  area: ratatui_kit::ratatui::layout::Rect,
+  column: u16,
+  row: u16,
+) -> bool {
+  column >= area.x
+    && row >= area.y
+    && column < area.x.saturating_add(area.width)
+    && row < area.y.saturating_add(area.height)
+}
+
+/// TUI 应用门面（仅测试）：状态树 + 会话门面 + 视图根布局。
+///
+/// 生产路径已迁至 [`crate::kit`]（ratatui-kit 运行时）；业务逻辑在
+/// `event_reducer` / `command_dispatch` / `approval` / `session_history` /
+/// `input_dispatch` 纯模块，由本门面单测直测。
+#[cfg(test)]
 pub struct App {
   /// 集中式状态树（主循环独占）。
   pub state: AppState,
   /// 会话门面（harness / skills / 事件订阅源）。
   session: CliSession,
-  /// 键盘事件接收端（键盘 task 投喂）。
-  key_rx: mpsc::Receiver<AppInput>,
   /// 审批请求接收端（装配注入交互审批通道时非 `None`）。
   approval_rx:
     Option<mpsc::UnboundedReceiver<ra_tools::approval::ApprovalRequest>>,
@@ -65,12 +527,23 @@ pub struct App {
   pub draws: usize,
 }
 
+/// 后台事件泵独占持有的事件源（测试门面用，避免跨 await 持状态锁）。
+#[cfg(test)]
+pub struct EventSources {
+  /// 父会话事件流。
+  pub events: broadcast::Receiver<AgentEvent>,
+  /// 宿主子会话通知流。
+  pub subagent_notifications: broadcast::Receiver<serde_json::Value>,
+  /// 子会话事件流转发接收端。
+  pub subagent_stream: mpsc::UnboundedReceiver<SubagentStreamItem>,
+  /// 子会话事件流转发发送端（传给单订阅 listener task）。
+  pub subagent_stream_tx: mpsc::UnboundedSender<SubagentStreamItem>,
+}
+
+#[cfg(test)]
 impl App {
-  /// 构造应用（`key_rx` 为 [`keyboard::start_keyboard`] 的对端）。
-  pub fn new(
-    mut session: CliSession,
-    key_rx: mpsc::Receiver<AppInput>,
-  ) -> Self {
+  /// 构造应用（测试门面；生产入口为 [`crate::kit::Runtime`]）。
+  pub fn new(mut session: CliSession) -> Self {
     let state = AppState::new(
       session.mode,
       session.provider_id.clone(),
@@ -83,24 +556,31 @@ impl App {
     Self {
       state,
       session,
-      key_rx,
       approval_rx,
       layout: RootLayout::new(),
       draws: 0,
     }
   }
 
-  /// 刷新状态行上下文三态（总量 / 已压缩 / 当前）。
+  /// 刷新状态行上下文三态（压缩前 / 已压缩 / 当前）。
   ///
   /// 数据源为会话内 `CompactionStats`——`HarnessContext::build` 每轮
   /// 维护，冷启动由 `SessionStatsEstimator` 回放后回填（total=转录估算 /
   /// compressed=0 / current=0），故首次对话前侧栏即有数值。
   /// 窗口分母取装配期 `CliSession.context_window`。
   async fn refresh_context_stats(&mut self) {
-    let key = self.state.status.session_key.clone();
-    self.state.status.compaction =
-      self.session.harness.session_compaction_stats(&key).await;
-    self.state.status.context_window = self.session.context_window;
+    session_history::refresh_context_stats(&mut self.state, &self.session)
+      .await;
+  }
+
+  /// 应用一批事件并读回统计（委托 [`session_history::process_event_batch`]）。
+  async fn process_event_batch(&mut self, first: AgentEvent) {
+    session_history::process_event_batch(
+      &mut self.state,
+      &mut self.session,
+      first,
+    )
+    .await;
   }
 
   /// 切换会话后重建对话区：清空当前气泡，从会话转录回放历史气泡。
@@ -109,897 +589,320 @@ impl App {
   /// 但 UI 气泡队列不会自动填充——必须显式加载，否则对话区只显示
   /// 本轮输入，用户误以为「会话历史丢失」。
   async fn load_session_history(&mut self) {
-    let key = self.state.status.session_key.clone();
-    let messages = match self.session.harness.session_messages(&key).await {
-      Ok(messages) => messages,
-      Err(err) => {
-        tracing::warn!(%key, %err, "load session history failed");
-        self.set_overlay("会话历史加载失败，显示为空");
-        return;
-      }
-    };
-    self.state.chat.clear();
-    self.state.scroll.clear_cache();
-    for message in &messages {
-      let bubble = match message {
-        ra_core::message::Message::User(user) => {
-          let text = match &user.content {
-            ra_core::message::UserContent::Text(t) => t.clone(),
-            ra_core::message::UserContent::Blocks(blocks) => {
-              render_helpers::join_text(blocks)
-            }
-          };
-          ChatBubbleBody::User(text)
-        }
-        ra_core::message::Message::Assistant(assistant) => {
-          let text = render_helpers::join_text(&assistant.content);
-          let thinking = assistant
-            .content
-            .iter()
-            .filter_map(|b| match b {
-              ra_core::message::Content::Thinking(t) => Some(t.content.clone()),
-              _ => None,
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-          ChatBubbleBody::Assistant {
-            text,
-            thinking,
-            error: None,
-          }
-        }
-        ra_core::message::Message::ToolResult(result) => {
-          ChatBubbleBody::ToolResult {
-            call_id: Some(result.tool_call_id.clone()),
-            tool: result.tool_name.clone(),
-            text: render_helpers::join_text(&result.content),
-            is_error: result.is_error,
-            running: false, // 历史回放均为终态
-          }
-        }
-      };
-      self.state.chat.push(bubble);
-    }
-    // 历史 usage 回填：冷启动 / 切会话后按转录内助手消息的真实 usage 重新
-    // 累计（此前仅靠 `TurnEnd` 事件累加，冷启动恒为 0）。
-    let (input, output) = usage_totals(&messages);
-    self.state.status.total_input = input;
-    self.state.status.total_output = output;
-    tracing::debug!(
-      session_key = %key,
-      total_input = input,
-      total_output = output,
-      "session history usage backfilled"
-    );
-    // 回到粘底（历史加载后展示最新一轮）
-    self.state.scroll.follow_end = true;
-    self.state.scroll.offset = 0;
-  }
-
-  /// 主循环：四源 select → 批处理 → 至多一次 draw。
-  ///
-  /// 退出：`exiting` 置位（Ctrl-C / `/exit` / 事件源关闭 / 键盘 task
-  /// 死亡）后跳出循环进入 [`App::exit_flow`]——该函数**总是**
-  /// `process::exit`，本函数正常不会返回。
-  ///
-  /// # Errors
-  ///
-  /// 终端绘制失败时返回错误（由 panic hook / guard 兜底恢复终端）。
-  pub async fn run(mut self, mut terminal: StdTerminal) -> anyhow::Result<()> {
-    // 冷启动即有转录（磁盘回放）：先加载历史气泡 + ctx 占比再绘制首帧
-    self.load_session_history().await;
-    self.refresh_context_stats().await;
-    // 装配期警告自动弹出：/status 已收敛为 CLI 专用，
-    // TUI 侧栏只显示计数——详情在启动时一次性浮层展示（Esc 关闭）。
-    // 不覆盖已有浮层（如会话历史加载失败提示——后者对用户更关键）。
-    if let Some(text) = warnings_overlay_text(&self.state.status.warnings)
-      && self.state.overlay_text.is_none()
-    {
-      self.set_overlay(text);
-    }
-    self.draw(&mut terminal)?;
-    // loading 动画时钟：100ms/帧；仅在途时递增帧号并触发重绘
-    let mut ticker =
-      tokio::time::interval(std::time::Duration::from_millis(100));
-    ticker.tick().await; // 消费首次立即触发，避免开局空转
-    loop {
-      let mut need_draw = false;
-      tokio::select! {
-        _ = ticker.tick() => {
-          if self.state.status.in_flight {
-            self.state.spinner_tick = self.state.spinner_tick.wrapping_add(1);
-            need_draw = true;
-          }
-        }
-        input = self.key_rx.recv() => {
-          need_draw = true;
-          match input {
-            // 键盘 task 死亡（终端关闭）：转入退出流程
-            None => self.state.exiting = true,
-            Some(AppInput::Key(key)) => self.on_key(key).await,
-            Some(AppInput::Resize(w, h)) => self.on_resize(w, h),
-          }
-        },
-        event = self.session.events.recv() => {
-          need_draw = true;
-          match event {
-          Ok(event) => {
-            // 批处理：把当前已排队的全部事件一次性应用
-            let mut ended = event.is_terminal();
-            self.apply_event(&event);
-            while let Ok(next) = self.session.events.try_recv() {
-              let next_ended = next.is_terminal();
-              self.apply_event(&next);
-              ended |= next_ended;
-            }
-            // 终态事件后转录已落盘：按完整转录刷新 ctx 占比
-            if ended {
-              self.refresh_context_stats().await;
-            }
-          }
-          Err(broadcast::error::RecvError::Lagged(n)) => self.on_lagged(n),
-          Err(broadcast::error::RecvError::Closed) => self.state.exiting = true,
-          }
-        },
-        // 审批请求（工具执行链挂起，等待人工决策）
-        req = approval_request(&mut self.approval_rx) => {
-          if let Some(req) = req {
-            self.on_approval_request(req);
-          }
-        },
-      }
-      if self.state.exiting {
-        break;
-      }
-      // tick 空闲帧不重绘（避免 CPU 空转）
-      if need_draw {
-        self.draw(&mut terminal)?;
-      }
-    }
-    self.exit_flow().await;
-    unreachable!("exit_flow 总以 process::exit 结束");
+    session_history::load_session_history(&mut self.state, &self.session).await;
+    // 切会话后清理子代理实时轨迹相关状态，避免串会话残留
+    self.state.collapse_headers.clear();
+    self.state.subagent_transcripts.clear();
+    self.state.live_subagent_sessions.clear();
+    self.state.live_subagent_blocks.clear();
+    self.state.pending_subagent_starts.clear();
+    self.state.live_subagent_listeners.clear();
+    self.state.pending_finalize_subagents.clear();
   }
 
   /// 绘制一帧：刷新行数缓存（按当前宽度）→ 布局渲染。
   ///
-  /// ratatui 0.30 的 `Backend::Error` 不再固定为 `io::Error`，`?` 转
-  /// `anyhow::Error` 需其满足 `Send + Sync + 'static`（CrosstermBackend /
-  /// TestBackend 的 Error 均为 `io::Error`，满足）。
-  fn draw<B: ratatui::backend::Backend>(
+  /// 生产路径由 ratatui-kit `RootView` 桥接管（`kit.rs`）；本方法保留为
+  /// 测试辅助——`batch_applies_then_draws_once` 验证「批处理 → 至多一次
+  /// draw」契约与宽度等式。
+  pub(crate) fn draw<B: ratatui_kit::ratatui::backend::Backend>(
     &mut self,
-    terminal: &mut ratatui::Terminal<B>,
+    terminal: &mut ratatui_kit::ratatui::Terminal<B>,
   ) -> anyhow::Result<()>
   where
     B::Error: Send + Sync + 'static,
   {
-    let terminal_width = terminal
+    let (terminal_width, terminal_height) = terminal
       .size()
-      .map(|s| s.width)
-      .unwrap_or(render_helpers::FALLBACK_WIDTH);
-    // 行数缓存必须用对话区宽度（终端宽 - 侧栏），否则折行数低估
-    // → 滚动偏移错位、内容显示不全（布局改造回归修复）
+      .map(|s| (s.width, s.height))
+      .unwrap_or((crate::render_helpers::FALLBACK_WIDTH, 24));
     let width = crate::view::RootLayout::dialog_width(terminal_width);
     self.state.dialog_width = width;
-    render_helpers::refresh_line_cache(&mut self.state, width);
+    self.state.dialog_height = terminal_height;
+    crate::render_helpers::refresh_line_cache(&mut self.state, width);
     let Self { state, layout, .. } = self;
-    terminal.draw(|frame| layout.render(frame, state))?;
+    terminal.draw(|frame| {
+      // 记录对话区与输入区真实区域供鼠标命中检测共用（避免布局公式漂移）
+      state.dialog_area = layout.dialog_area(frame.area(), state);
+      state.input_area = layout.input_area(frame.area(), state);
+      layout.render(frame, state);
+    })?;
     self.draws += 1;
     Ok(())
   }
 
-  /// 键盘分派：审批浮层接管 → 先查键位表 → 未命中交给编辑器。
+  /// 键盘分派（委托 [`crate::input_dispatch::handle_key`]）。
   async fn on_key(&mut self, key: KeyEvent) {
-    // ===== 审批浮层态：模态接管 =====
-    // 挂起未决策时浮层拦截按键：动作键（Ctrl-C 退出 / Esc）放行，
-    // 其余只认 y / n / s / e 决策键；仅响应按下事件（conPTY 双发）。
-    if self.state.pending_approval.is_some() && !self.state.approval_editing {
-      if key.kind == KeyEventKind::Press {
-        if let Some(action) = keybindings::map_key(&key) {
-          match action {
-            Action::Exit => self.state.exiting = true,
-            // 浮层内容可能超出终端高度：滚动键作用于审批卡片，
-            // 渲染端按折行行数 clamp 偏移，越界按键无副作用
-            Action::ScrollUp => {
-              self.state.overlay_scroll =
-                self.state.overlay_scroll.saturating_sub(1);
-            }
-            Action::ScrollDown => {
-              self.state.overlay_scroll =
-                self.state.overlay_scroll.saturating_add(1);
-            }
-            Action::PageUp => {
-              self.state.overlay_scroll =
-                self.state.overlay_scroll.saturating_sub(10);
-            }
-            Action::PageDown => {
-              self.state.overlay_scroll =
-                self.state.overlay_scroll.saturating_add(10);
-            }
-            // 其余动作键（Esc / 提交 / 补全）在浮层态忽略：
-            // 审批必须被应答，Esc 不作决策
-            _ => {}
-          }
-          return;
-        }
-        match key.code {
-          KeyCode::Char('y') => self
-            .send_approval_decision(ApprovalOutcome::Approve { grant: None }),
-          KeyCode::Char('n') => {
-            self.send_approval_decision(ApprovalOutcome::Deny { note: None })
-          }
-          KeyCode::Char('s') => {
-            // 会话级即席授权：工具名取当前挂起请求
-            let tool = self
-              .state
-              .pending_approval
-              .as_ref()
-              .map(|req| req.tool.clone())
-              .unwrap_or_default();
-            self.send_approval_decision(ApprovalOutcome::Approve {
-              grant: Some(GrantSpec {
-                kind: GrantSpecKind::Session,
-                tool,
-                note: None,
-              }),
-            });
-          }
-          KeyCode::Char('e') => {
-            // 改参批准：浮层收起，编辑器预填改参命令（完整参数 JSON
-            // 由用户补齐后回车提交；Esc 收起编辑回浮层）
-            self.state.approval_editing = true;
-            input_view::set_editor_text(&self.state, "/approve-edit ");
-            self
-              .state
-              .editor
-              .borrow_mut()
-              .input(KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
-          }
-          _ => {}
-        }
-      }
-      return;
-    }
-    // ===== 改参编辑态：Esc 收起编辑回浮层，其余照常 =====
-    if self.state.approval_editing
-      && key.kind == KeyEventKind::Press
-      && keybindings::map_key(&key) == Some(Action::Cancel)
-    {
-      self.state.approval_editing = false;
-      return;
-    }
-    let Some(action) = keybindings::map_key(&key) else {
-      self
-        .state
-        .editor
-        .borrow_mut()
-        .input(ratatui_textarea::Input::from(key));
-      return;
-    };
-    match action {
-      Action::Submit => self.on_submit().await,
-      Action::Complete => self.on_complete(),
-      // Ctrl-C：exit_flow 统一处理 stop / 等待落盘 / 超时强退
-      Action::Exit => self.state.exiting = true,
-      Action::ScrollUp => self.scroll_by(-1),
-      Action::ScrollDown => self.scroll_by(1),
-      Action::PageUp => self.scroll_page(-1),
-      Action::PageDown => self.scroll_page(1),
-      Action::Cancel => {
-        if self.state.help_open || self.state.overlay_text.is_some() {
-          self.state.help_open = false;
-          self.state.overlay_text = None;
-        } else {
-          input_view::clear_editor(&self.state);
-        }
-      }
-    }
+    crate::input_dispatch::handle_key(&mut self.state, &self.session, key)
+      .await;
   }
 
-  /// 提交：命令分派或发起回合。
-  async fn on_submit(&mut self) {
-    let text = input_view::editor_text(&self.state);
-    match parse_line(&text) {
-      Ok(Command::Chat(chat)) if !chat.is_empty() => {
-        let submitted = turn_ctl::submit(&mut self.state, &self.session);
-        if !submitted {
-          self.set_overlay("回合进行中：/stop 取消后可继续。");
-        }
-      }
-      Ok(Command::Chat(_)) => {} // 空输入忽略
-      Ok(Command::Help) => {
-        self.state.help_open = true;
-        input_view::clear_editor(&self.state);
-      }
-      Ok(Command::Sessions(name)) => {
-        input_view::clear_editor(&self.state);
-        let Some(name) = name else {
-          // 无参：列出会话 + 用法提示
-          let keys = self.session.harness.list_sessions().await;
-          let mut text = String::new();
-          let current = &self.state.status.session_key;
-          if keys.is_empty() {
-            text.push_str("（无会话）\n");
-          }
-          for key in &keys {
-            let marker = if key == current { "→ " } else { "  " };
-            text.push_str(&format!("{marker}{key}\n"));
-          }
-          text.push_str("用法：/sessions <名称> 切换或新建");
-          self.set_overlay(text);
-          return;
-        };
-        // 带参：切换会话（不存在则新建）；在途拒绝
-        if matches!(self.state.turn, TurnState::Running { .. }) {
-          self.set_overlay("回合进行中：/stop 取消后再切换会话。");
-          return;
-        }
-        let existed = self
-          .session
-          .harness
-          .list_sessions()
-          .await
-          .iter()
-          .any(|k| k == &name);
-        if name == self.state.status.session_key {
-          self.set_overlay(format!("已在会话 {name}。"));
-          return;
-        }
-        self.state.status.session_key = name.clone();
-        let message = if existed {
-          format!("已切换到会话 {name}")
-        } else {
-          format!("会话 {name} 不存在，已新建（空白历史）")
-        };
-        self.set_overlay(message);
-        // 切换会话后立即重建对话区（回放该会话的历史气泡）+ ctx 占比
-        self.load_session_history().await;
-        self.refresh_context_stats().await;
-      }
-      Ok(Command::Stop | Command::Cancel) => {
-        let stopped =
-          turn_ctl::request_stop(&mut self.state, &self.session).await;
-        let message = if stopped {
-          "已请求取消在途回合。".to_string()
-        } else {
-          "没有进行中的回合。".to_string()
-        };
-        input_view::clear_editor(&self.state);
-        self.set_overlay(message);
-      }
-      Ok(Command::Skills) => {
-        let mut text = String::new();
-        if self.session.skills.is_empty()
-          && self.session.skill_diagnostics.is_empty()
-        {
-          text.push_str("（无技能）");
-        }
-        for (skill, origin) in self
-          .session
-          .skills
-          .iter()
-          .zip(self.session.skill_origins.iter())
-        {
-          let origin_label = match origin.as_str() {
-            "project" => "来自项目".to_string(),
-            "global" => "来自全局".to_string(),
-            other if other.starts_with("plugin:") => {
-              format!("来自插件 {}", &other["plugin:".len()..])
-            }
-            other => other.to_string(),
-          };
-          text.push_str(&format!("skill: {skill}（{origin_label}）\n"));
-        }
-        for diagnostic in &self.session.skill_diagnostics {
-          text.push_str(&format!("diagnostic: {diagnostic}\n"));
-        }
-        self.set_overlay(text);
-        input_view::clear_editor(&self.state);
-      }
-      // CliOnly 命令（status、/history）在 TUI 中降级为指引提示：
-      // 状态由侧栏常驻、历史即对话区本身
-      Ok(Command::Status) => {
-        self.set_overlay(
-          "/status 仅 CLI 可用——TUI 左侧栏已常驻显示会话/模式/模型/token/上下文占比。",
-        );
-        input_view::clear_editor(&self.state);
-      }
-      Ok(Command::History(_)) => {
-        self.set_overlay(
-          "/history 仅 CLI 可用——TUI 对话区即完整历史，PgUp/PgDn 翻页查看。",
-        );
-        input_view::clear_editor(&self.state);
-      }
-      Ok(Command::Usage) => {
-        self.set_overlay("/usage 仅 CLI 可用——用量聚合请在 CLI REPL 中执行。");
-        input_view::clear_editor(&self.state);
-      }
-      // CliOnly 的快照 / 回滚 / 切模型命令在 TUI 中同样降级为指引
-      Ok(
-        Command::Snapshot(_)
-        | Command::Snapshots
-        | Command::Rollback(_)
-        | Command::Model(_),
-      ) => {
-        self.set_overlay(
-          "/snapshot、/snapshots、/rollback、/model 仅 CLI 可用——会话快照回滚与切模型请在 CLI REPL 中执行。",
-        );
-        input_view::clear_editor(&self.state);
-      }
-      // 审批命令：按当前挂起请求送出决策（无挂起提示，对齐 CLI）
-      Ok(Command::Approve { .. }) => {
-        input_view::clear_editor(&self.state);
-        self.send_approval_decision(ApprovalOutcome::Approve { grant: None });
-      }
-      Ok(Command::Deny { note }) => {
-        input_view::clear_editor(&self.state);
-        self.send_approval_decision(ApprovalOutcome::Deny { note });
-      }
-      Ok(Command::ApproveEdit(json_text)) => {
-        match serde_json::from_str::<serde_json::Value>(&json_text) {
-          Ok(args) => {
-            input_view::clear_editor(&self.state);
-            self.state.approval_editing = false;
-            self.send_approval_decision(ApprovalOutcome::Edit {
-              args,
-              note: None,
-            });
-          }
-          // 解析失败保持挂起，等待再次决策（浮层 / 编辑态均不变）
-          Err(err) => self.set_overlay(format!("参数 JSON 解析失败：{err}")),
-        }
-      }
-      Ok(Command::ApproveSession { note }) => {
-        input_view::clear_editor(&self.state);
-        // 会话级即席授权：工具名取当前挂起请求
-        let tool = self
-          .state
-          .pending_approval
-          .as_ref()
-          .map(|req| req.tool.clone())
-          .unwrap_or_default();
-        self.send_approval_decision(ApprovalOutcome::Approve {
-          grant: Some(GrantSpec {
-            kind: GrantSpecKind::Session,
-            tool,
-            note,
-          }),
-        });
-      }
-      Ok(Command::Exit) => self.state.exiting = true,
-      Err(err) => {
-        self.set_overlay(err.to_string());
-        input_view::clear_editor(&self.state);
-      }
-    }
-  }
-
-  /// Tab 补全：命令 token（行首 `/`）候选 + 模糊匹配。
-  fn on_complete(&mut self) {
-    let text = input_view::editor_text(&self.state);
-    let Some(completion) = crate::input::completion::complete(&text) else {
-      return;
-    };
-    // 命令 token 位于行首（补全仅支持首行命令）：整体重建编辑器内容，
-    // End 键把光标移到行末（等价于「插入文本末」）
-    input_view::set_editor_text(&self.state, &completion.text);
-    self
-      .state
-      .editor
-      .borrow_mut()
-      .input(KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
-    if completion.ambiguous {
-      self.set_overlay(format!(
-        "候选：{}",
-        completion
-          .alternatives
-          .iter()
-          .map(|m| m.name)
-          .collect::<Vec<_>>()
-          .join("  ")
-      ));
-    } else {
-      self.state.overlay_text = None;
-    }
-  }
-
-  /// 滚动 N 行（上滚脱离跟随，触底恢复跟随）。
+  /// 滚动 N 行（委托纯函数 [`event_reducer::scroll_by`]）。
   fn scroll_by(&mut self, delta: i32) {
-    // 与 draw 使用同一宽度（对话区有效宽），否则滚动上限错位
-    let width = self.state.dialog_width;
-    let total =
-      render_helpers::refresh_line_cache(&mut self.state, width) as i32;
-    let scroll = &mut self.state.scroll;
-    if delta < 0 {
-      scroll.follow_end = false;
-      scroll.offset = scroll.offset.saturating_sub(delta.unsigned_abs() as u16);
-    } else {
-      let max = total.saturating_sub(1) as u16;
-      let next = scroll.offset.saturating_add(delta.unsigned_abs() as u16);
-      scroll.offset = next.min(max);
-      if next >= max {
-        scroll.follow_end = true;
+    event_reducer::scroll_by(&mut self.state, delta);
+  }
+
+  /// 翻页（委托纯函数 [`event_reducer::scroll_page`]）。
+  fn scroll_page(&mut self, direction: i32) {
+    event_reducer::scroll_page(&mut self.state, direction);
+  }
+
+  /// 鼠标滚轮（委托 [`crate::mouse::on_scroll`]）。
+  fn on_mouse_scroll(&mut self, delta: i32) {
+    crate::mouse::on_scroll(&mut self.state, delta);
+  }
+
+  /// 滚动条几何（委托 [`crate::mouse::scrollbar_geometry`]）。
+  fn scrollbar_geometry(
+    &mut self,
+  ) -> Option<crate::view::dialog::ScrollbarGeometry> {
+    crate::mouse::scrollbar_geometry(&mut self.state)
+  }
+
+  /// 鼠标移动（委托 [`crate::mouse::on_move`]）。
+  fn on_mouse_move(&mut self, column: u16, row: u16) -> bool {
+    crate::mouse::on_move(&mut self.state, column, row)
+  }
+
+  /// 鼠标按下：优先处理折叠标题点击，其余委托 [`crate::mouse::on_down`]。
+  fn on_mouse_down(&mut self, column: u16, row: u16) -> Option<AppInput> {
+    live_subagent::on_mouse_down(&mut self.state, column, row)
+  }
+
+  /// 鼠标拖动（委托 [`crate::mouse::on_drag`]）。
+  fn on_mouse_drag(&mut self, column: u16, row: u16) {
+    crate::mouse::on_drag(&mut self.state, column, row);
+  }
+
+  /// 鼠标松开（委托 [`crate::mouse::on_up`]）。
+  fn on_mouse_up(&mut self) {
+    crate::mouse::on_up(&mut self.state);
+  }
+
+  /// 广播 Lagged：丢弃本地基线（委托纯函数 [`event_reducer::on_lagged`]）。
+  fn on_lagged(&mut self, skipped: u64) {
+    event_reducer::on_lagged(&mut self.state, skipped);
+  }
+
+  /// 设置通用浮层文本（委托 [`event_reducer::set_overlay`]）。
+  fn set_overlay(&mut self, text: impl Into<String>) {
+    event_reducer::set_overlay(&mut self.state, text);
+  }
+
+  /// 收到审批请求（委托 [`approval::on_approval_request`]）。
+  fn on_approval_request(&mut self, req: ra_tools::approval::ApprovalRequest) {
+    approval::on_approval_request(&mut self.state, req);
+  }
+
+  /// `AgentEvent` → `AppState` 映射（委托纯函数 [`event_reducer::apply_event`]）。
+  pub fn apply_event(&mut self, event: &AgentEvent) {
+    event_reducer::apply_event(&mut self.state, event);
+    // 测试门面补齐子代理实时轨迹钩子：通知先到则在 ToolExecutionStart
+    // 插入气泡后激活；父工具结果带子会话 key 时标记待终态校准。
+    match event {
+      AgentEvent::ToolExecutionStart { tool_call_id, .. } => {
+        live_subagent::consume_pending_subagent_start(
+          &mut self.state,
+          tool_call_id,
+        );
       }
+      AgentEvent::ToolExecutionEnd { tool_call_id, .. } => {
+        self.mark_finalize_for_call(tool_call_id);
+      }
+      AgentEvent::MessageStart {
+        message: ra_core::message::Message::ToolResult(result),
+      } => {
+        self.mark_finalize_for_call(&result.tool_call_id);
+      }
+      _ => {}
     }
   }
 
-  /// 翻页（页高 10 行，简单够用）。
-  fn scroll_page(&mut self, direction: i32) {
-    self.scroll_by(direction * 10);
+  /// 父 `ToolResult` 气泡已带子会话 key 时标记待终态校准。
+  fn mark_finalize_for_call(&mut self, call_id: &str) {
+    let key =
+      self.state.chat.tool_bubble_index(call_id).and_then(|pos| {
+        self.state.chat.messages.get(pos).and_then(|bubble| {
+          match &bubble.body {
+            crate::state::ChatBubbleBody::ToolResult {
+              subagent: Some(meta),
+              ..
+            } => meta.session_key.clone(),
+            _ => None,
+          }
+        })
+      });
+    live_subagent::mark_live_finalize_if_present(
+      &mut self.state,
+      key.as_deref(),
+    );
   }
 
-  /// 窗口尺寸变化：重绘 + 行数缓存按新宽度重算 +
-  /// 编辑器折行随下一次渲染自动重排；offset 在渲染时 clamp。
+  /// 应用一批事件并读回统计（保留指定事件流用于排空整批）。
+  async fn process_event_batch_from(
+    &mut self,
+    first: AgentEvent,
+    events: &mut broadcast::Receiver<AgentEvent>,
+  ) {
+    self.apply_event_batch(first, events);
+    self.refresh_context_stats().await;
+    let keys = std::mem::take(&mut self.state.pending_finalize_subagents);
+    for key in keys {
+      self.finalize_live_subagent(&key).await;
+    }
+  }
+
+  /// 同步应用首个事件并排空指定事件流中紧随的积压事件。
+  pub(crate) fn apply_event_batch(
+    &mut self,
+    first: AgentEvent,
+    events: &mut broadcast::Receiver<AgentEvent>,
+  ) {
+    self.apply_event(&first);
+    while let Ok(next) = events.try_recv() {
+      self.apply_event(&next);
+    }
+  }
+
+  /// 启动阶段：回放会话历史、刷新上下文统计并展示装配警告浮层。
+  pub(crate) async fn prepare_startup(&mut self) {
+    self.load_session_history().await;
+    self.refresh_context_stats().await;
+    if let Some(text) =
+      event_reducer::warnings_overlay_text(&self.state.status.warnings)
+      && self.state.overlay_text.is_none()
+    {
+      self.set_overlay(text);
+    }
+  }
+
+  /// 按终端宽度估算对话区宽度并刷新行数缓存（测试布局辅助）。
+  fn prepare_frame(&mut self, terminal_width: u16, terminal_height: u16) {
+    let width = crate::view::RootLayout::dialog_width(terminal_width);
+    self.state.dialog_width = width;
+    self.state.dialog_height = terminal_height;
+    render_helpers::refresh_line_cache(&mut self.state, width);
+  }
+
+  /// 当前对话区视口行数。
+  fn dialog_visible_rows(&self) -> usize {
+    event_reducer::dialog_visible_rows(&self.state)
+  }
+
+  /// 终端尺寸变化（测试门面仅记录日志）。
   fn on_resize(&mut self, width: u16, height: u16) {
-    // 宽度变化的行数重算由 draw 前的 refresh_line_cache 完成
-    //（cached_lines 仅宽度一致才命中）；offset clamp 在 DialogView
-    // 渲染时执行（min(总行数-可视行) 兜底，不跳底不越界）
     tracing::debug!(width = width, height = height, "terminal resized");
   }
 
-  /// 广播 Lagged：丢弃本地基线（清流式指针 + 行数缓存），等待
-  /// MessageStart 重同步。
-  fn on_lagged(&mut self, skipped: u64) {
-    self.state.chat.streaming_id = None;
-    self.state.scroll.clear_cache();
-    self.state.chat.push(ChatBubbleBody::Assistant {
-      text: format!("(已跳过 {skipped} 条事件，等待重同步)"),
-      thinking: String::new(),
-      error: None,
-    });
-  }
-
-  /// 设置通用浮层文本。
-  fn set_overlay(&mut self, text: impl Into<String>) {
-    self.state.overlay_text = Some(text.into());
-    self.state.overlay_scroll = 0;
-  }
-
-  /// 收到审批请求：登记挂起态（浮层接管按键）。
-  ///
-  /// 回合已收尾（审批请求与回合结束竞态）：丢弃请求——manager 侧
-  /// pending 无人应答将随超时 fail-closed，与 CLI 行为一致。
-  fn on_approval_request(&mut self, req: ra_tools::approval::ApprovalRequest) {
-    if matches!(self.state.turn, TurnState::Idle) {
-      tracing::warn!(
-        request_id = %req.request_id,
-        "approval request arrived after turn end; dropped");
-      self.set_overlay("回合已结束，该审批请求已丢弃（超时将 fail-closed）。");
-      return;
-    }
-    tracing::info!(
-      request_id = %req.request_id,
-      tool = %req.tool,
-      "approval request shown in tui");
-    self.state.pending_approval = Some(Box::new(req));
-    self.state.approval_editing = false;
-    self.state.overlay_scroll = 0;
-  }
-
-  /// 送出审批决策：按当前挂起请求的 `request_id` 取走 oneshot 发送。
-  ///
-  /// 迟到决策（请求已应答 / 已丢弃）经 bridge 静默忽略；决策送达后
-  /// 挂起态复位，浮层随之关闭。
-  fn send_approval_decision(&mut self, outcome: ApprovalOutcome) {
-    let Some(req) = self.state.pending_approval.take() else {
-      self.set_overlay("当前没有待审批请求。");
-      return;
-    };
-    if let Some(sender) = self.session.approval_bridge.take(&req.request_id) {
-      let _ = sender.send(outcome);
-      tracing::info!(request_id = %req.request_id, "approval decided in tui");
-      self.set_overlay(format!("决策已送达（{} 等待执行结果）。", req.tool));
-    } else {
-      self.set_overlay("决策未送达（请求已被丢弃或已应答）。");
-    }
-  }
-
-  /// `AgentEvent` → `AppState` 映射。
-  pub fn apply_event(&mut self, event: &AgentEvent) {
-    match event {
-      // 压缩痕迹进对话流（持久气泡，不显示摘要内容 / 截断条数）；
-      // 失败回退同样留痕（黄色提示）。Compaction 与 AgentStart
-      // 同批到达，瞬时状态在即时渲染下不可见，气泡是唯一可见载体。
-      AgentEvent::Compaction { failed } => {
-        self
-          .state
-          .chat
-          .push(ChatBubbleBody::Compaction { failed: *failed });
+  /// 输入事件分派（测试门面：与 kit 事件循环语义一致）。
+  pub(crate) async fn handle_input(&mut self, input: AppInput) -> bool {
+    match input {
+      AppInput::Key(key) => {
+        self.on_key(key).await;
+        true
       }
-      AgentEvent::AgentStart | AgentEvent::TurnStart => {
-        self.state.status.in_flight = true;
-        self.state.turn_progress = TurnProgress::default();
+      AppInput::MouseScroll(delta) => {
+        self.on_mouse_scroll(delta);
+        true
       }
-      AgentEvent::MessageStart { message } => match message {
-        ra_core::message::Message::User(user) => {
-          let text = match &user.content {
-            ra_core::message::UserContent::Text(t) => t.clone(),
-            ra_core::message::UserContent::Blocks(blocks) => blocks
-              .iter()
-              .filter_map(|b| match b {
-                ra_core::message::Content::Text(t) => Some(t.content.clone()),
-                _ => None,
-              })
-              .collect::<Vec<_>>()
-              .join("\n"),
-          };
-          self.state.chat.push(ChatBubbleBody::User(text));
+      AppInput::MouseMove(column, row) => self.on_mouse_move(column, row),
+      AppInput::MouseDown(column, row) => {
+        if let Some(AppInput::LoadSubagentSession(id, key)) =
+          self.on_mouse_down(column, row)
+        {
+          self.load_subagent_session(id, key).await;
         }
-        ra_core::message::Message::Assistant(assistant) => {
-          let id = self.state.chat.push(ChatBubbleBody::Assistant {
-            text: String::new(),
-            thinking: String::new(),
-            error: None,
-          });
-          self.state.chat.streaming_id = Some(id);
-          self.apply_partial(id, assistant);
-        }
-        ra_core::message::Message::ToolResult(result) => {
-          // 回灌消息按源序到达。若 ToolExecutionStart/End 已按调用序
-          // 插入并更新了同名气泡，则此处只更新、不重复插入（按 call_id
-          // 关联）；无对应气泡才新建（兼容取消/脱敏回灌等边缘路径）。
-          let text = render_helpers::join_text(&result.content);
-          let bubble_id = self
-            .state
-            .chat
-            .tool_bubble_index(&result.tool_call_id)
-            .and_then(|pos| {
-              let bubble = self.state.chat.messages.get_mut(pos)?;
-              if let ChatBubbleBody::ToolResult {
-                text: slot,
-                is_error,
-                running,
-                ..
-              } = &mut bubble.body
-              {
-                *slot = text.clone();
-                *is_error = result.is_error;
-                *running = false;
-              }
-              Some(bubble.id)
-            });
-          if let Some(id) = bubble_id {
-            self.state.chat.invalidate_cache(id);
-          } else {
-            self.state.chat.push(ChatBubbleBody::ToolResult {
-              call_id: Some(result.tool_call_id.clone()),
-              tool: result.tool_name.clone(),
-              text,
-              is_error: result.is_error,
-              running: false,
-            });
-          }
-        }
-      },
-      AgentEvent::MessageUpdate { partial } => {
-        // 自持快照直写流式气泡（不碰 CLI render.rs 的 MessageBaseline）
-        if let Some(id) = self.state.chat.streaming_id {
-          self.apply_partial(id, partial);
-        }
+        true
       }
-      AgentEvent::MessageEnd { message } => {
-        if let ra_core::message::Message::Assistant(assistant) = message {
-          let id = self.state.chat.streaming_id.unwrap_or_else(|| {
-            self.state.chat.push(ChatBubbleBody::Assistant {
-              text: String::new(),
-              thinking: String::new(),
-              error: None,
-            })
-          });
-          // let-chains 合并双重判断
-          if let Some(bubble) = self.state.chat.bubble_mut(id)
-            && let ChatBubbleBody::Assistant {
-              text,
-              thinking,
-              error,
-              ..
-            } = &mut bubble.body
-          {
-            *text = render_helpers::join_text(&assistant.content);
-            *thinking = assistant
-              .content
-              .iter()
-              .filter_map(|b| match b {
-                ra_core::message::Content::Thinking(t) => {
-                  Some(t.content.clone())
-                }
-                _ => None,
-              })
-              .collect::<Vec<_>>()
-              .join("\n");
-            *error = assistant.error_message.clone();
-          }
-          // 终态消息可能与最后一个流式快照不同：必须失效行数缓存，
-          // 否则新增行的高度按旧缓存算 → 末尾内容被截（回合结束丢失）
-          self.state.chat.invalidate_cache(id);
-        }
-        self.state.chat.streaming_id = None;
+      AppInput::MouseDrag(column, row) => {
+        self.on_mouse_drag(column, row);
+        true
       }
-      AgentEvent::ToolExecutionStart {
-        tool_call_id,
-        tool_name,
-        ..
-      } => {
-        // 工具调用按发生序内联到对话：插入「执行中」气泡，
-        // 后续 ToolExecutionEnd / 回灌消息按 call_id 更新同一气泡。
-        let id = self.state.chat.push(ChatBubbleBody::ToolResult {
-          call_id: Some(tool_call_id.clone()),
-          tool: tool_name.clone(),
-          text: "执行中…".into(),
-          is_error: false,
-          running: true,
-        });
-        let _ = id;
+      AppInput::MouseUp => {
+        self.on_mouse_up();
+        true
       }
-      AgentEvent::ToolExecutionEnd {
-        tool_call_id,
-        is_error,
-        result,
-        ..
-      } => {
-        // 按 call_id 找到 Start 插入的气泡，填入结果并标记完成。
-        let contents: Vec<ra_core::message::Content> = result
-          .content
-          .iter()
-          .cloned()
-          .map(ra_core::message::Content::from)
-          .collect();
-        let bubble_id = self
-          .state
-          .chat
-          .tool_bubble_index(tool_call_id)
-          .and_then(|pos| {
-            let bubble = self.state.chat.messages.get_mut(pos)?;
-            if let ChatBubbleBody::ToolResult {
-              text,
-              is_error: slot_error,
-              running,
-              ..
-            } = &mut bubble.body
-            {
-              *text = render_helpers::join_text(&contents);
-              *slot_error = *is_error;
-              *running = false;
-            }
-            Some(bubble.id)
-          });
-        if let Some(id) = bubble_id {
-          self.state.chat.invalidate_cache(id);
-        }
+      AppInput::Resize(width, height) => {
+        self.on_resize(width, height);
+        true
       }
-      // 部分结果通道预留（当前不发射）：无状态更新
-      AgentEvent::ToolExecutionUpdate { .. } => {}
-      AgentEvent::TurnEnd {
-        message,
-        tool_results,
-      } => {
-        if let ra_core::message::Message::Assistant(assistant) = &**message {
-          self.accumulate_usage(&assistant.usage);
-        }
-        for result in tool_results {
-          if let Some(usage) = &result.usage {
-            self.accumulate_usage(usage);
-          }
-        }
-      }
-      AgentEvent::TurnStateChanged(snapshot) => {
-        self.state.turn_phase = Some(snapshot.phase);
-        self.state.turn_progress = snapshot.progress.clone();
-      }
-      AgentEvent::AgentEnd { .. } => {
-        self.state.turn = TurnState::Idle;
-        self.state.turn_phase = None;
-        self.state.turn_progress = TurnProgress::default();
-        self.state.status.in_flight = false;
-        // 回合收敛即审批随之收敛（取消 / 超时已 fail-closed）：清挂起态，
-        // 浮层关闭；迟到决策经 bridge 静默忽略
-        self.state.pending_approval = None;
-        self.state.approval_editing = false;
+      AppInput::LoadSubagentSession(id, key) => {
+        self.load_subagent_session(id, key).await;
+        true
       }
     }
   }
 
-  /// 流式快照直写流式气泡（Text/Thinking 全量聚合）。
-  fn apply_partial(
+  /// 异步只读加载子会话轨迹并写回折叠面板缓存。
+  async fn load_subagent_session(&mut self, bubble_id: u64, key: String) {
+    let result = self.session.harness.read_session_messages(&key).await;
+    live_subagent::apply_loaded_transcript(
+      &mut self.state,
+      bubble_id,
+      key,
+      result,
+    );
+  }
+
+  /// 收到宿主子会话启动通知（委托 [`live_subagent`]）。
+  pub(crate) fn on_subagent_session_started(
     &mut self,
-    id: u64,
-    partial: &ra_core::message::AssistantMessage,
+    frame: &serde_json::Value,
+  ) -> Option<String> {
+    live_subagent::on_subagent_session_started(&mut self.state, frame)
+  }
+
+  /// 应用子会话转发事件（委托 [`live_subagent`]）。
+  pub(crate) fn apply_subagent_stream(
+    &mut self,
+    item: SubagentStreamItem,
+  ) -> Option<String> {
+    live_subagent::apply_subagent_stream(&mut self.state, item)
+  }
+
+  /// 为子会话启动单订阅转发 task。
+  pub(crate) fn spawn_subagent_stream_listener(
+    &self,
+    key: String,
+    tx: mpsc::UnboundedSender<SubagentStreamItem>,
   ) {
-    let text = render_helpers::join_text(&partial.content);
-    let thinking = partial
-      .content
-      .iter()
-      .filter_map(|b| match b {
-        ra_core::message::Content::Thinking(t) => Some(t.content.clone()),
-        _ => None,
-      })
-      .collect::<Vec<_>>()
-      .join("\n");
-    // let-chains 合并双重判断
-    if let Some(bubble) = self.state.chat.bubble_mut(id)
-      && let ChatBubbleBody::Assistant {
-        text: bubble_text,
-        thinking: bubble_thinking,
-        ..
-      } = &mut bubble.body
-    {
-      *bubble_text = text;
-      *bubble_thinking = thinking;
+    live_subagent::spawn_subagent_stream_listener(&self.session, key, tx);
+  }
+
+  /// 广播滞后时只读重同步子会话转录。
+  pub(crate) async fn resync_subagent_session(&mut self, key: &str) {
+    if !self.state.live_subagent_sessions.contains_key(key) {
+      return;
     }
-    self.state.chat.invalidate_cache(id);
+    let result = self.session.harness.read_session_messages(key).await;
+    live_subagent::apply_resync_result(&mut self.state, key, result);
   }
 
-  /// 累加真实 `Usage` 到状态行。
-  fn accumulate_usage(&mut self, usage: &ra_core::message::Usage) {
-    self.state.status.total_input += usage.input.max(0) as u64;
-    self.state.status.total_output += usage.output.max(0) as u64;
-  }
-
-  /// Ctrl-C / `/exit` 退出流程（四步；等待期 select! 同武装
-  /// 「任务结束 / 超时 / 第二次 Ctrl-C」，绝不阻塞主循环）。
-  ///
-  /// 本函数以 [`lifecycle::finish_exit`]（`process::exit`）结束进程，
-  /// 正常不返回。
-  async fn exit_flow(mut self) {
-    // 插件事件分发 task 随会话退出：select! 监听取消令牌、即时收敛，
-    // 远快于落盘等待窗口，不阻塞退出流程（未 spawn 则 no-op）
-    self.session.shutdown_event_dispatcher().await;
-    // 键盘 task 在退出等待期持续存活（主循环持有 Receiver）
-    if let TurnState::Running { key, handle } = &mut self.state.turn {
-      // 第 1 步：stop 在途回合（触发取消）
-      let _ = self.session.harness.stop(key).await;
-      // 第 2 步：select! 等待「已有在途任务落盘 / 超时 / 第二次 Ctrl-C」
-      //（绝不再 spawn_turn 新开一轮；await handle.task 即等待落盘完成）
-      let timeout = tokio::time::sleep(self.state.ctrl_c_timeout);
-      tokio::pin!(timeout); // Sleep 非 Unpin：select! 需显式 pin
-      loop {
-        tokio::select! {
-          // (a) 在途任务自然结束 → 优雅退出（落盘已完成）
-          _ = &mut handle.task => lifecycle::finish_exit(0),
-          // (b) 超时（仅首次武装）→ 进入「再按一次即强退」子状态
-          _ = &mut timeout, if !self.state.force_ready => {
-            self.state.force_ready = true;
-          }
-          // (c) 第二次 Ctrl-C → 显式恢复终端后强退（退出码 1）
-          input = self.key_rx.recv() => {
-            // let-chains 合并双重判断
-            if let Some(AppInput::Key(k)) = input
-              && keybindings::is_ctrl_c(&k)
-            {
-              lifecycle::finish_exit(1);
-            }
-            // 其他键忽略，回到本 select! 继续等待
-          }
-        }
-      }
+  /// 父工具结束后只读校准子会话终态并自动折叠。
+  pub(crate) async fn finalize_live_subagent(&mut self, key: &str) {
+    if !self.state.live_subagent_sessions.contains_key(key) {
+      return;
     }
-    // Idle：无在途回合，直接优雅退出
-    lifecycle::finish_exit(0);
+    let result = self.session.harness.read_session_messages(key).await;
+    live_subagent::apply_finalize_result(&mut self.state, key, result);
   }
-}
 
-/// 键盘 task 启动快捷入口：返回接收端与 task 句柄
-///（Receiver 直接交给 [`App::new`]，Sender 已被键盘 task 持有）。
-pub fn spawn_keyboard() -> (mpsc::Receiver<AppInput>, JoinHandle<()>) {
-  let (tx, rx) = mpsc::channel(64);
-  let handle = keyboard::start_keyboard(tx);
-  (rx, handle)
-}
-
-/// 按转录内助手消息的真实 usage 汇总 token 累计（冷启动 / 切会话回填）。
-///
-/// 与 `accumulate_usage` 同口径（`usage.input` / `usage.output`，负值按 0 计），
-/// 但从历史转录整体重算而非逐事件累加——冷启动回放不产生 `TurnEnd` 事件，
-/// 累计只靠事件时会恒为 0。
-fn usage_totals(messages: &[ra_core::message::Message]) -> (u64, u64) {
-  let mut input = 0u64;
-  let mut output = 0u64;
-  for message in messages {
-    if let ra_core::message::Message::Assistant(assistant) = message {
-      input += assistant.usage.input.max(0) as u64;
-      output += assistant.usage.output.max(0) as u64;
+  /// 取出后台事件泵独占持有的事件源（测试端到端事件循环用）。
+  pub fn take_event_sources(&mut self) -> EventSources {
+    let key = self.state.status.session_key.clone();
+    let subagent_notifications =
+      self.session.harness.subscribe_session_notifications(&key);
+    let (_dead_tx, dead_rx) = broadcast::channel(1);
+    let events = std::mem::replace(&mut self.session.events, dead_rx);
+    let (subagent_stream_tx, subagent_stream) =
+      mpsc::unbounded_channel::<SubagentStreamItem>();
+    EventSources {
+      events,
+      subagent_notifications,
+      subagent_stream,
+      subagent_stream_tx,
     }
   }
-  (input, output)
 }
 
 #[cfg(test)]
@@ -1007,27 +910,62 @@ mod tests {
   use std::sync::Arc;
   use std::time::Instant;
 
+  use crossterm::event::{KeyCode, KeyModifiers};
   use ra_agent::turn_state::{TurnPhase, TurnProgress, TurnSnapshot};
-  use ra_cli::config::LoadOutcome;
   use ra_cli::config::assemble::assemble_with_steps;
+  use ra_config::LoadOutcome;
   use ra_core::message::{
     AssistantMessage, Content, Message, StopReason, TextContent,
     ToolResultMessage, Usage, UserContent, UserMessage,
   };
-  use ratatui::backend::TestBackend;
+  use ra_provider::adapters::mock::MockStep;
+  use ratatui_kit::ratatui::backend::TestBackend;
+  use ratatui_kit::ratatui::layout::Rect;
 
+  use super::live_subagent::{
+    SUBAGENT_STARTED_NOTIFICATION, SubagentStreamEvent,
+  };
   use super::*;
+  use crate::state::ChatBubbleBody;
   use crate::state::ChatBubbleBody as Body;
+  use crate::state::ScrollbarHover;
+  use crate::state::{SubagentMeta, TranscriptLoadState};
+  use crate::turn as turn_ctl;
+  use crate::view::dialog;
+  use crate::view::input as input_view;
 
   /// 构造测试用 App（mock 模式 + 空脚本 + 隔离工作空间）。
   fn test_app() -> (App, tempfile::TempDir) {
+    let (app, dir) = test_app_with_steps(Vec::new());
+    (app, dir)
+  }
+
+  /// 构造测试用 App（mock 模式 + 注入脚本步骤 + 隔离工作空间）。
+  fn test_app_with_steps(steps: Vec<MockStep>) -> (App, tempfile::TempDir) {
     let dir = tempfile::tempdir().expect("temp dir");
     let outcome = LoadOutcome::load(None, Some(dir.path()));
-    let session =
-      assemble_with_steps(&outcome, Vec::new()).expect("mock 装配成功");
-    let (_tx, rx) = mpsc::channel(64);
+    let session = assemble_with_steps(&outcome, steps).expect("mock 装配成功");
+    let (_tx, _rx) = mpsc::channel::<crate::input::AppInput>(64);
     drop(_tx);
-    (App::new(session, rx), dir)
+    (App::new(session), dir)
+  }
+
+  /// 带 usage 的完成步骤（驱动真实请求视图写入 `current_tokens`）。
+  fn usage_step(input: i64, output: i64) -> MockStep {
+    MockStep::Complete(Arc::new(move |_| {
+      let mut message = AssistantMessage::empty("mock", "mock-model", 0);
+      message.content = vec![Content::Text(TextContent {
+        content: "done".to_string(),
+        signature: None,
+      })];
+      message.usage = Usage {
+        input,
+        output,
+        ..Usage::default()
+      };
+      message.stop_reason = StopReason::Stop;
+      (StopReason::Stop, message)
+    }))
   }
 
   /// 用户消息。
@@ -1207,7 +1145,8 @@ mod tests {
   fn batch_applies_then_draws_once() {
     let (mut app, _dir) = test_app();
     let mut terminal =
-      ratatui::Terminal::new(TestBackend::new(80, 24)).expect("test backend");
+      ratatui_kit::ratatui::Terminal::new(TestBackend::new(80, 24))
+        .expect("test backend");
 
     app.apply_event(&AgentEvent::AgentStart);
     app.apply_event(&AgentEvent::TurnStart);
@@ -1248,7 +1187,8 @@ mod tests {
       app
         .state
         .editor
-        .borrow_mut()
+        .lock()
+        .expect("editor mutex poisoned")
         .input(ratatui_textarea::Input::from(
           crossterm::event::KeyEvent::new(
             crossterm::event::KeyCode::Char(ch.chars().next().expect("单字符")),
@@ -1262,7 +1202,8 @@ mod tests {
     app
       .state
       .editor
-      .borrow_mut()
+      .lock()
+      .expect("editor mutex poisoned")
       .input(ratatui_textarea::Input::from(
         crossterm::event::KeyEvent::new(
           crossterm::event::KeyCode::Char('!'),
@@ -1317,6 +1258,78 @@ mod tests {
     assert_eq!(app.state.status.context_window, 8192);
   }
 
+  // 场景：请求结束后统计已写入会话，TUI 下一批事件处理时读回最新值。
+  // 预期：真实 mock 回合结束后 current_tokens 为请求视图估算（>0），
+  // 一次批处理 + 刷新即与 harness 读数一致，冷启动零值不再残留。
+  #[tokio::test]
+  async fn stats_update_visible_in_next_event_batch() {
+    let (mut app, _dir) = test_app_with_steps(vec![usage_step(120, 30)]);
+    let key = app.state.status.session_key.clone();
+    // 冷启动：尚无请求视图，current_tokens 为 0
+    app.refresh_context_stats().await;
+    assert_eq!(
+      app
+        .state
+        .status
+        .compaction
+        .expect("冷启动统计")
+        .current_tokens,
+      0
+    );
+
+    // 真实 mock 回合：统计在事件之外按请求视图独立更新
+    app
+      .session
+      .harness
+      .prompt(&key, "hi")
+      .await
+      .expect("mock 回合成功");
+    let truth = app
+      .session
+      .harness
+      .session_compaction_stats(&key)
+      .await
+      .expect("回合后统计存在");
+    assert!(truth.current_tokens > 0, "请求视图应已写入");
+
+    // 下一批事件处理（一批只刷一次）：读回即为最新统计
+    let first = app.session.events.recv().await.expect("事件流开启");
+    app.process_event_batch(first).await;
+    assert_eq!(app.state.status.compaction, Some(truth));
+  }
+
+  // 场景：一个事件批次包含回合全程多类事件。
+  // 预期：一次批处理全部应用（气泡齐全、AgentEnd 复位 Idle），统计只
+  // 读回一次且为最新请求视图，无事件遗漏。
+  #[tokio::test]
+  async fn event_batch_applies_all_and_refreshes_stats_once() {
+    let (mut app, _dir) = test_app_with_steps(vec![usage_step(120, 30)]);
+    let key = app.state.status.session_key.clone();
+    app
+      .session
+      .harness
+      .prompt(&key, "hi")
+      .await
+      .expect("mock 回合成功");
+
+    // 一批：取首个事件后整批排空并刷新一次
+    let first = app.session.events.recv().await.expect("事件流开启");
+    app.process_event_batch(first).await;
+
+    // 事件无遗漏：气泡为 User + Assistant，回合复位 Idle
+    assert_eq!(app.state.chat.messages.len(), 2);
+    assert!(matches!(app.state.turn, TurnState::Idle));
+    // 统计一次刷新即为最新请求视图
+    let truth = app
+      .session
+      .harness
+      .session_compaction_stats(&key)
+      .await
+      .expect("回合后统计存在");
+    assert_eq!(app.state.status.compaction, Some(truth));
+    assert!(truth.current_tokens > 0);
+  }
+
   // 场景（新布局）：侧栏渲染 provider/model/token，对话底部 loading
   // 在途时显示动画、空闲显示「就绪」；窄屏侧栏隐藏。
   #[test]
@@ -1327,7 +1340,8 @@ mod tests {
     app.state.status.total_input = 123;
     app.state.status.total_output = 45;
     let mut terminal =
-      ratatui::Terminal::new(TestBackend::new(100, 30)).expect("backend");
+      ratatui_kit::ratatui::Terminal::new(TestBackend::new(100, 30))
+        .expect("backend");
     app.draw(&mut terminal).expect("draw");
     let buf = terminal.backend().buffer();
     let text: String = buf.content().iter().map(|c| c.symbol()).collect();
@@ -1356,7 +1370,8 @@ mod tests {
 
     // 窄屏：侧栏隐藏，不显示 provider 文本
     let mut narrow =
-      ratatui::Terminal::new(TestBackend::new(50, 24)).expect("backend");
+      ratatui_kit::ratatui::Terminal::new(TestBackend::new(50, 24))
+        .expect("backend");
     app.draw(&mut narrow).expect("narrow draw");
     let text: String = narrow
       .backend()
@@ -1375,11 +1390,11 @@ mod tests {
   // 否则窄对话区折行被低估 → 内容显示不全 + 滚动无法触底。
   #[test]
   fn scroll_uses_dialog_width_not_terminal_width() {
-    // 100 列时侧栏压缩到 1/3，对话文本区再减 Block 边框 2 列
-    assert_eq!(crate::view::RootLayout::dialog_width(100), 65);
+    // 100 列时侧栏压缩到 1/3，对话文本区再减 Block 边框 2 列与滚动条 1 列
+    assert_eq!(crate::view::RootLayout::dialog_width(100), 64);
     assert_eq!(
       crate::view::RootLayout::dialog_width(50),
-      48 // 窄屏无侧栏，仍减边框 2
+      47 // 窄屏无侧栏，仍减边框 2 与滚动条 1
     );
     let (mut app, _dir) = test_app();
     // 构造长文本气泡，模拟 draw 写入正确宽度的缓存
@@ -1427,8 +1442,11 @@ mod tests {
   // 场景：装配警告浮层文本构建。
   #[test]
   fn warnings_overlay_text_builds_list_or_none() {
-    assert_eq!(warnings_overlay_text(&[]), None);
-    let text = warnings_overlay_text(&["auth.toml should be 0600".into()])
+    assert_eq!(event_reducer::warnings_overlay_text(&[]), None);
+    let text =
+      event_reducer::warnings_overlay_text(
+        &["auth.toml should be 0600".into()],
+      )
       .expect("非空警告应返回文本");
     assert!(text.contains("装配警告 1 条"));
     assert!(text.contains("auth.toml should be 0600"));
@@ -1443,7 +1461,8 @@ mod tests {
     app.state.status.warnings.clear();
     assert!(app.state.overlay_text.is_none());
     // run 启动段的等效逻辑：无已有浮层才弹出
-    if let Some(text) = warnings_overlay_text(&app.state.status.warnings)
+    if let Some(text) =
+      event_reducer::warnings_overlay_text(&app.state.status.warnings)
       && app.state.overlay_text.is_none()
     {
       app.set_overlay(text);
@@ -1451,7 +1470,8 @@ mod tests {
     assert!(app.state.overlay_text.is_none(), "无警告不应弹出");
     // 注入警告后再走一遍 → 弹出且含详情
     app.state.status.warnings = vec!["auth.toml should be 0600".into()];
-    if let Some(text) = warnings_overlay_text(&app.state.status.warnings)
+    if let Some(text) =
+      event_reducer::warnings_overlay_text(&app.state.status.warnings)
       && app.state.overlay_text.is_none()
     {
       app.set_overlay(text);
@@ -1465,7 +1485,7 @@ mod tests {
   #[test]
   fn chat_clear_resets_streaming_and_invalidated() {
     let mut state = AppState::new(
-      ra_cli::config::ConfigMode::Mock,
+      ra_config::ConfigMode::Mock,
       "mock".into(),
       "m".into(),
       Vec::new(),
@@ -1494,7 +1514,8 @@ mod tests {
     }
     app.state.scroll.follow_end = true;
     let mut terminal =
-      ratatui::Terminal::new(TestBackend::new(100, 24)).expect("backend");
+      ratatui_kit::ratatui::Terminal::new(TestBackend::new(100, 24))
+        .expect("backend");
     app.draw(&mut terminal).expect("draw");
     let text: String = terminal
       .backend()
@@ -1533,7 +1554,6 @@ mod tests {
     // 模拟 assistant 流式快照 + 终态补充内容
     let id = app.state.chat.push(Body::Assistant {
       text: "partial".into(),
-      thinking: String::new(),
       error: None,
     });
     app.state.chat.streaming_id = Some(id);
@@ -1547,7 +1567,8 @@ mod tests {
     );
 
     let mut terminal =
-      ratatui::Terminal::new(TestBackend::new(100, 24)).expect("backend");
+      ratatui_kit::ratatui::Terminal::new(TestBackend::new(100, 24))
+        .expect("backend");
     app.draw(&mut terminal).expect("draw");
     let text: String = terminal
       .backend()
@@ -1576,13 +1597,13 @@ mod tests {
       text: "TAIL-SENTINEL\n".to_string()
         + &"超长内容行。".repeat(300)
         + "\nEND-MARKER",
-      thinking: String::new(),
       error: None,
     });
     app.state.scroll.follow_end = true;
 
     let mut terminal =
-      ratatui::Terminal::new(TestBackend::new(100, 24)).expect("backend");
+      ratatui_kit::ratatui::Terminal::new(TestBackend::new(100, 24))
+        .expect("backend");
     app.draw(&mut terminal).expect("draw");
     let text: String = terminal
       .backend()
@@ -1637,7 +1658,8 @@ mod tests {
   fn compaction_bubble_persists_in_dialog_flow() {
     let (mut app, _dir) = test_app();
     let mut terminal =
-      ratatui::Terminal::new(TestBackend::new(100, 30)).expect("backend");
+      ratatui_kit::ratatui::Terminal::new(TestBackend::new(100, 30))
+        .expect("backend");
 
     app.apply_event(&AgentEvent::Compaction { failed: false });
     // 气泡已入流且类型正确（文案由 dialog 渲染；事件无摘要内容字段）
@@ -1709,12 +1731,12 @@ mod tests {
       ra_core::message::Message::Assistant(second),
     ];
 
-    let (input, output) = usage_totals(&messages);
+    let (input, output) = event_reducer::usage_totals(&messages);
     assert_eq!(input, 150);
     assert_eq!(output, 25);
 
     // 无助手消息（空转录）→ 累计为 0
-    let (input, output) = usage_totals(&[user_msg("hi")]);
+    let (input, output) = event_reducer::usage_totals(&[user_msg("hi")]);
     assert_eq!((input, output), (0, 0));
   }
 
@@ -1733,6 +1755,7 @@ mod tests {
       args_display: "{\"path\": \"/etc/hosts\"}".to_string(),
       suggested_edit: None,
       reason: "系统目录写入需人工确认".to_string(),
+      question: None,
     }
   }
 
@@ -1746,10 +1769,10 @@ mod tests {
     let (bridge, rx) = ra_cli::approval::ApprovalBridge::new();
     session.approval_bridge = bridge.clone();
     session.approval_rx = Some(rx);
-    let (_tx, key_rx) = mpsc::channel(64);
+    let (_tx, _key_rx) = mpsc::channel::<crate::input::AppInput>(64);
     drop(_tx);
     let channel: Arc<dyn ApprovalChannel> = Arc::new(bridge);
-    (App::new(session, key_rx), dir, channel)
+    (App::new(session), dir, channel)
   }
 
   /// 置于在途回合状态（假句柄：立即完成的空任务）。
@@ -1964,7 +1987,8 @@ mod tests {
     set_running(&mut app);
     app.on_approval_request(sample_request("req-t7"));
     let mut terminal =
-      ratatui::Terminal::new(TestBackend::new(100, 30)).expect("backend");
+      ratatui_kit::ratatui::Terminal::new(TestBackend::new(100, 30))
+        .expect("backend");
     app.draw(&mut terminal).expect("draw");
     let text: String = terminal
       .backend()
@@ -2004,17 +2028,19 @@ mod tests {
       .join("\n");
     app.on_approval_request(req);
     let mut terminal =
-      ratatui::Terminal::new(TestBackend::new(80, 12)).expect("backend");
+      ratatui_kit::ratatui::Terminal::new(TestBackend::new(80, 12))
+        .expect("backend");
 
-    let buffer_text = |terminal: &ratatui::Terminal<TestBackend>| -> String {
-      terminal
-        .backend()
-        .buffer()
-        .content()
-        .iter()
-        .map(|c| c.symbol())
-        .collect()
-    };
+    let buffer_text =
+      |terminal: &ratatui_kit::ratatui::Terminal<TestBackend>| -> String {
+        terminal
+          .backend()
+          .buffer()
+          .content()
+          .iter()
+          .map(|c| c.symbol())
+          .collect()
+      };
 
     app.draw(&mut terminal).expect("draw");
     let initial = buffer_text(&terminal);
@@ -2069,5 +2095,978 @@ mod tests {
     app.state.overlay_scroll = 99;
     app.on_approval_request(sample_request("req-next"));
     assert_eq!(app.state.overlay_scroll, 0, "新审批请求应重置滚动偏移");
+  }
+
+  // 场景：鼠标滚轮上/下滚动对话区；粘底态首次上滚从真实底部起算。
+  #[test]
+  fn mouse_scroll_moves_dialog_viewport() {
+    let (mut app, _dir) = test_app();
+    app.state.chat.push(Body::User("行".repeat(600)));
+    app.state.dialog_height = 10;
+    let width = app.state.dialog_width;
+    let total = render_helpers::refresh_line_cache(&mut app.state, width);
+    let visible = 10usize.saturating_sub(2).max(1);
+    let max_offset = total.saturating_sub(visible) as u16;
+    assert!(max_offset > 2);
+
+    // 粘底态上滚一行：从 max_offset 退一行，不直接跳到顶部
+    app.on_mouse_scroll(-1);
+    assert!(!app.state.scroll.follow_end);
+    assert_eq!(app.state.scroll.offset, max_offset - 1);
+
+    // 下滚触底恢复跟随
+    app.on_mouse_scroll(1);
+    assert!(app.state.scroll.follow_end);
+    assert_eq!(app.state.scroll.offset, max_offset);
+  }
+
+  // 场景：审批浮层挂起时滚轮作用于审批卡片，不动对话区。
+  #[tokio::test]
+  async fn mouse_scroll_in_approval_overlay_scrolls_card() {
+    let (mut app, _dir) = test_app();
+    set_running(&mut app);
+    app.state.chat.push(Body::User("行".repeat(600)));
+    app.state.dialog_height = 10;
+    let width = app.state.dialog_width;
+    let _ = render_helpers::refresh_line_cache(&mut app.state, width);
+    app.on_approval_request(sample_request("req-wheel"));
+    let dialog_offset = app.state.scroll.offset;
+    app.on_mouse_scroll(1);
+    assert_eq!(app.state.overlay_scroll, 1);
+    assert_eq!(app.state.scroll.offset, dialog_offset);
+  }
+
+  // 场景：点击/拖动滚动条定位对话区；松手后拖拽态清除且不再响应拖动。
+  #[test]
+  fn mouse_drag_scrollbar_seeks_dialog_viewport() {
+    let (mut app, _dir) = test_app();
+    app.state.chat.push(Body::User("行".repeat(600)));
+    let width = app.state.dialog_width;
+    app.state.dialog_area =
+      ratatui_kit::ratatui::layout::Rect::new(0, 0, width + 3, 10);
+    let geo = app.scrollbar_geometry().expect("scrollable");
+    let max_offset = geo.content_length - 1;
+    let track_x = geo.track.x;
+    let top = geo.track.y;
+    let bottom = top + geo.track.height - 1;
+
+    assert!(app.state.scroll.follow_end);
+    // 点击轨道顶部（粘底时滑块在下方，不命中滑块）：跳到顶部并脱离跟随
+    app.on_mouse_down(track_x, top);
+    assert!(app.state.scrollbar_drag.is_some());
+    assert!(!app.state.scroll.follow_end);
+    assert_eq!(app.state.scroll.offset, 0);
+
+    // 抓住滑块拖到轨道底部，水平移出轨道列仍保持拖拽：触底恢复跟随
+    app.on_mouse_drag(track_x + 5, bottom);
+    assert!(app.state.scroll.follow_end);
+    assert_eq!(app.state.scroll.offset, max_offset as u16);
+
+    // 松开后再拖动不生效
+    app.on_mouse_up();
+    assert!(app.state.scrollbar_drag.is_none());
+    app.state.scroll.follow_end = false;
+    app.state.scroll.offset = 0;
+    app.on_mouse_drag(track_x, top);
+    assert_eq!(app.state.scroll.offset, 0);
+  }
+
+  // 场景：点击非轨道区域与审批浮层挂起期间不启动滚动条拖拽。
+  #[tokio::test]
+  async fn mouse_drag_scrollbar_ignores_outside_and_approval() {
+    let (mut app, _dir) = test_app();
+    set_running(&mut app);
+    app.state.chat.push(Body::User("行".repeat(600)));
+    let width = app.state.dialog_width;
+    app.state.dialog_area =
+      ratatui_kit::ratatui::layout::Rect::new(0, 0, width + 3, 10);
+    let geo = app.scrollbar_geometry().expect("scrollable");
+
+    app.on_mouse_down(geo.track.x + 1, geo.track.y);
+    assert!(app.state.scrollbar_drag.is_none());
+
+    app.on_approval_request(sample_request("req-drag"));
+    app.on_mouse_down(geo.track.x, geo.track.y + 2);
+    assert!(app.state.scrollbar_drag.is_none());
+    assert!(app.state.scroll.follow_end);
+  }
+
+  // 场景：鼠标悬停在滑块 / 轨道 / 外部时切换高亮档位，重复位置不触发重绘。
+  #[test]
+  fn mouse_hover_tracks_scrollbar_and_skips_redundant_draws() {
+    let (mut app, _dir) = test_app();
+    app.state.chat.push(Body::User("行".repeat(600)));
+    let width = app.state.dialog_width;
+    app.state.dialog_area =
+      ratatui_kit::ratatui::layout::Rect::new(0, 0, width + 3, 10);
+    let geo = app.scrollbar_geometry().expect("scrollable");
+    let thumb_row = geo.track.y + geo.thumb_start as u16;
+
+    assert!(app.on_mouse_move(geo.track.x, thumb_row));
+    assert_eq!(app.state.scrollbar_hover, Some(ScrollbarHover::Thumb));
+    assert!(!app.on_mouse_move(geo.track.x, thumb_row));
+
+    let track_row = if geo.thumb_start > 0 {
+      geo.track.y
+    } else {
+      geo.track.y + geo.track.height - 1
+    };
+    assert!(app.on_mouse_move(geo.track.x, track_row));
+    assert_eq!(app.state.scrollbar_hover, Some(ScrollbarHover::Track));
+    assert!(app.on_mouse_move(0, 0));
+    assert_eq!(app.state.scrollbar_hover, None);
+  }
+
+  // 场景：对话区鼠标拖选产生高亮文本，滚动后选区自动失效。
+  #[test]
+  fn mouse_drag_selects_dialog_text_and_invalidates_on_scroll() {
+    let (mut app, _dir) = test_app();
+    app.state.chat.push(Body::User("你好 world".into()));
+    app.state.chat.push(Body::User("行".repeat(600)));
+    let width = app.state.dialog_width;
+    app.state.dialog_area =
+      ratatui_kit::ratatui::layout::Rect::new(0, 0, width + 3, 10);
+    app.state.scroll.follow_end = false;
+    app.state.scroll.offset = 0;
+
+    app.on_mouse_down(2, 1);
+    app.on_mouse_drag(10, 2);
+    app.on_mouse_up();
+    let sel = app.state.dialog_selection.expect("dialog selection");
+    assert!(!sel.dragging);
+    assert_eq!(sel.start, (1, 0));
+    assert_eq!(sel.end, (9, 1));
+    let range = sel.range(width, sel.total, sel.offset).expect("range");
+    let (_, _, lines) = dialog::visible_lines(&app.state, width, 8);
+    assert!(dialog::selection_text(&lines, range).contains("你好"));
+
+    app.scroll_by(1);
+    let scrolled_offset = usize::from(app.state.scroll.offset);
+    assert!(sel.range(width, sel.total, scrolled_offset).is_none());
+  }
+
+  // 场景：输入框鼠标拖选映射到 TextArea 选区。
+  #[test]
+  fn mouse_drag_selects_editor_text() {
+    let (mut app, _dir) = test_app();
+    input_view::set_editor_text(&app.state, "hello world");
+    app.state.input_area =
+      ratatui_kit::ratatui::layout::Rect::new(0, 20, 40, 3);
+
+    app.on_mouse_down(1, 21);
+    app.on_mouse_drag(7, 21);
+    app.on_mouse_up();
+    assert!(!app.state.input_dragging);
+    assert_eq!(
+      app
+        .state
+        .editor
+        .lock()
+        .expect("editor mutex poisoned")
+        .selection_range(),
+      Some(((0, 0), (0, 6)))
+    );
+  }
+
+  // 场景：OSC 52 剪贴板序列对 UTF-8 正确做 base64 编码。
+  #[test]
+  fn osc52_encodes_utf8_payload() {
+    assert_eq!(crate::mouse::base64_encode(b"Hi!"), "SGkh");
+    assert_eq!(crate::mouse::osc52_sequence("Hi!"), "\x1b]52;c;SGkh\x07");
+  }
+
+  // 场景：subagent 工具事件 → Collapse 折叠面板（task / outcome / session_key）。
+  // 预期：默认折叠仅显示一行摘要；点击标题展开正文与轨迹入口，再点收起；
+  // 标题点击不启动文本拖选。
+  #[test]
+  fn subagent_events_drive_collapse_toggle() {
+    let (mut app, _dir) = test_app();
+    let width = app.state.dialog_width.max(40);
+    app.state.dialog_area = Rect::new(0, 0, width + 3, 12);
+    app.state.scroll.follow_end = false;
+    app.state.scroll.offset = 0;
+
+    app.apply_event(&AgentEvent::ToolExecutionStart {
+      tool_call_id: "sub1".into(),
+      tool_name: "subagent".into(),
+      args: serde_json::json!({"task": "查询项目结构"}),
+    });
+    let result = ra_tools::types::ToolExecutionResult {
+      content: vec![ra_tools::types::ToolOutput::Text(TextContent {
+        content: "子代理最终回复".into(),
+        signature: None,
+      })],
+      details: Some(serde_json::json!({
+        "outcome": "completed",
+        "subagent_session_key": "test/sub/run_1/sub1",
+      })),
+      ..Default::default()
+    };
+    app.apply_event(&AgentEvent::ToolExecutionEnd {
+      tool_call_id: "sub1".into(),
+      tool_name: "subagent".into(),
+      result: Arc::new(result),
+      is_error: false,
+    });
+
+    let id = app.state.chat.messages[0].id;
+    assert!(matches!(
+      &app.state.chat.messages[0].body,
+      Body::ToolResult { subagent: Some(meta), .. }
+        if meta.task.as_deref() == Some("查询项目结构")
+          && meta.outcome.as_deref() == Some("completed")
+          && meta.session_key.as_deref() == Some("test/sub/run_1/sub1")
+    ));
+    assert!(!app.state.expanded_collapses.contains(&id), "默认折叠");
+
+    let collapsed_total =
+      render_helpers::refresh_line_cache(&mut app.state, width);
+    let (start, header_len, _) = app
+      .state
+      .collapse_headers
+      .iter()
+      .copied()
+      .find(|(_, _, bubble_id)| *bubble_id == id)
+      .expect("collapse header");
+    assert_eq!(header_len, 1);
+    let join_lines = |state: &AppState| {
+      let (_, _, lines) = dialog::visible_lines(state, width, 10);
+      lines
+        .iter()
+        .flat_map(|line| line.spans.iter())
+        .map(|span| span.content.as_ref())
+        .collect::<Vec<_>>()
+        .join("")
+    };
+    let header = join_lines(&app.state);
+    assert!(header.contains("▸ tool ✓ subagent › completed · 查询项目结构"));
+    assert!(!header.contains("子代理最终回复"), "折叠态不展示正文");
+
+    // 点击标题（dialog_area.y + 1 为 Block 内区首行）
+    app.on_mouse_down(2, start as u16 + 1);
+    assert!(app.state.expanded_collapses.contains(&id), "点击标题应展开");
+    assert!(app.state.dialog_selection.is_none(), "标题点击不启动拖选");
+    let expanded_total =
+      render_helpers::refresh_line_cache(&mut app.state, width);
+    assert!(expanded_total > collapsed_total, "展开后行数应增加");
+    let expanded = join_lines(&app.state);
+    assert!(expanded.contains("task › 查询项目结构"));
+    assert!(expanded.contains("result › 子代理最终回复"));
+    assert!(expanded.contains("outcome › completed"));
+    assert!(!expanded.contains("session ›"));
+
+    app.on_mouse_down(2, start as u16 + 1);
+    assert!(!app.state.expanded_collapses.contains(&id), "再点应收起");
+    assert_eq!(
+      render_helpers::refresh_line_cache(&mut app.state, width),
+      collapsed_total
+    );
+    assert!(!join_lines(&app.state).contains("子代理最终回复"));
+  }
+
+  // 场景：普通工具调用默认折叠，标题仅显示工具名与状态；点击标题展开调用结果。
+  #[test]
+  fn ordinary_tool_result_collapses_by_default() {
+    let (mut app, _dir) = test_app();
+    let width = app.state.dialog_width.max(40);
+    app.state.dialog_area = Rect::new(0, 0, width + 3, 10);
+    let id = app.state.chat.push(Body::ToolResult {
+      call_id: Some("c1".into()),
+      tool: "echo".into(),
+      text: "普通结果".into(),
+      is_error: false,
+      running: false,
+      subagent: None,
+      lines_summary: None,
+    });
+    let collapsed_total =
+      render_helpers::refresh_line_cache(&mut app.state, width);
+    assert_eq!(app.state.collapse_headers.len(), 1);
+    assert!(!app.state.expanded_collapses.contains(&id), "默认折叠");
+    let join_lines = |state: &AppState| {
+      let (_, _, lines) = dialog::visible_lines(state, width, 10);
+      lines
+        .iter()
+        .flat_map(|line| line.spans.iter())
+        .map(|span| span.content.as_ref())
+        .collect::<Vec<_>>()
+        .join("")
+    };
+    let collapsed = join_lines(&app.state);
+    assert!(collapsed.contains("▸ tool ✓ echo › 已完成"));
+    assert!(!collapsed.contains("普通结果"), "折叠态不显示调用结果");
+
+    app.on_mouse_down(2, 1);
+    assert!(app.state.expanded_collapses.contains(&id), "点击标题应展开");
+    assert!(app.state.dialog_selection.is_none(), "标题命中不启动拖选");
+    let expanded_total =
+      render_helpers::refresh_line_cache(&mut app.state, width);
+    assert!(expanded_total > collapsed_total, "展开后行数应增加");
+    assert!(join_lines(&app.state).contains("result › 普通结果"));
+  }
+
+  // 场景：历史转录回放恢复 subagent 折叠元数据（含从 ToolCall 关联的 task）。
+  #[tokio::test]
+  async fn subagent_history_replay_restores_collapse_meta() {
+    let (mut app, dir) = test_app();
+    let sessions = dir.path().join(".ribo/sessions");
+    let path = ra_harness::JsonlSessionStore::new(&sessions)
+      .session_file_path("test")
+      .expect("session path");
+    std::fs::create_dir_all(path.parent().expect("session dir"))
+      .expect("mkdir sessions");
+    let message_line = |msg: &ra_core::message::Message| {
+      format!(
+        "{{\"v\":1,\"type\":\"message\",\"ts\":0,\"message\":{}}}\n",
+        serde_json::to_string(msg).expect("serialize message")
+      )
+    };
+    let mut assistant_message =
+      AssistantMessage::empty("mock", "mock-model", 0);
+    assistant_message.content = vec![ra_core::message::Content::ToolCall(
+      ra_core::message::ToolCall {
+        id: "sub1".into(),
+        name: "subagent".into(),
+        arguments: serde_json::json!({"task": "回放任务"}),
+        signature: None,
+        namespace: None,
+      },
+    )];
+    assistant_message.stop_reason = StopReason::ToolUse;
+    let assistant = Message::Assistant(assistant_message);
+    let tool_result = Message::ToolResult(ToolResultMessage {
+      tool_call_id: "sub1".into(),
+      tool_name: "subagent".into(),
+      is_error: false,
+      timestamp: 0,
+      content: vec![ra_core::message::Content::Text(TextContent {
+        content: "回放回复".into(),
+        signature: None,
+      })],
+      details: Some(serde_json::json!({
+        "outcome": "completed",
+        "subagent_session_key": "test/sub/run_1/sub1",
+      })),
+      usage: None,
+      added_tool_names: Vec::new(),
+      visibility: None,
+    });
+    let mut jsonl = String::from(
+      "{\"v\":1,\"type\":\"meta\",\"key\":\"test\",\"created_at\":0}\n",
+    );
+    jsonl.push_str(&message_line(&assistant));
+    jsonl.push_str(&message_line(&tool_result));
+    std::fs::write(path, jsonl).expect("write jsonl");
+
+    app.state.status.session_key = "test".into();
+    app.load_session_history().await;
+    assert_eq!(app.state.chat.messages.len(), 2);
+    assert!(matches!(
+      &app.state.chat.messages[1].body,
+      Body::ToolResult { subagent: Some(meta), text, .. }
+        if text == "回放回复"
+          && meta.task.as_deref() == Some("回放任务")
+          && meta.outcome.as_deref() == Some("completed")
+          && meta.session_key.as_deref() == Some("test/sub/run_1/sub1")
+    ));
+  }
+
+  /// 构造带子代理折叠气泡的 App，并把子会话转录写入隔离存储。
+  async fn app_with_subagent_bubble(
+    key: Option<&str>,
+    write_transcript: bool,
+  ) -> (App, tempfile::TempDir, u64) {
+    let (mut app, dir) = test_app();
+    if write_transcript {
+      let sessions = dir.path().join(".ribo/sessions");
+      ra_harness::JsonlSessionStore::new(&sessions)
+        .append(
+          key.expect("transcript key"),
+          "run_1",
+          &[user_msg("子任务输入"), assistant_msg("轨迹回复")],
+        )
+        .await
+        .expect("write subagent transcript");
+    }
+    let id = app.state.chat.push(Body::ToolResult {
+      call_id: Some("c1".into()),
+      tool: "subagent".into(),
+      text: "子代理最终回复".into(),
+      is_error: false,
+      running: false,
+      subagent: Some(SubagentMeta {
+        task: Some("查询项目结构".into()),
+        outcome: Some("completed".into()),
+        session_key: key.map(str::to_string),
+      }),
+      lines_summary: None,
+    });
+    app.state.dialog_area = Rect::new(0, 0, 100, 30);
+    app.prepare_frame(100, 30);
+    (app, dir, id)
+  }
+
+  fn dialog_visible_text(app: &App, width: u16) -> String {
+    let (_, _, lines) = dialog::visible_lines(&app.state, width, 200);
+    lines
+      .iter()
+      .flat_map(|line| line.spans.iter())
+      .map(|span| span.content.as_ref())
+      .collect::<Vec<_>>()
+      .join("")
+  }
+
+  // 场景：点击面板标题展开并自动只读加载 → 轨迹直接内联展示 → 点击面板标题整体收起 → 再展开直接复用缓存。
+  // 预期：轨迹不再单独折叠；行数缓存与真实渲染严格一致；顺序为 标题 → 轨迹 → result → outcome。
+  #[tokio::test]
+  async fn subagent_session_transcript_inlines_in_collapse_panel() {
+    let key = "test/sub/run_1/c1";
+    let (mut app, _dir, id) = app_with_subagent_bubble(Some(key), true).await;
+    let width = app.state.dialog_width;
+    let collapsed_total =
+      render_helpers::refresh_line_cache(&mut app.state, width);
+    assert_eq!(
+      collapsed_total,
+      dialog::visible_lines(&app.state, width, 200).2.len()
+    );
+
+    let (header_start, header_len, _) = *app
+      .state
+      .collapse_headers
+      .iter()
+      .find(|(_, _, bid)| *bid == id)
+      .expect("collapse header");
+    assert_eq!(header_len, 1);
+    assert!(
+      matches!(
+        app.on_mouse_down(2, header_start as u16 + 1),
+        Some(AppInput::LoadSubagentSession(bid, ref k)) if bid == id && k == key
+      ),
+      "展开时自动触发只读加载"
+    );
+    assert!(app.state.expanded_collapses.contains(&id));
+    assert!(app.state.dialog_selection.is_none());
+    assert!(matches!(
+      app.state.subagent_transcripts.get(key),
+      Some(TranscriptLoadState::Loading)
+    ));
+    let loading_total =
+      render_helpers::refresh_line_cache(&mut app.state, width);
+    assert_eq!(
+      loading_total,
+      dialog::visible_lines(&app.state, width, 200).2.len()
+    );
+    assert!(
+      dialog_visible_text(&app, width).contains("加载子会话轨迹…"),
+      "加载中提示内联显示"
+    );
+
+    app.load_subagent_session(id, key.to_string()).await;
+    assert!(matches!(
+      app.state.subagent_transcripts.get(key),
+      Some(TranscriptLoadState::Ready(_))
+    ));
+    let transcript_total =
+      render_helpers::refresh_line_cache(&mut app.state, width);
+    assert!(transcript_total > loading_total);
+    assert_eq!(
+      transcript_total,
+      dialog::visible_lines(&app.state, width, 200).2.len()
+    );
+    let text = dialog_visible_text(&app, width);
+    assert!(text.contains("task › 查询项目结构"));
+    assert!(text.contains("you › 子任务输入"));
+    assert!(text.contains("assistant › 轨迹回复"));
+    assert!(text.contains("result › 子代理最终回复"));
+    assert!(text.contains("outcome › completed"));
+    assert!(!text.contains("session ›"));
+    assert!(
+      text.find("task ›").unwrap() < text.find("you › 子任务输入").unwrap()
+    );
+    assert!(
+      text.find("assistant › 轨迹回复").unwrap()
+        < text.find("result ›").unwrap()
+    );
+    assert!(text.find("result ›").unwrap() < text.find("outcome ›").unwrap());
+
+    // 再次点击面板标题整体收起，缓存保留；再展开直接显示轨迹，无需二次展开轨迹
+    assert!(app.on_mouse_down(2, header_start as u16 + 1).is_none());
+    assert!(!app.state.expanded_collapses.contains(&id));
+    assert!(app.state.subagent_transcripts.contains_key(key));
+    assert_eq!(
+      render_helpers::refresh_line_cache(&mut app.state, width),
+      collapsed_total
+    );
+    assert!(!dialog_visible_text(&app, width).contains("you › 子任务输入"));
+    assert!(app.on_mouse_down(2, header_start as u16 + 1).is_none());
+    assert!(app.state.expanded_collapses.contains(&id));
+    assert_eq!(
+      render_helpers::refresh_line_cache(&mut app.state, width),
+      transcript_total
+    );
+    assert!(
+      dialog_visible_text(&app, width).contains("assistant › 轨迹回复"),
+      "缓存命中后轨迹直接展示"
+    );
+  }
+
+  // 场景：session_key 无对应转录文件；重复展开去重；切会话清空缓存。
+  // 预期：面板内显示读取失败行，不弹浮层；Loading 态不重复触发；历史重载清空缓存。
+  #[tokio::test]
+  async fn subagent_session_error_dedup_and_history_clear() {
+    let key = "test/sub/run_1/missing";
+    let (mut app, _dir, id) = app_with_subagent_bubble(Some(key), false).await;
+    let width = app.state.dialog_width;
+    let (header_start, _, _) = app
+      .state
+      .collapse_headers
+      .iter()
+      .find(|(_, _, bid)| *bid == id)
+      .copied()
+      .expect("collapse header");
+    app
+      .handle_input(AppInput::MouseDown(2, header_start as u16 + 1))
+      .await;
+    assert!(
+      app.state.expanded_collapses.contains(&id),
+      "header click should expand"
+    );
+    assert!(matches!(
+      app.state.subagent_transcripts.get(key),
+      Some(TranscriptLoadState::Error(_))
+    ));
+    assert!(app.state.overlay_text.is_none(), "错误内联显示，不弹浮层");
+    let text = dialog_visible_text(&app, width);
+    assert!(text.contains("task › 查询项目结构"));
+    assert!(text.contains("轨迹读取失败："));
+    assert!(!text.contains("session ›"));
+    assert_eq!(
+      render_helpers::refresh_line_cache(&mut app.state, width),
+      dialog::visible_lines(&app.state, width, 200).2.len()
+    );
+
+    // Loading 去重：Loading 中收起再展开不发起新加载
+    app
+      .state
+      .subagent_transcripts
+      .insert(key.into(), TranscriptLoadState::Loading);
+    assert!(app.on_mouse_down(2, header_start as u16 + 1).is_none());
+    assert!(
+      app.on_mouse_down(2, header_start as u16 + 1).is_none(),
+      "Loading 中重复展开不重复发起"
+    );
+
+    // 切会话重载历史：缓存与展开态一并清空
+    app.load_session_history().await;
+    assert!(app.state.subagent_transcripts.is_empty());
+    assert!(app.state.collapse_headers.is_empty());
+    assert!(app.state.expanded_collapses.is_empty());
+  }
+
+  // 场景：窄屏折行 + 非粘底视口下的折叠展开。
+  // 预期：行数缓存、渲染与两个命中区间严格同源；展开后视口行偏移随增量补偿，
+  // 原视口顶部的标题行保持在原位，不会跳动。
+  #[tokio::test]
+  async fn collapse_inline_narrow_screen_and_scroll_compensation() {
+    let key = "test/sub/run_1/narrow";
+    let (mut app, _dir, _) = app_with_subagent_bubble(Some(key), true).await;
+    // 先放 8 条填充消息，再放子代理气泡，使折叠标题落在会话末尾
+    app.state.chat.clear();
+    app.state.scroll.clear_cache();
+    app.state.expanded_collapses.clear();
+    for n in 0..8 {
+      app.state.chat.push(Body::User(format!("填充消息{n}")));
+    }
+    let id = app.state.chat.push(Body::ToolResult {
+      call_id: Some("c1".into()),
+      tool: "subagent".into(),
+      text: "子代理最终回复".into(),
+      is_error: false,
+      running: false,
+      subagent: Some(SubagentMeta {
+        task: Some("查询项目结构".into()),
+        outcome: Some("completed".into()),
+        session_key: Some(key.into()),
+      }),
+      lines_summary: None,
+    });
+    // 构造窄屏与极小视口（visible = height - 2 = 2 行）
+    app.state.dialog_area = Rect::new(0, 0, 60, 4);
+    app.prepare_frame(60, 4);
+    let width = app.state.dialog_width;
+    assert!(width < 40, "窄屏下折叠面板应折行");
+    let total = render_helpers::refresh_line_cache(&mut app.state, width);
+    let (header_start, header_len, _) = *app
+      .state
+      .collapse_headers
+      .iter()
+      .find(|(_, _, bid)| *bid == id)
+      .expect("collapse header");
+    assert!(header_len >= 1, "窄屏标题可折多行");
+    let max_offset = total.saturating_sub(app.dialog_visible_rows());
+    assert!(
+      header_start <= max_offset && max_offset < header_start + header_len,
+      "标题行应处于视口顶部附近"
+    );
+    app.state.scroll.follow_end = false;
+    app.state.scroll.offset = max_offset as u16;
+
+    // 点击顶部标题行展开，视口顶部应保持同一标题行
+    app.handle_input(AppInput::MouseDown(2, 1)).await;
+    assert!(app.state.expanded_collapses.contains(&id));
+    let expanded_total =
+      render_helpers::refresh_line_cache(&mut app.state, width);
+    assert_eq!(
+      expanded_total,
+      dialog::visible_lines(&app.state, width, expanded_total)
+        .2
+        .len(),
+      "窄屏展开后行数缓存与真实渲染一致"
+    );
+    assert_eq!(
+      usize::from(app.state.scroll.offset),
+      max_offset + expanded_total - total,
+      "非粘底视口应随展开行数补偿"
+    );
+    let expanded_text = dialog_visible_text(&app, width);
+    assert!(expanded_text.contains("task › 查询项目结构"));
+    assert!(!expanded_text.contains("session ›"));
+  }
+
+  /// 构造已绑定当前会话键、可渲染的测试 App。
+  fn live_app() -> (App, tempfile::TempDir) {
+    let (mut app, dir) = test_app();
+    app.state.status.session_key = "test".into();
+    app.state.dialog_area = Rect::new(0, 0, 100, 30);
+    app.prepare_frame(100, 30);
+    (app, dir)
+  }
+
+  fn subagent_start_frame(key: &str, call_id: &str) -> serde_json::Value {
+    serde_json::json!({
+      "kind": SUBAGENT_STARTED_NOTIFICATION,
+      "subagent_session_key": key,
+      "tool_call_id": call_id,
+    })
+  }
+
+  fn subagent_tool_start() -> AgentEvent {
+    AgentEvent::ToolExecutionStart {
+      tool_call_id: "c1".into(),
+      tool_name: "subagent".into(),
+      args: serde_json::json!({"task": "实时子任务"}),
+    }
+  }
+
+  fn stream_item(key: &str, event: AgentEvent) -> SubagentStreamItem {
+    SubagentStreamItem {
+      key: key.to_string(),
+      event: SubagentStreamEvent::Agent(Box::new(event)),
+    }
+  }
+
+  // 场景：通知到达 → 主动展开与粘底跟随 → 实时增量/流式替换 → AgentEnd 自动折叠。
+  // 预期：轨迹随事件增长、MessageUpdate 替换末块、结束后面板折叠但缓存保留终态。
+  #[tokio::test]
+  async fn subagent_live_stream_auto_expands_follows_and_collapses_on_end() {
+    let (mut app, _dir) = live_app();
+    let key = "test/sub/run_1/c1";
+    app.apply_event(&subagent_tool_start());
+    let id = app.state.chat.messages[0].id;
+
+    assert_eq!(
+      app
+        .on_subagent_session_started(&subagent_start_frame(key, "c1"))
+        .as_deref(),
+      Some(key)
+    );
+    assert!(app.state.expanded_collapses.contains(&id));
+    assert!(app.state.scroll.follow_end);
+    assert_eq!(app.state.live_subagent_sessions.get(key), Some(&id));
+    assert!(matches!(
+      &app.state.chat.messages[0].body,
+      Body::ToolResult { subagent: Some(meta), .. }
+        if meta.session_key.as_deref() == Some(key)
+    ));
+    // 重复通知不重复启动 listener
+    assert_eq!(
+      app.on_subagent_session_started(&subagent_start_frame(key, "c1")),
+      None
+    );
+
+    // 用户中途上滚脱离粘底后，后续轨迹更新不强制拉回
+    app.state.scroll.follow_end = false;
+    app.state.scroll.offset = 0;
+    app.apply_subagent_stream(stream_item(
+      key,
+      AgentEvent::MessageStart {
+        message: user_msg("实时输入"),
+      },
+    ));
+    app.apply_subagent_stream(stream_item(
+      key,
+      AgentEvent::MessageStart {
+        message: assistant_msg("草稿"),
+      },
+    ));
+    let partial = match assistant_msg("终稿") {
+      Message::Assistant(assistant) => Arc::new(assistant),
+      other => panic!("期望助手消息，实际 {other:?}"),
+    };
+    app.apply_subagent_stream(stream_item(
+      key,
+      AgentEvent::MessageUpdate { partial },
+    ));
+    assert!(!app.state.scroll.follow_end, "用户上滚后应尊重脱离粘底");
+    let text = match app.state.subagent_transcripts.get(key) {
+      Some(TranscriptLoadState::Ready(text)) => text.clone(),
+      other => panic!("应为 Ready，实际 {other:?}"),
+    };
+    assert!(text.contains("you › 实时输入"));
+    assert!(text.contains("assistant › 终稿"));
+    assert!(!text.contains("草稿"), "MessageUpdate 应替换末块而非追加");
+    let width = app.state.dialog_width;
+    assert_eq!(
+      render_helpers::refresh_line_cache(&mut app.state, width),
+      dialog::visible_lines(&app.state, width, 200).2.len()
+    );
+
+    // AgentEnd 全量校准并自动折叠，缓存保留终态文本
+    assert_eq!(
+      app.apply_subagent_stream(stream_item(
+        key,
+        AgentEvent::AgentEnd {
+          messages: vec![user_msg("实时输入"), assistant_msg("终稿")],
+          outcome: ra_agent::types::LoopOutcome::Completed,
+        },
+      )),
+      None
+    );
+    assert!(!app.state.expanded_collapses.contains(&id));
+    assert!(!app.state.live_subagent_sessions.contains_key(key));
+    assert!(matches!(app.state.subagent_transcripts.get(key),
+        Some(TranscriptLoadState::Ready(text)) if text.contains("assistant › 终稿")));
+    assert_eq!(
+      render_helpers::refresh_line_cache(&mut app.state, width),
+      dialog::visible_lines(&app.state, width, 200).2.len()
+    );
+  }
+
+  // 场景：通知早于父 ToolExecutionStart 到达（跨通道乱序）。
+  // 预期：通知仍启动 listener 并暂存，ToolExecutionStart 插入气泡后立即激活实时展示。
+  #[tokio::test]
+  async fn subagent_live_notification_before_tool_start_activates_on_start() {
+    let (mut app, _dir) = live_app();
+    let key = "test/sub/run_1/c1";
+    assert_eq!(
+      app.on_subagent_session_started(&subagent_start_frame(key, "c1")),
+      Some(key.to_string())
+    );
+    assert!(app.state.pending_subagent_starts.contains_key("c1"));
+    assert!(app.state.live_subagent_sessions.is_empty());
+
+    app.apply_event(&subagent_tool_start());
+    let id = app.state.chat.messages[0].id;
+    assert!(!app.state.pending_subagent_starts.contains_key("c1"));
+    assert_eq!(app.state.live_subagent_sessions.get(key), Some(&id));
+    assert!(app.state.expanded_collapses.contains(&id));
+  }
+
+  // 场景：广播滞后回落只读全量重同步，切换会话清空全部实时态。
+  // 预期：Lagged 返回待同步 key，resync 写入磁盘终态；切会话后无残留订阅/缓存。
+  #[tokio::test]
+  async fn subagent_live_lagged_resync_and_session_switch_clear() {
+    let (mut app, dir) = live_app();
+    let key = "test/sub/run_1/c1";
+    app.apply_event(&subagent_tool_start());
+    assert_eq!(
+      app.on_subagent_session_started(&subagent_start_frame(key, "c1")),
+      Some(key.to_string())
+    );
+    let lagged = SubagentStreamItem {
+      key: key.to_string(),
+      event: SubagentStreamEvent::Lagged,
+    };
+    assert_eq!(app.apply_subagent_stream(lagged), Some(key.to_string()));
+
+    let sessions = dir.path().join(".ribo/sessions");
+    ra_harness::JsonlSessionStore::new(&sessions)
+      .append(
+        key,
+        "run_1",
+        &[user_msg("磁盘输入"), assistant_msg("磁盘回复")],
+      )
+      .await
+      .expect("write subagent transcript");
+    app.resync_subagent_session(key).await;
+    assert!(matches!(app.state.subagent_transcripts.get(key),
+        Some(TranscriptLoadState::Ready(text)) if text.contains("assistant › 磁盘回复")));
+
+    app.state.status.session_key = "other".into();
+    app.load_session_history().await;
+    assert!(app.state.live_subagent_sessions.is_empty());
+    assert!(app.state.live_subagent_listeners.is_empty());
+    assert!(app.state.live_subagent_blocks.is_empty());
+    assert!(app.state.pending_subagent_starts.is_empty());
+    assert!(app.state.subagent_transcripts.is_empty());
+  }
+
+  // 场景：真实 mock 装配下父模型派生 subagent，事件泵消费通知与子会话事件流。
+  // 预期：子代理启动即自动展开并实时出现轨迹，子 AgentEnd 后自动折叠且终态缓存保留。
+  #[tokio::test]
+  async fn subagent_live_end_to_end_auto_expands_and_collapses() {
+    let parent_step = MockStep::Complete(Arc::new(|_| {
+      let mut message = AssistantMessage::empty("mock", "mock-model", 0);
+      message.content = vec![Content::ToolCall(ra_core::message::ToolCall {
+        id: "call_live".into(),
+        name: "subagent".into(),
+        arguments: serde_json::json!({"task": "实时端到端子任务"}),
+        signature: None,
+        namespace: None,
+      })];
+      (StopReason::ToolUse, message)
+    }));
+    let child_step = MockStep::Complete(Arc::new(|_| {
+      let mut message = AssistantMessage::empty("mock", "mock-model", 0);
+      message.content = vec![Content::Text(TextContent {
+        content: "子代理实时结论".into(),
+        signature: None,
+      })];
+      (StopReason::Stop, message)
+    }));
+    let final_step = MockStep::Complete(Arc::new(|_| {
+      let mut message = AssistantMessage::empty("mock", "mock-model", 0);
+      message.content = vec![Content::Text(TextContent {
+        content: "父最终结论".into(),
+        signature: None,
+      })];
+      (StopReason::Stop, message)
+    }));
+    let (mut app, _dir) =
+      test_app_with_steps(vec![parent_step, child_step, final_step]);
+    app.prepare_startup().await;
+    app.state.dialog_area = Rect::new(0, 0, 100, 30);
+    app.prepare_frame(100, 30);
+    let mut sources = app.take_event_sources();
+    input_view::set_editor_text(&app.state, "启动子代理");
+    assert!(turn_ctl::submit(&mut app.state, &app.session));
+
+    let mut saw_expanded = false;
+    let mut saw_child_text = false;
+    let deadline =
+      tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+      tokio::select! {
+        event = sources.events.recv() => {
+          match event {
+            Ok(first) => app
+              .process_event_batch_from(first, &mut sources.events)
+              .await,
+            Err(_) => break,
+          }
+        }
+        frame = sources.subagent_notifications.recv() => {
+          if let Ok(frame) = frame
+            && let Some(key) = app.on_subagent_session_started(&frame)
+          {
+            app.spawn_subagent_stream_listener(
+              key.clone(),
+              sources.subagent_stream_tx.clone(),
+            );
+            app.resync_subagent_session(&key).await;
+          }
+        }
+        item = sources.subagent_stream.recv() => {
+          if let Some(item) = item {
+            let resync = app.apply_subagent_stream(item);
+            if let Some(key) = resync {
+              app.resync_subagent_session(&key).await;
+            }
+          }
+        }
+        // 周期唤醒以检查 deadline 与退出条件，避免静默时 select 永久挂起
+        _ = tokio::time::sleep(std::time::Duration::from_millis(20)) => {}
+      }
+      if !app.state.expanded_collapses.is_empty() {
+        saw_expanded = true;
+      }
+      if app.state.subagent_transcripts.values().any(|state| {
+        matches!(state, TranscriptLoadState::Ready(text) if text.contains("子代理实时结论"))
+      }) {
+        saw_child_text = true;
+      }
+      if !app.state.status.in_flight
+        && app.state.live_subagent_sessions.is_empty()
+        && saw_expanded
+        && saw_child_text
+      {
+        break;
+      }
+    }
+    assert!(saw_expanded, "子代理运行期间折叠面板应自动展开");
+    assert!(saw_child_text, "应实时收到子代理轨迹文本");
+    assert!(
+      app.state.live_subagent_sessions.is_empty(),
+      "子代理结束后实时态应清空"
+    );
+    assert!(
+      app.state.expanded_collapses.is_empty(),
+      "子代理结束后应自动折叠"
+    );
+    assert!(
+      app.state.subagent_transcripts.values().any(|state| {
+        matches!(state, TranscriptLoadState::Ready(text)
+          if text.contains("assistant › 子代理实时结论"))
+      }),
+      "折叠后子代理终态轨迹仍应缓存"
+    );
+  }
+
+  // 场景：子事件流完全漏订阅，父 ToolExecutionEnd 带子会话 key 到达。
+  // 预期：异步只读校准终态并自动折叠，不依赖子事件流。
+  #[tokio::test]
+  async fn subagent_live_parent_tool_end_finalizes_without_child_events() {
+    let (mut app, dir) = live_app();
+    let key = "test/sub/run_1/c1";
+    let sessions = dir.path().join(".ribo/sessions");
+    ra_harness::JsonlSessionStore::new(&sessions)
+      .append(
+        key,
+        "run_1",
+        &[user_msg("子任务输入"), assistant_msg("兜底结论")],
+      )
+      .await
+      .expect("write subagent transcript");
+
+    app.apply_event(&subagent_tool_start());
+    let id = app.state.chat.messages[0].id;
+    app.on_subagent_session_started(&subagent_start_frame(key, "c1"));
+    assert!(app.state.expanded_collapses.contains(&id));
+
+    app.apply_event(&AgentEvent::ToolExecutionEnd {
+      tool_call_id: "c1".into(),
+      tool_name: "subagent".into(),
+      result: Arc::new(ra_tools::types::ToolExecutionResult {
+        content: vec![ra_tools::types::ToolOutput::Text(TextContent {
+          content: "兜底结论".into(),
+          signature: None,
+        })],
+        details: Some(serde_json::json!({
+          "outcome": "completed",
+          "subagent_session_key": key,
+        })),
+        ..Default::default()
+      }),
+      is_error: false,
+    });
+    let keys = std::mem::take(&mut app.state.pending_finalize_subagents);
+    assert!(keys.contains(key));
+    for pending in keys {
+      app.finalize_live_subagent(&pending).await;
+    }
+    assert!(!app.state.expanded_collapses.contains(&id));
+    assert!(app.state.live_subagent_sessions.is_empty());
+    assert!(matches!(app.state.subagent_transcripts.get(key),
+        Some(TranscriptLoadState::Ready(text)) if text.contains("assistant › 兜底结论")));
   }
 }

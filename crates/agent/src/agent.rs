@@ -14,6 +14,7 @@ use crate::{
   emit::{BroadcastEmitter, DualEmitter, SessionEventHub},
   error::session_not_found,
   events::AgentEvent,
+  session_meta::SessionKind,
   traits::{Agent, AgentEmitter, SessionProvider, user_text_message},
   types::{CheckpointSink, LoopConfig, LoopDeps, RunAttribution},
   usage::{BudgetConfig, UsageSnapshot},
@@ -35,6 +36,12 @@ pub struct BaseAgent {
   budget: BudgetConfig,
   /// 回合前显式规划开关；由装配层从 `[session] planning` 注入，默认关闭。
   planning: bool,
+  /// 失败触发的反思阶段开关；由装配层从 `[session] reflection` 注入。
+  reflection: bool,
+  /// 本会话工具失败经验注入开关；由装配层从 `[session] tool_notes` 注入。
+  tool_notes: bool,
+  /// 单次生成的最大输出 token 数；由装配层从默认模型声明注入。
+  max_output_tokens: Option<u64>,
   /// 审批通道；由装配层按交互形态注入，`None` = 非交互（Ask fail-closed）。
   approval: Option<Arc<dyn ra_tools::approval::ApprovalChannel>>,
 }
@@ -52,6 +59,9 @@ impl BaseAgent {
       checkpoint: None,
       budget: BudgetConfig::default(),
       planning: false,
+      reflection: false,
+      tool_notes: false,
+      max_output_tokens: None,
       approval: None,
     }
   }
@@ -90,6 +100,30 @@ impl BaseAgent {
     self
   }
 
+  /// 开启失败触发的反思阶段（builder 风格，消费并返回自身）。
+  ///
+  /// 由装配层从 `[session] reflection` 注入；未调用时默认关闭。
+  pub fn with_reflection(mut self, reflection: bool) -> Self {
+    self.reflection = reflection;
+    self
+  }
+
+  /// 开启本会话工具失败经验注入（builder 风格，消费并返回自身）。
+  ///
+  /// 由装配层从 `[session] tool_notes` 注入；未调用时默认关闭。
+  pub fn with_tool_notes(mut self, tool_notes: bool) -> Self {
+    self.tool_notes = tool_notes;
+    self
+  }
+
+  /// 注入单次生成的最大输出 token 数（builder 风格，消费并返回自身）。
+  ///
+  /// 由装配层从默认模型的 `max_tokens` 注入；`None` 时沿用提供方默认。
+  pub fn with_max_output_tokens(mut self, max_tokens: Option<u64>) -> Self {
+    self.max_output_tokens = max_tokens;
+    self
+  }
+
   /// 注入审批通道（builder 风格，消费并返回自身）。
   ///
   /// 由装配层按交互形态注入；未调用时 `None` = 非交互模式，工具执行
@@ -123,6 +157,35 @@ impl BaseAgent {
   pub fn with_session_event_hub(mut self, hub: SessionEventHub) -> Self {
     self.session_events = hub;
     self
+  }
+
+  /// 公共 `LoopConfig` 装配入口：`prompt_messages` 与 `continue_run` 共用。
+  ///
+  /// 子代理会话强制关闭 `planning` / `reflection` / `tool_notes`：反思与
+  /// 修订计划都按普通助手消息落库并进 `LoopReport.new_messages`，而被
+  /// `extract_reply` 取为最终答案的正是最后一条有文本的助手消息；关闭
+  /// 三开关可覆盖装配层注入值，保证子任务结果不被计划 / 反思文本覆盖。
+  fn loop_config(
+    &self,
+    session: &crate::session::Session,
+    attribution: RunAttribution,
+  ) -> LoopConfig {
+    let subagent = session.kind() == SessionKind::Subagent;
+    let mut config = LoopConfig::for_session(session)
+      .with_attribution(attribution)
+      .with_max_iterations(self.max_iterations)
+      .with_budget(self.budget.clone())
+      .with_planning(!subagent && self.planning)
+      .with_reflection(!subagent && self.reflection)
+      .with_tool_notes(!subagent && self.tool_notes)
+      .with_max_output_tokens(self.max_output_tokens);
+    if let Some(sink) = &self.checkpoint {
+      config = config.with_checkpoint(sink.clone());
+    }
+    if let Some(channel) = &self.approval {
+      config = config.with_approval(channel.clone());
+    }
+    config
   }
 
   /// 订阅指定会话的事件流（broadcast 扇出，多订阅方各自持副本）。
@@ -206,19 +269,7 @@ impl BaseAgent {
       attribution.session_key = Some(session_key.to_string());
     }
 
-    let config = LoopConfig::for_session(&session)
-      .with_attribution(attribution)
-      .with_max_iterations(self.max_iterations)
-      .with_budget(self.budget.clone())
-      .with_planning(self.planning);
-    let config = match self.checkpoint.clone() {
-      Some(sink) => config.with_checkpoint(sink),
-      None => config,
-    };
-    let config = match self.approval.clone() {
-      Some(channel) => config.with_approval(channel),
-      None => config,
-    };
+    let config = self.loop_config(&session, attribution);
 
     let emitter: Arc<dyn AgentEmitter> = Arc::new(DualEmitter::new(
       self.emitter.clone(),
@@ -257,19 +308,7 @@ impl BaseAgent {
     if attribution.session_key.is_none() {
       attribution.session_key = Some(session_key.to_string());
     }
-    let config = LoopConfig::for_session(&session)
-      .with_attribution(attribution)
-      .with_max_iterations(self.max_iterations)
-      .with_budget(self.budget.clone())
-      .with_planning(self.planning);
-    let config = match self.checkpoint.clone() {
-      Some(sink) => config.with_checkpoint(sink),
-      None => config,
-    };
-    let config = match self.approval.clone() {
-      Some(channel) => config.with_approval(channel),
-      None => config,
-    };
+    let config = self.loop_config(&session, attribution);
     let emitter: Arc<dyn AgentEmitter> = Arc::new(DualEmitter::new(
       self.emitter.clone(),
       self.session_events.clone(),
@@ -693,5 +732,89 @@ mod tests {
       .await
       .expect("再次运行正常");
     assert!(matches!(rx.try_recv(), Ok(AgentEvent::AgentStart)));
+  }
+
+  // 场景：子会话强制关闭 planning / reflection / tool_notes，
+  // prompt_messages 与 continue_run 两条入口共用同一 LoopConfig 装配函数。
+  // 预期：子会话三个开关恒为 false，回合只产出最终答案（不被计划 /
+  // 反思文本覆盖）；用户会话仍保留装配层注入的三个开关。
+  #[tokio::test]
+  async fn subagent_disables_reasoning_flags_on_both_entries() {
+    let sessions = Arc::new(SessionManager::new());
+    let deps = make_deps(
+      mock_gateway(vec![
+        complete_step(StopReason::Stop, text_assistant("final answer")),
+        complete_step(StopReason::Stop, text_assistant("second answer")),
+      ]),
+      Arc::new(MockTools::new(ToolBehavior::Ok)),
+    );
+    let agent = BaseAgent::new(deps, sessions.clone())
+      .with_planning(true)
+      .with_reflection(true)
+      .with_tool_notes(true);
+
+    let sub = sessions
+      .get_or_create_with_usage(
+        "parent/sub/1",
+        Arc::new(crate::usage::UsageLedger::new()),
+        SessionKind::Subagent,
+        Some("parent".to_string()),
+      )
+      .await
+      .expect("创建子会话");
+    let sub_cfg = agent.loop_config(&sub, RunAttribution::new());
+    assert!(
+      !sub_cfg.planning && !sub_cfg.reflection && !sub_cfg.tool_notes,
+      "子会话三开关应强制关闭"
+    );
+    let user = sessions
+      .get_or_create("parent")
+      .await
+      .expect("创建用户会话");
+    let user_cfg = agent.loop_config(&user, RunAttribution::new());
+    assert!(
+      user_cfg.planning && user_cfg.reflection && user_cfg.tool_notes,
+      "用户会话应保留装配层开关"
+    );
+
+    let first = agent
+      .prompt_messages(
+        "parent/sub/1",
+        vec![crate::traits::user_text_message("任务")],
+        RunAttribution::new(),
+      )
+      .await
+      .expect("prompt_messages 成功");
+    assert_eq!(first.len(), 2, "子会话不应产出计划或反思消息");
+    assert_eq!(assistant_reply_text(&first), "final answer");
+
+    sub.append_messages(&[crate::traits::user_text_message("继续")]);
+    let second = agent
+      .continue_run("parent/sub/1", RunAttribution::new())
+      .await
+      .expect("continue_run 成功");
+    assert_eq!(assistant_reply_text(&second), "second answer");
+  }
+
+  /// 取最后一条有文本的助手消息正文（与 `extract_reply` 同口径）。
+  fn assistant_reply_text(messages: &[Message]) -> String {
+    for message in messages.iter().rev() {
+      if let Message::Assistant(assistant) = message {
+        let text: String = assistant
+          .content
+          .iter()
+          .filter_map(|block| match block {
+            ra_core::message::Content::Text(text) => {
+              Some(text.content.as_str())
+            }
+            _ => None,
+          })
+          .collect();
+        if !text.is_empty() {
+          return text;
+        }
+      }
+    }
+    String::new()
   }
 }

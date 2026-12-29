@@ -45,7 +45,8 @@ impl HarnessConfig {
   /// 长期记忆目录（`data_dir/memory`）。
   ///
   /// 该值即 [`FileMemoryStore::new`](crate::memory::FileMemoryStore::new)
-  /// 的入参；CLI 装配层以 `harness.root/memory` 使用同一语义。
+  /// 的入参；CLI 装配层以 `harness.root/.ribo` 作为 `data_dir` 传入，
+  /// 最终落 `<harness.root>/.ribo/memory`，与 `sessions_dir` 同属内部产物。
   pub fn memory_dir(&self) -> PathBuf {
     self.data_dir.join("memory")
   }
@@ -72,8 +73,8 @@ impl Default for ContextConfig {
 
 /// 压缩配置。
 ///
-/// 默认**关闭**：阈值触发后若未配置摘要模型会静默滑窗丢弃历史，
-/// 属高影响行为，必须由应用显式开启。
+/// 默认**关闭**：阈值触发后若未开启摘要（未配置摘要模型时使用主模型）
+/// 会显著增加 token 消耗，属高影响行为，必须由应用显式开启。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CompactionConfig {
@@ -81,22 +82,30 @@ pub struct CompactionConfig {
   pub enabled: bool,
   /// 触发比例：估算 token 超过 `context_window * trigger_ratio` 时触发。
   pub trigger_ratio: f64,
-  /// 保留最近多少个 user 轮（含该轮的全部助手/工具消息）。
-  pub keep_recent_turns: usize,
-  /// 摘要模型；`None` 时压缩退化为纯滑窗（不调用 LLM）。
+  /// recent 保留预算占可用输入预算的比例（默认 0.25，范围 `[0.05, 0.90]`）。
+  ///
+  /// 切分按 token 预算从尾部选择安全边界，不再按固定轮数。
+  pub keep_recent_ratio: f64,
+  /// 摘要模型；`None` 时使用当前主模型摘要。
   pub summarizer_model: Option<ModelId>,
   /// 摘要最大字符数（超出按字符截断，不按 token）。
   pub max_summary_chars: usize,
   /// 滞回比率：估算需达到上次触发的该倍数才重算（默认 1.10，范围 `[1,10]`）。
   pub hysteresis_ratio: f64,
-  /// 触发压缩后的冷却轮数（默认 2）：冷却期复用摘要、不调用 LLM。
-  pub cooldown_turns: u32,
+  /// 两次有效压缩动作之间的最小判定间隔（默认 2）：冷却期复用摘要、不调用 LLM。
+  ///
+  /// 压缩判定在每次请求装配前运行，该值按判定次数计。
+  pub cooldown_checks: u32,
   /// 是否启用增量压缩（默认 true）；关闭则每次全量摘要。
   pub enable_incremental: bool,
   /// 每 N 次增量后强制全量重建（默认 8，范围 `[1,32]`；1 = 每次全量）。
   pub incremental_rebuild_every: u32,
-  /// 摘要输入 token 上限（默认 0 = 自动取模型窗口 70%）。
+  /// 摘要输入 token 上限（默认 0 = 自动取 `min(模型窗口 70%, 可用输入预算)`）。
   pub max_summary_input_tokens: usize,
+  /// 摘要链路总截止时间（秒，默认 120，范围 `[5, 600]`）。
+  ///
+  /// 整条降级链（指定模型 → 主模型）共享该时限，不按候选模型分别计时。
+  pub summary_timeout_secs: u64,
 }
 
 impl Default for CompactionConfig {
@@ -105,14 +114,15 @@ impl Default for CompactionConfig {
       // 保守默认：未显式开启绝不丢弃历史
       enabled: false,
       trigger_ratio: 0.75,
-      keep_recent_turns: 4,
+      keep_recent_ratio: 0.25,
       summarizer_model: None,
       max_summary_chars: 2048,
       hysteresis_ratio: 1.10,
-      cooldown_turns: 2,
+      cooldown_checks: 2,
       enable_incremental: true,
       incremental_rebuild_every: 8,
       max_summary_input_tokens: 0,
+      summary_timeout_secs: 120,
     }
   }
 }
@@ -127,15 +137,16 @@ mod tests {
     let config = CompactionConfig::default();
     assert!(!config.enabled);
     assert_eq!(config.trigger_ratio, 0.75);
-    assert_eq!(config.keep_recent_turns, 4);
+    assert!((config.keep_recent_ratio - 0.25).abs() < f64::EPSILON);
     assert!(config.summarizer_model.is_none());
     assert_eq!(config.max_summary_chars, 2048);
     // 新增字段默认值
     assert!((config.hysteresis_ratio - 1.10).abs() < f64::EPSILON);
-    assert_eq!(config.cooldown_turns, 2);
+    assert_eq!(config.cooldown_checks, 2);
     assert!(config.enable_incremental);
     assert_eq!(config.incremental_rebuild_every, 8);
     assert_eq!(config.max_summary_input_tokens, 0);
+    assert_eq!(config.summary_timeout_secs, 120);
   }
 
   /// 默认 `ContextConfig` 的环境段开启、压缩配置默认。

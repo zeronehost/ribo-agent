@@ -4,12 +4,14 @@
 
 `[tools] builtin_enabled = true`（默认）时注册以下 13 个工具。其中 `echo` 仅在开发环境（`#[cfg(debug_assertions)]`，即 debug 构建）注册，用于工具调用链路自检；发布构建（release）中不存在该工具，模型无法调用。
 
+内置工具按域拆为 `builtin.core`、`builtin.fs`、`builtin.skills` 三个原生插件（实现见 `ra-builtin-plugins`），由 `ra-cli` 装配层构造 `NativePluginContext` 后经 `register_host_extensions` 与外置原生插件统一注册。内置插件排在宿主列表首位先占名；外部插件与内置工具同名时装配失败并报 `sdk.extension_failed`，原始 `tool.already_registered` 保留在 source 链。工具名、参数 schema、错误码与沙箱语义不变。可用 `[tools].enabled_plugins` 或 `[tools].profile` 按插件 id 启停这些原生插件，详见[配置详解](./configuration.md#toolsenabled_plugins)。
+
 | 工具 | 用途 |
 | :--- | :--- |
 | `calculator` | 表达式计算 |
 | `echo` | 回显输入；**仅限开发环境**（debug 构建），发布构建不注册 |
 | `current_time` | 获取当前时间 |
-| `read` | 按行窗口读取 UTF-8 文本文件（支持 offset / limit 分页） |
+| `read` | 按行窗口读取 UTF-8 文本文件（支持 offset / limit 分页；单次最多 400 行 / 32 KiB，先到者生效，未及文末时附续读 offset） |
 | `write` | 写入文件（覆盖语义，`create_dirs` 控制是否创建父目录） |
 | `edit` | 精确文本替换（`old` 唯一匹配或 `replace_all=true`） |
 | `ls` | 列出目录 |
@@ -20,6 +22,15 @@
 | `move` | 移动 / 重命名（同沙箱内，目标存在须 `overwrite=true`） |
 | `copy` | 复制文件 / 目录树（同沙箱内，不跟随符号链接） |
 | `skill_read` | 按名读取技能正文（技能描述懒加载） |
+
+### 主会话级工具（plan / ask_user）
+
+装配层另外向主会话注册两个模型按需调用的工具，不在内置插件清单内、不受 `[tools].enabled_plugins` / `profile` 影响，也不出现在子代理工具白名单中：
+
+| 工具 | 注册条件 | 用途 |
+| :--- | :--- | :--- |
+| `plan` | `[session] planning = true` | 提交目标与带状态步骤（`pending` / `in_progress` / `done` / `error`），可重复调用更新计划；详见[配置详解](./configuration.md#sessionplanning) |
+| `ask_user` | 固定注册 | 向用户提问或给出选项（宿主强制追加自定义项），回答回灌模型；已有计划时提示重新规划；详见[人类参与提问](./hooks.md#人类参与提问) |
 
 ### 文件生命周期工具（mkdir / rm / move / copy）
 

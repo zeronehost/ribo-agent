@@ -19,7 +19,9 @@ ra-agent = { workspace = true }
 ra-provider = { workspace = true }
 ra-harness = { workspace = true }
 ra-tools = { workspace = true }
+ra-config = { workspace = true }
 ra-sdk = { workspace = true }
+ra-builtin-plugins = { workspace = true }
 ra-plugins = { workspace = true }
 ra-server = { workspace = true }
 clap = { workspace = true }

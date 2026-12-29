@@ -9,7 +9,9 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use ra_tools::approval::{ApprovalChannel, ApprovalOutcome, ApprovalRequest};
+use ra_tools::approval::{
+  ApprovalChannel, ApprovalOutcome, ApprovalRequest, HumanAnswer,
+};
 use tokio::sync::{mpsc, oneshot};
 
 /// 审批通道桥：通道 trait 端与主循环端共享的 pending 表。
@@ -105,6 +107,14 @@ impl ApprovalChannel for ApprovalBridge {
     }
     Some(outcome)
   }
+
+  async fn ask(&self, req: ApprovalRequest) -> Option<HumanAnswer> {
+    // 复用同一挂起表与请求流；只接受 Answer 回执，其他动作视为通道失配。
+    match self.request(req).await? {
+      ApprovalOutcome::Answer(answer) => Some(answer),
+      _ => None,
+    }
+  }
 }
 
 /// 解析审批应答行：`/approve` `/deny`（可选备注）与
@@ -194,6 +204,7 @@ mod tests {
           args_display: "{}".to_string(),
           suggested_edit: None,
           reason: String::new(),
+          question: None,
         })
         .await
     });
@@ -230,6 +241,7 @@ mod tests {
         args_display: "{}".to_string(),
         suggested_edit: None,
         reason: String::new(),
+        question: None,
       })
       .await;
     assert!(outcome.is_none(), "closed main loop must signal failure");

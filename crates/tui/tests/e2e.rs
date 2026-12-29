@@ -18,6 +18,10 @@ use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 struct SessionOutput {
   /// 进程退出码。
   exit_code: Option<u32>,
+  /// 进程死因信号（None = 正常退出）；portable-pty 对信号死亡的
+  /// `exit_code()` 报 `unwrap_or(1)`，仅看退出码会把信号死亡误判为
+  /// 退出码 1——断言信息必须同时携带 signal。
+  signal: Option<String>,
   /// 全量输出字节（含 ANSI 序列）。
   output: Vec<u8>,
 }
@@ -94,15 +98,15 @@ fn drive_tui(
 
   // 总超时窗口：超时后发 Ctrl-C（raw mode 下字节 0x03）请求退出
   let deadline = Instant::now() + total_timeout;
-  let mut exit_code: Option<u32> = None;
+  let mut exit_status: Option<portable_pty::ExitStatus> = None;
   while Instant::now() < deadline {
     if let Some(status) = child.try_wait().expect("try_wait") {
-      exit_code = Some(status.exit_code());
+      exit_status = Some(status);
       break;
     }
     std::thread::sleep(Duration::from_millis(100));
   }
-  if exit_code.is_none() {
+  if exit_status.is_none() {
     // 超时兜底：Ctrl-C 触发优雅退出（模拟用户中断）
     let mut guard = writer.lock().expect("writer lock");
     let _ = guard.write_all(&[0x03]);
@@ -111,7 +115,7 @@ fn drive_tui(
     let deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < deadline {
       if let Some(status) = child.try_wait().expect("try_wait") {
-        exit_code = Some(status.exit_code());
+        exit_status = Some(status);
         break;
       }
       std::thread::sleep(Duration::from_millis(100));
@@ -120,16 +124,20 @@ fn drive_tui(
 
   // 兜底：进程仍存活则强制终止，杜绝孤儿进程与无限等待。用 try_wait
   // 轮询而非 wait()，避免 kill 失败时再次阻塞。
-  if exit_code.is_none() {
+  if exit_status.is_none() {
     let _ = child.kill();
     for _ in 0..20 {
       if let Some(status) = child.try_wait().expect("try_wait") {
-        exit_code = Some(status.exit_code());
+        exit_status = Some(status);
         break;
       }
       std::thread::sleep(Duration::from_millis(100));
     }
   }
+  let exit_code = exit_status.as_ref().map(|s| s.exit_code());
+  let signal = exit_status
+    .as_ref()
+    .and_then(|s| s.signal().map(str::to_owned));
 
   // 限时抽干已收到的输出：不依赖 reader 线程结束（EOF 不保证）。
   let mut output = Vec::new();
@@ -151,7 +159,11 @@ fn drive_tui(
   drop(writer);
   drop(pair.master);
   drop(reader_thread); // detach，避免无限等待
-  SessionOutput { exit_code, output }
+  SessionOutput {
+    exit_code,
+    signal,
+    output,
+  }
 }
 
 /// 剥离 ANSI CSI 序列与控制字符，重建可读文本供断言使用。
@@ -196,8 +208,10 @@ fn pty_exit_restores_terminal() {
   assert_eq!(
     session.exit_code,
     Some(0),
-    "Ctrl-C 应优雅退出（退出码 0）；输出预览：{:?}",
-    output.chars().take(600).collect::<String>()
+    "Ctrl-C 应优雅退出（退出码 0）；signal={:?}；输出头预览：{:?}；输出尾预览：{:?}",
+    session.signal,
+    output.chars().take(400).collect::<String>(),
+    output.chars().rev().take(600).collect::<String>()
   );
   assert!(
     output.contains("\x1b[?1049h"),
@@ -208,6 +222,19 @@ fn pty_exit_restores_terminal() {
     output.contains("\x1b[?1049l"),
     "退出应恢复终端（LeaveAlternateScreen）"
   );
+  // Windows 下 crossterm 通过 Win32 控制台模式开关鼠标捕获，不写 ANSI 序列；
+  // Unix 下以标准 DEC 私有模式序列开关，可在原始输出中直接核验。
+  #[cfg(not(windows))]
+  {
+    assert!(
+      output.contains("\x1b[?1000h"),
+      "启动应显式开启鼠标捕获（EnableMouseCapture）"
+    );
+    assert!(
+      output.contains("\x1b[?1000l"),
+      "退出应关闭鼠标捕获，避免终端残留捕获状态"
+    );
+  }
   assert!(
     plain(&session.output).contains("对话"),
     "对话区应渲染（标题出现）"
@@ -228,12 +255,34 @@ fn pty_cjk_and_emoji_input() {
   assert_eq!(
     session.exit_code,
     Some(0),
-    "中文输入后 Ctrl-C 应优雅退出；输出预览：{:?}",
-    output.chars().take(600).collect::<String>()
+    "中文输入后 Ctrl-C 应优雅退出；signal={:?}；输出头预览：{:?}；输出尾预览：{:?}",
+    session.signal,
+    output.chars().take(400).collect::<String>(),
+    output.chars().rev().take(600).collect::<String>()
   );
   assert!(
     plain(&session.output).contains("你好"),
     "中文应经编辑器进入对话气泡（mock 回合 MessageStart 回显），实际含：{}",
     plain(&session.output).chars().take(300).collect::<String>()
+  );
+}
+
+// 场景：连续输入多行消息使对话溢出 → 验证框架滚动条（滑块 / 轨道）可见。
+#[test]
+fn pty_dialog_scrollbar_is_rendered() {
+  let dir = tempfile::tempdir().expect("temp dir");
+  let long_line = "滚动条溢出测试".repeat(20);
+  let mut inputs: Vec<Vec<u8>> = Vec::new();
+  for _ in 0..6 {
+    inputs.push(format!("{long_line}\r").into_bytes());
+  }
+  let refs: Vec<&[u8]> = inputs.iter().map(Vec::as_slice).collect();
+  let session = drive_tui(dir.path(), &refs, Duration::from_secs(8));
+  let text = plain(&session.output);
+  assert_eq!(session.exit_code, Some(0), "Ctrl-C 应优雅退出");
+  assert!(
+    text.contains('█') && text.contains('│'),
+    "对话溢出时框架滚动条应渲染滑块与轨道；实际文本尾部：{}",
+    text.chars().rev().take(600).collect::<String>()
   );
 }

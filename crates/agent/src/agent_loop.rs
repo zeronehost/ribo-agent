@@ -22,6 +22,7 @@ use ra_core::{
     AssistantMessage, Content, Message, StopReason, TextContent, ToolCall,
     ToolResultMessage,
   },
+  redact::redact_text,
   utils::time::now_ms,
 };
 use ra_provider::{
@@ -37,11 +38,15 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
   error::{
-    budget_exceeded, context_build_error, max_iterations, session_busy,
-    tool_exec_error,
+    budget_exceeded, context_build_error, max_iterations, repeated_truncation,
+    session_busy, tool_exec_error,
   },
   events::AgentEvent,
-  planning::{PlanOutcome, plan_phase},
+  human::append_replan_instruction_to_results,
+  planning::plan_markdown_text,
+  reflection::{
+    ReflectionOutcome, latest_plan_goal, reflect_phase, should_reflect,
+  },
   session::Session,
   traits::{AgentEmitter, ToolProvider},
   turn_state::{TurnFinish, TurnPhase, TurnTracker},
@@ -56,6 +61,8 @@ struct FinalizedToolCall {
   index: usize,
   tool_call_id: String,
   tool_name: String,
+  /// 源参数是否为空对象：空参数 + 入参错误通常意味着输出被上限截断。
+  arguments_was_empty: bool,
   result: RiboResult<ToolExecutionResult>,
 }
 
@@ -78,7 +85,8 @@ struct ExecutedToolBatch {
 /// - 会话忙（重入拒绝，CAS / `try_lock` 双检查）：`agent.session_busy`；
 /// - 空 input 且转录不可续跑：`agent.context_build_error`；
 /// - 上下文构建失败：透传 `agent.context_build_error`；
-/// - 超过 `max_iterations`：`agent.max_iterations`。
+/// - 超过 `max_iterations`：`agent.max_iterations`；
+/// - 连续多轮输出截断导致工具参数无效：`agent.repeated_truncation`。
 ///
 /// 失败路径同样会把已产出消息写回转录（消息不丢失），并复位会话
 /// 运行状态。
@@ -191,80 +199,9 @@ pub async fn run_agent_loop(
     msgs.push(message.clone());
   }
 
-  // 规划阶段：开关开启时在进入工具循环前先产出结构化计划。
-  // 计划与普通助手消息走同一 MessageStart / MessageEnd 事件对，UI 无需
-  // 新增处理；追加进 msgs（收尾统一写回转录）与 context.messages（下一
-  // 轮 LLM 请求自然包含）。取消经 Err 透传：与循环内取消同一出口，终止
-  // 整个回合——此时在统一收尾之前，需与上下文构建失败路径同样手动清理。
-  if config.planning {
-    match plan_phase(deps, &context, config).await {
-      Ok(PlanOutcome::Planned(plan)) => {
-        let plan = *plan;
-        if let Message::Assistant(assistant) = &plan {
-          // 规划消耗计入预算：第一轮轮首检查自然包含规划成本。
-          // usage 取自 plan.message.usage；compat 关 usage 的 provider
-          // 该字段为全 0，与既有路径「0 记账」同口径。
-          config
-            .usage
-            .record_assistant(&assistant.usage, &assistant.model);
-        }
-        emitter
-          .emit(AgentEvent::MessageStart {
-            message: plan.clone(),
-          })
-          .await;
-        emitter
-          .emit(AgentEvent::MessageEnd {
-            message: plan.clone(),
-          })
-          .await;
-        msgs.push(plan.clone());
-        context.messages.push(plan);
-        tracing::info!(
-          session_key = %session.key,
-          run_id = %config.attribution.run_id,
-          "planning phase completed; plan message appended"
-        );
-      }
-      Ok(PlanOutcome::Skipped | PlanOutcome::Failed) => {
-        // 降级直通循环：warn 已由 plan_phase 记录（含错误码或维度数值），
-        // 回合不失败、错误不上抛。
-      }
-      Err(err) => {
-        drop(run_guard);
-        session.running.store(false, Ordering::Release);
-        // 本次调用已持有运行权：换发取消根（上一次运行的 stop 可能已 abort 旧根）
-        session.refresh_cancel();
-        // 补发终态事件：规划取消发生在 AgentStart 之后、run_loop 之前，
-        // 缺发会让 TUI 的 turn 永久停留在 InFlight（app.rs 靠 AgentEnd
-        // 复位 Idle），webhook 的 starts 条目也会滞留。规划 Err 仅由
-        // 取消透传产生（其余错误已降级），故终态为 Aborted。
-        emitter
-          .emit(AgentEvent::AgentEnd {
-            messages: Vec::new(),
-            outcome: LoopOutcome::Aborted,
-          })
-          .await;
-        tracing::info!(
-          session_key = %session.key,
-          run_id = %config.attribution.run_id,
-          error_code = %err.code(),
-          "planning phase cancelled; terminating turn"
-        );
-        return Err(err);
-      }
-    }
-  }
-
-  let outcome = run_loop(
-    &session.key,
-    &mut context,
-    &mut msgs,
-    deps,
-    config,
-    &emitter,
-  )
-  .await;
+  // 规划由模型按需调用 plan 工具，不再于回合前强制发起额外请求。
+  let outcome =
+    run_loop(session, &mut context, &mut msgs, deps, config, &emitter).await;
 
   // 收尾（成功与失败路径统一执行）
   // 已产出消息写回转录（错误路径也不丢失），再复位运行状态
@@ -278,12 +215,18 @@ pub async fn run_agent_loop(
   session.touch();
 
   match outcome {
-    Ok((outcome, turn_finish)) => {
-      tracing::info!(session_key = %session.key, outcome = ?outcome, "agent run finish");
+    Ok((outcome, turn_finish, reflections)) => {
+      tracing::info!(
+        session_key = %session.key,
+        outcome = ?outcome,
+        reflections,
+        "agent run finish"
+      );
       Ok(LoopReport {
         outcome,
         new_messages: msgs,
         turn: Some(turn_finish),
+        reflections,
       })
     }
     Err(err) => {
@@ -342,19 +285,26 @@ pub async fn run_agent_loop_continue(
 /// 返回 `(收敛结果, 回合诊断)`；诊断在 `Ok` / `Err` 出口统一产出，
 /// 日志已就地记录，`Err` 时调用方无需再消费。
 async fn run_loop(
-  session_key: &str,
+  session: &Session,
   context: &mut AgentContext,
   new_messages: &mut Vec<Message>,
   deps: &LoopDeps,
   config: &LoopConfig,
   emitter: &Arc<dyn AgentEmitter>,
-) -> RiboResult<(LoopOutcome, TurnFinish)> {
+) -> RiboResult<(LoopOutcome, TurnFinish, usize)> {
+  let session_key = &session.key;
   // 初始化：首次进入前先排水一次 steering（用户可能在等待期输入）
   let mut pending: Vec<Message> = drain_steering(config);
 
   let mut has_more_tool_calls = true;
   let mut turns: usize = 0;
   let mut tracker = TurnTracker::new(turns);
+  // 反思触发状态：连续失败批次数、本回合是否已有失败批次、已反思次数
+  let mut consecutive_failed_batches: usize = 0;
+  let mut had_failed_batch_in_turn = false;
+  let mut reflections: usize = 0;
+  // 连续截断轮次：输出上限截断反复发生时收敛终止，避免空参数无限重试
+  let mut consecutive_truncated_turns: usize = 0;
 
   // 逐轮落盘统计：自上次落盘以来的
   // 轮次与未落盘差量字节（含 JSON 序列化开销的近似）。轮首触发后清零。
@@ -499,12 +449,132 @@ async fn run_loop(
         new_messages.push(message.clone());
       }
 
+      // 反思阶段：连续失败批次或接近迭代上限时，在下一轮 LLM 调用前
+      // 插入一次结构化反思；诊断与修订计划与普通助手消息同路径落库。
+      if should_reflect(
+        config,
+        turns,
+        consecutive_failed_batches,
+        had_failed_batch_in_turn,
+        reflections,
+      ) {
+        // 读取当前请求上下文（含本回合已产出但尚未写回转录的计划消息）
+        let goal = latest_plan_goal(&context.messages);
+        match reflect_phase(session, deps, context, config, goal.as_deref())
+          .await
+        {
+          Ok(ReflectionOutcome::Reflected(out)) => {
+            let out = *out;
+            config.usage.record_assistant(&out.usage, &out.model);
+            for message in [Some(out.diagnosis), out.revised_plan]
+              .into_iter()
+              .flatten()
+            {
+              emitter
+                .emit(AgentEvent::MessageStart {
+                  message: message.clone(),
+                })
+                .await;
+              emitter
+                .emit(AgentEvent::MessageEnd {
+                  message: message.clone(),
+                })
+                .await;
+              checkpoint_bytes += estimate_message_bytes(&message);
+              context.messages.push(message.clone());
+              new_messages.push(message);
+            }
+            reflections += 1;
+            tracing::info!(
+              session_key = %session_key,
+              run_id = %config.attribution.run_id,
+              reflections,
+              "reflection phase completed"
+            );
+          }
+          Ok(ReflectionOutcome::Skipped | ReflectionOutcome::Failed) => {}
+          Err(err) => {
+            // 取消经 Err 透传：与规划取消同出口，发生在 AgentStart
+            // 之后、循环终态之前，补发 Aborted 让 TUI / webhook 收敛。
+            enter_and_emit(
+              &mut tracker,
+              TurnPhase::FinalizingTurn,
+              turns,
+              emitter,
+            );
+            emitter
+              .emit(AgentEvent::AgentEnd {
+                messages: new_messages.clone(),
+                outcome: LoopOutcome::Aborted,
+              })
+              .await;
+            let finish = tracker.finish();
+            log_turn_finish(
+              &finish,
+              session_key,
+              &config.attribution.run_id,
+              Some(LoopOutcome::Aborted),
+            );
+            return Err(err);
+          }
+        }
+      }
+
+      // 回合内压缩判定（3.7）：首次 build 只发生在 run 入口，工具循环
+      // 期间的上下文增长（工具结果、steering 注入、反思产物）完全不走
+      // 压缩判定。每次请求装配前以「session 快照 + 完整回合缓冲」重建
+      // 上下文——session 收尾前不含本回合消息（缓冲在 run 收尾统一写
+      // 回），合并后视图完整且无重复；压缩可能改写消息序列并重建
+      // system prompt。首轮跳过：入口 build 刚完成、缓冲尚无新增。
+      if turns > 1 {
+        match deps
+          .context_provider
+          .build(session, new_messages.clone())
+          .await
+        {
+          Ok(rebuilt) => {
+            // 压缩事件随重建点发射：摘要成功 / 失败各留痕一次，
+            // 冷却与滞回复用不发射（与入口 build 同口径）。
+            if rebuilt.compaction_triggered {
+              tracing::info!(
+                session_key = %session_key,
+                turn = turns,
+                "compaction succeeded mid-turn; emitting completion event"
+              );
+              emitter.emit(AgentEvent::Compaction { failed: false }).await;
+            } else if rebuilt.compaction_failed {
+              tracing::warn!(
+                session_key = %session_key,
+                turn = turns,
+                "compaction failed mid-turn; emitting failure event"
+              );
+              emitter.emit(AgentEvent::Compaction { failed: true }).await;
+            }
+            *context = rebuilt;
+          }
+          Err(err) => {
+            // 重建失败不中止会话：保留上一轮视图继续（压缩判定失败的
+            // 损失小于丢弃进行中的回合），详情留痕。
+            tracing::warn!(
+              session_key = %session_key,
+              turn = turns,
+              error = %err,
+              "mid-turn context rebuild failed; keeping previous view"
+            );
+          }
+        }
+      }
+
       enter_and_emit(
         &mut tracker,
         TurnPhase::StreamingResponse,
         turns,
         emitter,
       );
+      // 请求发出前按本轮最终请求视图更新当前使用量估算：此时排队注入消息、
+      // 反思诊断与修订计划都已并入 context.messages；总量/已压缩量保持
+      // build 时的压缩装配口径不变。
+      session.record_request_view(&context.system_prompt, &context.messages);
       let (assistant, stream_events) =
         stream_assistant_response(context, deps, config, emitter).await;
       // 细粒度计数与 token 用量：只写 tracker，不发射事件
@@ -569,7 +639,7 @@ async fn run_loop(
             &config.attribution.run_id,
             Some(LoopOutcome::Failed),
           );
-          return Ok((LoopOutcome::Failed, finish));
+          return Ok((LoopOutcome::Failed, finish, reflections));
         }
         StopReason::Aborted => {
           emitter
@@ -597,7 +667,7 @@ async fn run_loop(
             &config.attribution.run_id,
             Some(LoopOutcome::Aborted),
           );
-          return Ok((LoopOutcome::Aborted, finish));
+          return Ok((LoopOutcome::Aborted, finish, reflections));
         }
         _ => {}
       }
@@ -612,9 +682,60 @@ async fn run_loop(
       );
       let truncated =
         assistant.stop_reason == StopReason::Length && !calls.is_empty();
+      if truncated {
+        consecutive_truncated_turns += 1;
+      } else {
+        consecutive_truncated_turns = 0;
+      }
+      // 连续截断收敛：三轮均因输出上限导致工具参数不完整时终止本回合，
+      // 已产出消息保留在转录供用户缩小任务后继续。
+      const MAX_CONSECUTIVE_TRUNCATED_TURNS: usize = 3;
+      if consecutive_truncated_turns >= MAX_CONSECUTIVE_TRUNCATED_TURNS {
+        tracing::warn!(
+          session_key = %session_key,
+          run_id = %config.attribution.run_id,
+          turn = turns,
+          count = consecutive_truncated_turns,
+          "repeated truncated tool calls, stopping run"
+        );
+        enter_and_emit(&mut tracker, TurnPhase::FinalizingTurn, turns, emitter);
+        emitter
+          .emit(AgentEvent::AgentEnd {
+            messages: new_messages.clone(),
+            outcome: LoopOutcome::Failed,
+          })
+          .await;
+        log_turn_finish(
+          &tracker.finish(),
+          session_key,
+          &config.attribution.run_id,
+          None,
+        );
+        return Err(repeated_truncation(consecutive_truncated_turns));
+      }
       enter_and_emit(&mut tracker, TurnPhase::ExecutingTools, turns, emitter);
-      let batch =
+      let mut batch =
         execute_tool_batch(deps, &calls, truncated, config, emitter).await;
+      // 人类参与回答后，若当前上下文已有计划且规划开关开启，则在同一
+      // ToolResult 末尾追加重新规划指令——模型下一轮据此调用 plan 提交
+      // 修订后的完整步骤与状态；随转录持久化，回合内重建上下文不丢失。
+      let has_plan = config.planning
+        && (context
+          .messages
+          .iter()
+          .any(|message| plan_markdown_text(message).is_some())
+          || batch.messages.iter().any(|result| {
+            !result.is_error
+              && result.tool_name == crate::planning::PLAN_TOOL_NAME
+              && result.content.iter().any(|block| match block {
+                Content::Text(text) => {
+                  text.content.contains(crate::planning::PLAN_MARKER_GOAL)
+                    && text.content.contains(crate::planning::PLAN_MARKER_STEPS)
+                }
+                _ => false,
+              })
+          }));
+      append_replan_instruction_to_results(&mut batch.messages, has_plan);
 
       // 工具维度只记调用数与成败（不记 token——无法可靠归因）。
       for result in &batch.messages {
@@ -658,6 +779,21 @@ async fn run_loop(
         .sum::<usize>();
       context.messages.extend(result_messages.iter().cloned());
       new_messages.extend(result_messages);
+      // 反思触发状态：同一工具批次里任一结果 is_error 即算失败批次；
+      // 批次全部成功、无失败结果才清零（空批次保持原状态）。
+      if !batch.messages.is_empty() {
+        if batch.messages.iter().any(|result| result.is_error) {
+          consecutive_failed_batches += 1;
+          had_failed_batch_in_turn = true;
+        } else {
+          consecutive_failed_batches = 0;
+        }
+      }
+      // 工具失败经验：开关开启时先按成功结果逐工具清除历史条目，再按
+      // 失败结果记入；同批次同一工具一成功一失败时只清历史、保留本批失败。
+      if config.tool_notes && !batch.messages.is_empty() {
+        record_tool_notes(session, &batch.messages);
+      }
       emitter
         .emit(AgentEvent::TurnEnd {
           message: Box::new(assistant_message),
@@ -695,7 +831,7 @@ async fn run_loop(
           &config.attribution.run_id,
           Some(LoopOutcome::Aborted),
         );
-        return Ok((LoopOutcome::Aborted, finish));
+        return Ok((LoopOutcome::Aborted, finish, reflections));
       }
       pending = steering_pending;
       checkpoint_turns += 1;
@@ -725,7 +861,31 @@ async fn run_loop(
     &config.attribution.run_id,
     Some(LoopOutcome::Completed),
   );
-  Ok((LoopOutcome::Completed, finish))
+  Ok((LoopOutcome::Completed, finish, reflections))
+}
+
+/// 记录一批工具结果中的失败经验（仅在 `LoopConfig.tool_notes` 开启时调用）。
+///
+/// 固定处理顺序：先按本批次成功结果逐工具清除该工具的历史失败条目，
+/// 再按失败结果记入。这样同批次同一工具既有成功又有失败时，历史条目
+/// 已清、本批次失败条目保留，不会被紧接着的成功一并抹掉。
+fn record_tool_notes(session: &Session, results: &[ToolResultMessage]) {
+  for result in results.iter().filter(|result| !result.is_error) {
+    session.clear_tool_notes(&result.tool_name);
+  }
+  for result in results.iter().filter(|result| result.is_error) {
+    let mut summary = result
+      .content
+      .iter()
+      .filter_map(|block| match block {
+        Content::Text(text) => Some(text.content.as_str()),
+        _ => None,
+      })
+      .collect::<Vec<_>>()
+      .join(" ");
+    redact_text(&mut summary);
+    session.record_tool_failure(&result.tool_name, &summary);
+  }
 }
 
 /// 排空 steering 队列（锁中毒语义与会话注入接口一致）。
@@ -797,6 +957,7 @@ fn log_turn_finish(
       llm_ms = metrics.llm_response_time.as_millis(),
       tool_ms = metrics.tool_execution_time.as_millis(),
       tokens_processed = metrics.tokens_processed,
+      tokens_processed_scope = "cumulative_llm_total_tokens",
       tool_calls_total = totals.tool_calls_total,
       tool_calls_completed = totals.tool_calls_completed,
       tool_calls_failed = totals.tool_calls_failed,
@@ -812,6 +973,7 @@ fn log_turn_finish(
       llm_ms = metrics.llm_response_time.as_millis(),
       tool_ms = metrics.tool_execution_time.as_millis(),
       tokens_processed = metrics.tokens_processed,
+      tokens_processed_scope = "cumulative_llm_total_tokens",
       tool_calls_total = totals.tool_calls_total,
       tool_calls_completed = totals.tool_calls_completed,
       tool_calls_failed = totals.tool_calls_failed,
@@ -866,6 +1028,7 @@ async fn stream_assistant_response(
   let options = StreamOptions {
     cancel: Some(CancelToken::from_token(stream_token)),
     min_context_window,
+    max_tokens: config.max_output_tokens,
     ..Default::default()
   };
 
@@ -1050,6 +1213,7 @@ async fn execute_tool_batch(
             index: index + offset,
             tool_call_id: remaining.id.clone(),
             tool_name: remaining.name.clone(),
+            arguments_was_empty: remaining.arguments == serde_json::json!({}),
             result: Err(ra_tools::error::denied(
               remaining.name.as_str(),
               &halt_reason,
@@ -1098,6 +1262,7 @@ async fn execute_tool_batch(
       let halt = Arc::clone(&halt_batch);
       let tool_call_id = call.id.clone();
       let tool_name = call.name.clone();
+      let arguments_was_empty = call.arguments == serde_json::json!({});
       join_set.spawn(async move {
         let inner = tokio::spawn(execute_one_tool_inner(
           tools, call, index, signal, identity, halt,
@@ -1114,6 +1279,7 @@ async fn execute_tool_batch(
           index,
           tool_call_id,
           tool_name,
+          arguments_was_empty,
           result,
         }
       });
@@ -1174,7 +1340,7 @@ async fn emit_tool_end(
     Err(err) => (
       Arc::new(ToolExecutionResult {
         content: vec![ToolOutput::Text(TextContent {
-          content: user_facing_tool_error_text(err),
+          content: user_facing_tool_error_text(err, item.arguments_was_empty),
           signature: None,
         })],
         ..ToolExecutionResult::default()
@@ -1247,6 +1413,7 @@ async fn execute_one_tool_inner(
     index,
     tool_call_id: call.id.clone(),
     tool_name: call.name.clone(),
+    arguments_was_empty: call.arguments == serde_json::json!({}),
     result,
   }
 }
@@ -1257,8 +1424,8 @@ async fn fail_tool_calls_from_truncation(
   calls: &[ToolCall],
   emitter: &Arc<dyn AgentEmitter>,
 ) -> Vec<ToolResultMessage> {
-  const REASON: &str =
-    "assistant response truncated before tool arguments completed";
+  const REASON: &str = "assistant response truncated before tool arguments completed; \
+    reduce the size of a single tool call and split large content into smaller chunks";
   let mut messages = Vec::with_capacity(calls.len());
   for call in calls {
     emitter
@@ -1311,7 +1478,12 @@ fn fold_tool_result(item: &FinalizedToolCall) -> ToolResultMessage {
       usage: result.usage.clone(),
       added_tool_names: Vec::new(),
     },
-    Err(err) => fold_tool_error(&item.tool_call_id, &item.tool_name, err),
+    Err(err) => fold_tool_error(
+      &item.tool_call_id,
+      &item.tool_name,
+      err,
+      item.arguments_was_empty,
+    ),
   }
 }
 
@@ -1324,6 +1496,7 @@ fn fold_tool_error(
   tool_call_id: &str,
   tool_name: &str,
   err: &RiboError,
+  arguments_was_empty: bool,
 ) -> ToolResultMessage {
   ToolResultMessage {
     visibility: None,
@@ -1332,7 +1505,7 @@ fn fold_tool_error(
     is_error: true,
     timestamp: now_ms(),
     content: vec![Content::Text(TextContent {
-      content: user_facing_tool_error_text(err),
+      content: user_facing_tool_error_text(err, arguments_was_empty),
       signature: None,
     })],
     details: None,
@@ -1344,13 +1517,25 @@ fn fold_tool_error(
 /// 用户侧可见的工具错误文案（事件与回灌消息共用）。
 ///
 /// `tool.rate_limited`（熔断拒绝）映射为「工具不可用」语义提示并
-/// 终结循环（由 `execute_tool_batch` 的折叠分支完成终结）；其余错误
-/// 透传原始 message（模型需要错误细节来自我修正）。原始错误全文
-/// 仍经 `tracing` 记录，不丢失可观测性。
-fn user_facing_tool_error_text(err: &RiboError) -> String {
+/// 终结循环（由 `execute_tool_batch` 的折叠分支完成终结）；空参数 +
+/// `tool.invalid_arguments` 附加「输出被上限截断，请分块写入」引导，
+/// 避免模型反复生成超长参数；其余错误透传原始 message（模型需要错误
+/// 细节来自我修正）。原始错误全文仍经 `tracing` 记录，不丢失可观测性。
+fn user_facing_tool_error_text(
+  err: &RiboError,
+  arguments_was_empty: bool,
+) -> String {
   if err.code() == ra_tools::error::RATE_LIMITED {
     "该工具当前不可用：连续失败已触发保护熔断，请稍后再试，或改用其它方式完成请求。"
       .to_string()
+  } else if err.code() == ra_tools::error::INVALID_ARGUMENTS
+    && arguments_was_empty
+  {
+    format!(
+      "{}; assistant output may have been truncated before tool arguments completed, \
+       reduce the size of a single tool call and split large content into smaller chunks",
+      err.message()
+    )
   } else {
     err.message().to_string()
   }
@@ -1373,7 +1558,8 @@ mod tests {
     adapter::ToolManagerAdapter,
     emit::CollectorEmitter,
     error::{
-      BUDGET_EXCEEDED, CONTEXT_BUILD_ERROR, MAX_ITERATIONS, SESSION_BUSY,
+      BUDGET_EXCEEDED, CONTEXT_BUILD_ERROR, MAX_ITERATIONS,
+      REPEATED_TRUNCATION, SESSION_BUSY,
     },
     test_support::*,
     traits::{
@@ -2629,7 +2815,7 @@ mod tests {
     // 真实工具边界：ToolManager + echo 工具
     let manager = ToolManager::new();
     manager
-      .register(ra_tools::builtin::create_echo_tool())
+      .register(ra_builtin_plugins::core::create_echo_tool())
       .expect("echo 工具注册成功");
     let deps = LoopDeps {
       gateway,
@@ -3364,11 +3550,7 @@ mod tests {
     assert_eq!(report.outcome, LoopOutcome::Completed);
   }
 
-  // ===== 规划层集成测试 =====
-
-  /// 合法计划 JSON 文本（mock 文本步骤返回体）。
-  const PLAN_JSON: &str =
-    r#"{"goal":"整理目录","steps":["列出文件","归类移动"]}"#;
+  // ===== 规划开关与反思集成测试 =====
 
   /// 取助手消息的文本内容（非助手消息返回空串，便于遍历断言）。
   fn assistant_text(message: &Message) -> String {
@@ -3386,189 +3568,40 @@ mod tests {
       .join("\n")
   }
 
-  // 场景：开关默认关闭。
-  // 预期：规划请求从未发出，行为与现状一致（单次 LLM 调用）。
+  // 场景：planning 开关开启但模型未调用 plan 工具。
+  // 预期：不额外发起前置规划请求，单次 LLM 调用即完成回合。
   #[tokio::test]
-  async fn planning_disabled_by_default() {
-    let run = test_run(
+  async fn planning_flag_does_not_force_extra_llm_call() {
+    let run = test_run_tuned(
       vec![complete_step(StopReason::Stop, text_assistant("ok"))],
-      ToolBehavior::Ok,
+      |session| MockTools::new(ToolBehavior::Ok).with_session(session),
+      |config| config.with_planning(true),
     );
     let report = drive(&run, input()).await.expect("正常完成");
     assert_eq!(report.outcome, LoopOutcome::Completed);
     assert_eq!(
       run.provider.record().len(),
       1,
-      "关闭时只应有循环本身的 LLM 调用"
+      "开启 planning 只提供 plan 工具，不强制额外 LLM 调用"
     );
     assert_eq!(report.new_messages.len(), 2, "仅输入回显 + 循环终答");
   }
 
-  // 场景：规划成功。
-  // 预期：转录新增计划消息（new_messages 中输入回显之后的第一条助手
-  // 消息），正文为还原后的 Markdown，回合正常完成。
-  #[tokio::test]
-  async fn plan_success_appends_message() {
-    let run = test_run_tuned(
-      vec![
-        complete_step(StopReason::Stop, text_assistant(PLAN_JSON)),
-        complete_step(StopReason::Stop, text_assistant("done")),
-      ],
-      |session| MockTools::new(ToolBehavior::Ok).with_session(session),
-      |config| config.with_planning(true),
-    );
-
-    let report = drive(&run, input()).await.expect("规划成功后正常完成");
-    assert_eq!(report.outcome, LoopOutcome::Completed);
-    // new_messages = [输入回显, 计划, 循环终答]；计划是第一条助手消息。
-    assert_eq!(report.new_messages.len(), 3);
-    let plan_text = assistant_text(&report.new_messages[1]);
-    assert!(plan_text.contains("## 目标"), "计划应还原为 Markdown");
-    assert!(plan_text.contains("整理目录"));
-    assert!(plan_text.contains("1. 列出文件"));
-    // 转录（收尾统一写回）同样包含计划。
-    let snapshot = run.session.snapshot();
-    assert!(snapshot.len() >= 3, "转录应包含输入、计划与终答");
-  }
-
-  // 场景：规划成功后进入工具循环。
-  // 预期：循环首次 LLM 调用（mock 网关注册的第二次调用——第一次是
-  // 规划本身的 structured_call）的请求上下文包含渲染后的计划文本。
-  #[tokio::test]
-  async fn plan_message_in_loop_context() {
-    let captured: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-    let sink = captured.clone();
-    let run = test_run_tuned(
-      vec![
-        complete_step(StopReason::Stop, text_assistant(PLAN_JSON)),
-        complete_with(move |ctx: &ProviderContext| {
-          // 记录本次请求的完整消息序列（JSON 序列化，覆盖全部变体）。
-          let dump = serde_json::to_string(&ctx.message).expect("可序列化");
-          sink.lock().expect("捕获锁有效").push(dump);
-          (StopReason::Stop, text_assistant("done"))
-        }),
-      ],
-      |session| MockTools::new(ToolBehavior::Ok).with_session(session),
-      |config| config.with_planning(true),
-    );
-
-    drive(&run, input()).await.expect("正常完成");
-    let calls = captured.lock().expect("捕获锁有效").clone();
-    assert_eq!(calls.len(), 1, "闭包只应捕获循环首次调用");
-    assert!(
-      calls[0].contains("## 目标") && calls[0].contains("整理目录"),
-      "循环请求上下文应包含渲染后的计划文本"
-    );
-  }
-
-  // 场景：模型输出始终不合规（缺 steps，修复重试额度耗尽）。
-  // 预期：回合正常完成（降级直通循环）、转录无计划消息；默认修复
-  // 重试 2 次 → 规划期 3 次调用 + 循环 1 次 = 4 次。
-  #[tokio::test]
-  async fn plan_failure_falls_back_to_loop() {
-    let run = test_run_tuned(
-      vec![
-        complete_step(
-          StopReason::Stop,
-          text_assistant(r#"{"goal":"整理目录"}"#),
-        ),
-        complete_step(
-          StopReason::Stop,
-          text_assistant(r#"{"goal":"整理目录"}"#),
-        ),
-        complete_step(
-          StopReason::Stop,
-          text_assistant(r#"{"goal":"整理目录"}"#),
-        ),
-        complete_step(StopReason::Stop, text_assistant("done")),
-      ],
-      |session| MockTools::new(ToolBehavior::Ok).with_session(session),
-      |config| config.with_planning(true),
-    );
-
-    let report = drive(&run, input()).await.expect("降级后正常完成");
-    assert_eq!(report.outcome, LoopOutcome::Completed);
-    assert_eq!(run.provider.record().len(), 4, "3 次规划 + 1 次循环");
-    assert!(
-      !report
-        .new_messages
-        .iter()
-        .any(|m| assistant_text(m).contains("## 目标")),
-      "转录不应有计划消息"
-    );
-  }
-
-  // 场景：预算恰好只够规划调用（规划上报 5000 token，上限 5000）。
-  // 预期：规划成功落库后循环轮首检查立即 agent.budget_exceeded 熔断，
-  // 计划消息保留在转录，这是预算语义的直接结果，属预期行为。
-  #[tokio::test]
-  async fn budget_exhausted_after_plan_trips_fuse() {
-    let mut plan_message = text_assistant(PLAN_JSON);
-    plan_message.usage.total_tokens = 5000;
-    let run = test_run_tuned(
-      vec![
-        complete_step(StopReason::Stop, plan_message),
-        complete_step(StopReason::Stop, text_assistant("ok")),
-      ],
-      |session| MockTools::new(ToolBehavior::Ok).with_session(session),
-      |config| {
-        config.with_planning(true).with_budget(BudgetConfig {
-          session_max_tokens: 5000,
-          ..BudgetConfig::default()
-        })
-      },
-    );
-
-    let err = drive(&run, input()).await.expect_err("规划后应立即熔断");
-    assert_eq!(err.code(), BUDGET_EXCEEDED);
-    // 计划消息保留在转录（收尾统一写回）。
-    let snapshot = run.session.snapshot();
-    assert!(
-      snapshot
-        .iter()
-        .any(|m| assistant_text(m).contains("## 目标")),
-      "计划消息应保留在转录"
-    );
-  }
-
-  // 场景：规划成功（mock 上报 usage.total_tokens = 123）。
-  // 预期：UsageLedger 收到规划记账，第一轮轮首检查能看到规划消耗。
-  #[tokio::test]
-  async fn plan_usage_recorded() {
-    let mut plan_message = text_assistant(PLAN_JSON);
-    plan_message.usage.total_tokens = 123;
-    let run = test_run_tuned(
-      vec![
-        complete_step(StopReason::Stop, plan_message),
-        complete_step(StopReason::Stop, text_assistant("done")),
-      ],
-      |session| MockTools::new(ToolBehavior::Ok).with_session(session),
-      |config| config.with_planning(true),
-    );
-
-    drive(&run, input()).await.expect("正常完成");
-    let snapshot = run.config.usage.snapshot();
-    assert_eq!(
-      snapshot.total.total_tokens, 123,
-      "规划的 token 应记入会话账本"
-    );
-  }
-
-  // 场景：规划期触发取消令牌（请求前检查命中）。
-  // 预期：回合以取消语义终止（Err 透传）而非降级，请求未发出，
-  // 会话运行状态已复位；AgentStart 之后补发 AgentEnd（Aborted、
-  // 无产出消息），TUI 靠它复位 InFlight，webhook 靠它配对计时。
+  // 场景：循环内触发取消令牌。
+  // 预期：回合以 Aborted 收敛，不发出实际 LLM 请求，
+  // 会话运行状态已复位；AgentStart 之后补发 AgentEnd（Aborted），
+  // TUI 靠它复位 InFlight，webhook 靠它配对计时。
   #[tokio::test]
   async fn cancel_stops_whole_turn() {
     let run = test_run_tuned(
-      vec![complete_step(StopReason::Stop, text_assistant(PLAN_JSON))],
+      vec![complete_step(StopReason::Stop, text_assistant("ok"))],
       |session| MockTools::new(ToolBehavior::Ok).with_session(session),
       |config| config.with_planning(true),
     );
     run.config.signal.cancel();
 
-    let err = drive(&run, input()).await.expect_err("取消应终止回合");
-    assert_eq!(err.code(), ra_provider::error::CANCELLED);
+    let report = drive(&run, input()).await.expect("取消按 Aborted 收敛");
+    assert_eq!(report.outcome, LoopOutcome::Aborted);
     assert_eq!(
       run.provider.record().len(),
       0,
@@ -3581,7 +3614,7 @@ mod tests {
         .load(std::sync::atomic::Ordering::Acquire),
       "运行状态应已复位"
     );
-    // 事件序列以 AgentEnd 收敛：规划取消不得让回合停在 InFlight
+    // 事件序列以 AgentEnd 收敛：取消不得让回合停在 InFlight
     let events = run.collector.snapshot();
     assert!(
       events.iter().any(|e| matches!(e, AgentEvent::AgentStart)),
@@ -3591,6 +3624,596 @@ mod tests {
       panic!("事件序列应以 AgentEnd 收敛，实际末尾: {:?}", events.last());
     };
     assert_eq!(*outcome, LoopOutcome::Aborted);
-    assert!(messages.is_empty(), "规划取消无产出消息");
+    assert!(
+      messages.iter().all(|m| assistant_text(m).is_empty()),
+      "取消后不应有助手文本产出"
+    );
+  }
+
+  /// 构造结构化步骤的文本助手响应（反思 / 规划共用）。
+  fn structured_step(json: &str) -> MockStep {
+    complete_step(StopReason::Stop, text_assistant(json))
+  }
+
+  /// 构造多工具调用步骤。
+  fn multi_tool_step(calls: Vec<ToolCall>) -> MockStep {
+    complete_step(StopReason::ToolUse, assistant_with_tool_calls(calls))
+  }
+
+  /// 取出新增消息中所有反思诊断正文。
+  fn diagnoses(messages: &[Message]) -> Vec<String> {
+    messages
+      .iter()
+      .filter(|message| assistant_text(message).starts_with("## 反思\n\n"))
+      .map(assistant_text)
+      .collect()
+  }
+
+  // 场景：连续 3 个失败工具批次触发一次反思（每批仅一个工具失败）。
+  // 预期：第 4 轮前出现 1 次反思调用，诊断入库且凭据脱敏，
+  // LoopReport.reflections = 1，UsageLedger 记入反思消耗。
+  #[tokio::test]
+  async fn reflection_triggered_after_three_failed_batches() {
+    let run = test_run_tuned(
+      vec![
+        tool_use_step("c1"),
+        tool_use_step("c2"),
+        tool_use_step("c3"),
+        structured_step(
+          r#"{"diagnosis":"api_key=sk-abcdefghijklmnopqrstuvwxyz retry failed","plan_ok":true}"#,
+        ),
+        complete_step(StopReason::Stop, text_assistant("done")),
+      ],
+      |session| {
+        MockTools::new(ToolBehavior::Err("api_key=secret1234"))
+          .with_session(session)
+      },
+      |config| config.with_reflection(true),
+    );
+    let report = drive(&run, input()).await.expect("回合完成");
+
+    assert_eq!(report.reflections, 1);
+    assert_eq!(run.provider.record().len(), 5, "4 轮流式 + 1 次反思");
+    let found = diagnoses(&report.new_messages);
+    assert_eq!(found.len(), 1);
+    assert!(found[0].contains("api_key=[REDACTED]"));
+    assert!(!found[0].contains("sk-abcdefghijklmnopqrstuvwxyz"));
+    assert!(found[0].contains("## 反思"));
+    assert_eq!(
+      session_reflections_in_transcript(&run.session),
+      1,
+      "反思消息应落库"
+    );
+  }
+
+  /// 统计转录中的反思消息条数。
+  fn session_reflections_in_transcript(session: &Session) -> usize {
+    session
+      .snapshot()
+      .iter()
+      .filter(|message| assistant_text(message).starts_with("## 反思\n\n"))
+      .count()
+  }
+
+  // 场景：连续失败中插入一批全成功结果 → 连续计数清零。
+  // 预期：第 3 个失败批次（累计第 4 个失败批）才触发反思，而非第 3 个。
+  #[tokio::test]
+  async fn all_success_batch_resets_failed_streak() {
+    let run = test_run_tuned(
+      vec![
+        tool_use_step("c1"),
+        tool_use_step("c2"),
+        tool_use_step("c3"), // 成功批清零
+        tool_use_step("c4"),
+        tool_use_step("c5"),
+        tool_use_step("c6"),
+        structured_step(r#"{"diagnosis":"still failing","plan_ok":true}"#),
+        complete_step(StopReason::Stop, text_assistant("done")),
+      ],
+      |session| {
+        MockTools::new(ToolBehavior::Ok)
+          .with_session(session)
+          .with_call_behavior("c1", ToolBehavior::Err("e1"))
+          .with_call_behavior("c2", ToolBehavior::Err("e2"))
+          .with_call_behavior("c4", ToolBehavior::Err("e4"))
+          .with_call_behavior("c5", ToolBehavior::Err("e5"))
+          .with_call_behavior("c6", ToolBehavior::Err("e6"))
+      },
+      |config| config.with_reflection(true),
+    );
+
+    let report = drive(&run, input()).await.expect("回合完成");
+    assert_eq!(report.reflections, 1);
+    assert_eq!(run.provider.record().len(), 8, "7 轮流式 + 1 次反思");
+  }
+
+  // 场景：剩余轮数 < 10 且本回合已有失败批次时提前触发。
+  // 预期：仅需 1 个失败批次，第 2 轮前即插入反思。
+  #[tokio::test]
+  async fn reflection_triggers_early_near_iteration_limit() {
+    let run = test_run_tuned(
+      vec![
+        tool_use_step("c1"),
+        structured_step(r#"{"diagnosis":"near limit","plan_ok":true}"#),
+        complete_step(StopReason::Stop, text_assistant("done")),
+      ],
+      |session| MockTools::new(ToolBehavior::Err("e1")).with_session(session),
+      |config| config.with_reflection(true).with_max_iterations(11),
+    );
+    let report = drive(&run, input()).await.expect("回合完成");
+    assert_eq!(report.reflections, 1);
+    assert_eq!(run.provider.record().len(), 3);
+  }
+
+  // 场景：单回合反思次数上限 2 次。
+  // 预期：第 3 次满足触发条件时不再反思，直接烧到终答。
+  #[tokio::test]
+  async fn reflection_capped_at_two_per_turn() {
+    let mut steps = Vec::new();
+    for i in 1..=9 {
+      steps.push(tool_use_step(&format!("c{i}")));
+      if i == 3 || i == 6 {
+        steps.push(structured_step(
+          r#"{"diagnosis":"retry failed","plan_ok":true}"#,
+        ));
+      }
+    }
+    steps.push(complete_step(StopReason::Stop, text_assistant("done")));
+    let run = test_run_tuned(
+      steps,
+      |session| MockTools::new(ToolBehavior::Err("e1")).with_session(session),
+      |config| config.with_reflection(true),
+    );
+    let report = drive(&run, input()).await.expect("回合完成");
+    assert_eq!(report.reflections, 2);
+    assert_eq!(diagnoses(&report.new_messages).len(), 2);
+  }
+
+  // 场景：预算低于预留阈值时跳过反思。
+  // 预期：不发出反思调用，report.reflections = 0，循环直通完成。
+  #[tokio::test]
+  async fn reflection_budget_below_reserve_skips() {
+    let run = test_run_tuned(
+      vec![
+        tool_use_step("c1"),
+        tool_use_step("c2"),
+        tool_use_step("c3"),
+        complete_step(StopReason::Stop, text_assistant("done")),
+      ],
+      |session| MockTools::new(ToolBehavior::Err("e1")).with_session(session),
+      |config| {
+        config.with_reflection(true).with_budget(BudgetConfig {
+          session_max_tokens: 1500,
+          session_max_cost: 0.0,
+          model_max_tokens: 0,
+        })
+      },
+    );
+    // 已用 600 < 上限 1500（轮首不熔断），剩余 900 < 预留 1000
+    run.config.usage.record_assistant(
+      &Usage {
+        total_tokens: 600,
+        ..Default::default()
+      },
+      "mock-model",
+    );
+    let report = drive(&run, input()).await.expect("回合完成");
+    assert_eq!(report.reflections, 0);
+    assert_eq!(run.provider.record().len(), 4);
+    assert!(diagnoses(&report.new_messages).is_empty());
+  }
+
+  // 场景：反思 structured_call 失败（非取消）→ 降级直通循环。
+  #[tokio::test]
+  async fn reflection_call_failure_degrades_direct_loop() {
+    let bad = structured_step(r#"{"diagnosis":"missing required"}"#);
+    let run = test_run_tuned(
+      vec![
+        tool_use_step("c1"),
+        tool_use_step("c2"),
+        tool_use_step("c3"),
+        bad.clone(),
+        bad.clone(),
+        bad,
+        complete_step(StopReason::Stop, text_assistant("done")),
+      ],
+      |session| MockTools::new(ToolBehavior::Err("e1")).with_session(session),
+      |config| config.with_reflection(true),
+    );
+    let report = drive(&run, input()).await.expect("回合完成");
+    assert_eq!(report.reflections, 0);
+    assert!(diagnoses(&report.new_messages).is_empty());
+    assert_eq!(report.outcome, LoopOutcome::Completed, "降级不应中断回合");
+  }
+
+  // 场景：反思阶段取消 → Err 透传并补发 AgentEnd(Aborted)。
+  #[tokio::test]
+  async fn reflection_cancel_passthrough_emits_agent_end() {
+    let run = test_run_tuned(
+      vec![
+        tool_use_step("c1"),
+        tool_use_step("c2"),
+        tool_use_step("c3"),
+        MockStep::Fail(ra_provider::error::pre_stream(
+          ra_provider::error::CANCELLED,
+          "cancelled",
+        )),
+      ],
+      |session| MockTools::new(ToolBehavior::Err("e1")).with_session(session),
+      |config| config.with_reflection(true),
+    );
+    let err = drive(&run, input()).await.expect_err("取消应上抛");
+    assert_eq!(err.code(), ra_provider::error::CANCELLED);
+    let events = run.collector.snapshot();
+    let Some(AgentEvent::AgentEnd { outcome, .. }) = events.last() else {
+      panic!("反思取消应以 AgentEnd 收敛");
+    };
+    assert_eq!(*outcome, LoopOutcome::Aborted);
+  }
+
+  // 场景：A2 失败重规划（历史转录有计划 + planning 与 reflection 全开）。
+  // 预期：反思产出新计划消息追加到转录、旧计划保留；诊断与修订步骤
+  // 中的凭据值全部替换；修订计划沿用旧目标并套用既定 Markdown 格式。
+  #[tokio::test]
+  async fn a2_revised_plan_appended_and_redacted() {
+    let run = test_run_tuned(
+      vec![
+        tool_use_step("c1"),
+        tool_use_step("c2"),
+        tool_use_step("c3"),
+        structured_step(
+          r#"{"diagnosis":"token=secret1234 failed","plan_ok":false,"revised_steps":["api_key=sk-abcdefghijklmnopqrstuvwxyz 换路径","token=secret5678 重试"]}"#,
+        ),
+        complete_step(StopReason::Stop, text_assistant("done")),
+      ],
+      |session| MockTools::new(ToolBehavior::Err("e1")).with_session(session),
+      |config| config.with_planning(true).with_reflection(true),
+    );
+    // 预置历史计划（由模型此前按需调用 plan 工具或旧转录保留）
+    run
+      .session
+      .append_messages(&[Message::Assistant(text_assistant(
+        "## 目标\n\n整理目录\n\n## 步骤\n\n1. 列出文件\n2. 归类移动\n",
+      ))]);
+    let report = drive(&run, input()).await.expect("回合完成");
+    assert_eq!(report.reflections, 1);
+
+    let transcript = run.session.snapshot();
+    let plans: Vec<String> = transcript
+      .iter()
+      .map(assistant_text)
+      .filter(|text| text.starts_with("## 目标\n\n"))
+      .collect();
+    assert_eq!(plans.len(), 2, "旧计划与新计划都应保留");
+    assert_eq!(
+      plans[0],
+      "## 目标\n\n整理目录\n\n## 步骤\n\n1. 列出文件\n2. 归类移动\n"
+    );
+    assert!(plans[1].contains("## 目标\n\n整理目录\n\n## 步骤\n\n"));
+    assert!(plans[1].contains("1. [pending] api_key=[REDACTED] 换路径\n"));
+    assert!(plans[1].contains("2. [pending] token=[REDACTED] 重试\n"));
+    assert!(!plans[1].contains("sk-abcdefghijklmnopqrstuvwxyz"));
+    assert!(!plans[1].contains("secret5678"));
+    let found = diagnoses(&report.new_messages);
+    assert_eq!(found.len(), 1);
+    assert!(found[0].contains("token=[REDACTED]"));
+  }
+
+  // 场景：历史转录有计划，planning 开而 reflection 关。
+  // 预期：不发生反思与重规划，旧计划保持一条。
+  #[tokio::test]
+  async fn planning_without_reflection_has_no_replan() {
+    let run = test_run_tuned(
+      vec![
+        tool_use_step("c1"),
+        tool_use_step("c2"),
+        tool_use_step("c3"),
+        complete_step(StopReason::Stop, text_assistant("done")),
+      ],
+      |session| MockTools::new(ToolBehavior::Err("e1")).with_session(session),
+      |config| config.with_planning(true),
+    );
+    run
+      .session
+      .append_messages(&[Message::Assistant(text_assistant(
+        "## 目标\n\n整理目录\n\n## 步骤\n\n1. 列出文件\n",
+      ))]);
+    let report = drive(&run, input()).await.expect("回合完成");
+    assert_eq!(report.reflections, 0);
+    let plans = run
+      .session
+      .snapshot()
+      .iter()
+      .map(assistant_text)
+      .filter(|text| text.starts_with("## 目标\n\n"))
+      .count();
+    assert_eq!(plans, 1);
+    assert!(diagnoses(&report.new_messages).is_empty());
+  }
+
+  // 场景：人类参与回答后，已有计划且 planning 开 → 结果末尾追加重规划指令；
+  // planning 关时不追加。
+  #[tokio::test]
+  async fn human_answer_appends_replan_instruction_only_when_planned() {
+    use crate::human::{ASK_USER_TOOL_NAME, REPLAN_INSTRUCTION};
+
+    let ask_tool = |call_id: &str| {
+      complete_step(
+        StopReason::ToolUse,
+        assistant_with_tool_calls(vec![tool_call(
+          call_id,
+          ASK_USER_TOOL_NAME,
+          serde_json::json!({"question": "选哪个方案？", "options": ["A", "B"]}),
+        )]),
+      )
+    };
+    let run = test_run_tuned(
+      vec![
+        ask_tool("c1"),
+        complete_step(StopReason::Stop, text_assistant("done")),
+      ],
+      |session| {
+        MockTools::new(ToolBehavior::Ok)
+          .with_session(session)
+          .with_mode(ASK_USER_TOOL_NAME, ToolExecutionMode::Sequential)
+          .with_call_behavior("c1", ToolBehavior::Answer("方案 B"))
+      },
+      |config| config.with_planning(true),
+    );
+    run
+      .session
+      .append_messages(&[Message::Assistant(text_assistant(
+        "## 目标\n\n整理目录\n\n## 步骤\n\n1. [pending] 列出文件\n",
+      ))]);
+    let report = drive(&run, input()).await.expect("回合完成");
+    let answer = report
+      .new_messages
+      .iter()
+      .find_map(|message| match message {
+        Message::ToolResult(result)
+          if result.tool_name == ASK_USER_TOOL_NAME =>
+        {
+          Some(result.clone())
+        }
+        _ => None,
+      })
+      .expect("ask_user 工具结果");
+    let joined: String = answer
+      .content
+      .iter()
+      .filter_map(|block| match block {
+        Content::Text(text) => Some(text.content.as_str()),
+        _ => None,
+      })
+      .collect();
+    assert!(joined.contains("方案 B"));
+    assert!(joined.contains(REPLAN_INSTRUCTION));
+
+    // planning 关闭时不追加
+    let no_planning = test_run_tuned(
+      vec![
+        ask_tool("c2"),
+        complete_step(StopReason::Stop, text_assistant("done")),
+      ],
+      |session| {
+        MockTools::new(ToolBehavior::Ok)
+          .with_session(session)
+          .with_mode(ASK_USER_TOOL_NAME, ToolExecutionMode::Sequential)
+          .with_call_behavior("c2", ToolBehavior::Answer("方案 A"))
+      },
+      |config| config.with_planning(false),
+    );
+    no_planning
+      .session
+      .append_messages(&[Message::Assistant(text_assistant(
+        "## 目标\n\n整理目录\n\n## 步骤\n\n1. [pending] 列出文件\n",
+      ))]);
+    let report = drive(&no_planning, input()).await.expect("回合完成");
+    let answer = report
+      .new_messages
+      .iter()
+      .find_map(|message| match message {
+        Message::ToolResult(result)
+          if result.tool_name == ASK_USER_TOOL_NAME =>
+        {
+          Some(result.clone())
+        }
+        _ => None,
+      })
+      .expect("ask_user 工具结果");
+    assert_eq!(answer.content.len(), 1);
+  }
+
+  // 场景：C 工具失败经验记录、脱敏、成功按工具名清除与同批次顺序。
+  // 预期：成功先清该工具历史、再记本批失败；其他工具保留；
+  // 经验段不进转录，摘要凭据经 R1/R2/R3 替换。
+  #[tokio::test]
+  async fn tool_notes_success_clear_and_same_batch_order() {
+    let run = test_run_tuned(
+      vec![
+        multi_tool_step(vec![
+          tool_call("c1", "echo", serde_json::json!({})),
+          tool_call("c2", "write", serde_json::json!({})),
+        ]),
+        multi_tool_step(vec![
+          tool_call("c3", "echo", serde_json::json!({})),
+          tool_call("c4", "write", serde_json::json!({})),
+          tool_call("c5", "write", serde_json::json!({})),
+        ]),
+        complete_step(StopReason::Stop, text_assistant("done")),
+      ],
+      |session| {
+        MockTools::new(ToolBehavior::Ok)
+          .with_session(session)
+          // 批次 1：echo + write 失败；批次 2：echo 与 write 各有一次成功
+          // 清除历史，随后同批次 write 再失败 → 只保留本批失败条目。
+          .with_call_behavior("c1", ToolBehavior::Err("api_key=secret1234"))
+          .with_call_behavior("c2", ToolBehavior::Err("path missing"))
+          .with_call_behavior(
+            "c5",
+            ToolBehavior::Err("path missing api_key=secret1234"),
+          )
+      },
+      |config| config.with_tool_notes(true),
+    );
+
+    let report = drive(&run, input()).await.expect("回合完成");
+    assert_eq!(report.reflections, 0);
+    let summary = run.session.tool_notes_summary();
+    assert!(summary.contains("本会话工具失败经验"));
+    assert!(
+      summary
+        .contains("`write`：path missing api_key=[REDACTED]（已失败 1 次）"),
+      "同批次成功清历史、失败记入，且凭据脱敏：{summary}"
+    );
+    assert!(!summary.contains("secret1234"), "凭据应脱敏");
+    assert!(!summary.contains("`echo`"), "echo 历史失败条目应已清除");
+    assert!(
+      !run
+        .session
+        .snapshot()
+        .iter()
+        .any(|m| matches!(m, Message::User(u)
+          if matches!(&u.content, UserContent::Text(t) if t.contains("本会话工具失败经验")))),
+      "经验段不进转录"
+    );
+  }
+
+  // 场景：反思消耗计入 UsageLedger，且反思请求与后续流式请求的
+  // system prompt 逐字节相等（prompt caching 底线）。
+  #[tokio::test]
+  async fn reflection_records_usage_and_preserves_system_prompt() {
+    let prompts: Arc<Mutex<Vec<Vec<Content>>>> =
+      Arc::new(Mutex::new(Vec::new()));
+    let prompts_ref = prompts.clone();
+    let make_step = |text: &'static str| -> MockStep {
+      let prompts = prompts_ref.clone();
+      complete_with(move |ctx: &ProviderContext| {
+        prompts
+          .lock()
+          .expect("prompts lock")
+          .push(ctx.system_prompt.clone());
+        let mut message = text_assistant(text);
+        message.usage = Usage {
+          total_tokens: 10,
+          ..Usage::zero()
+        };
+        (StopReason::Stop, message)
+      })
+    };
+
+    let run = test_run_tuned(
+      vec![
+        tool_use_step("c1"),
+        tool_use_step("c2"),
+        tool_use_step("c3"),
+        make_step(r#"{"diagnosis":"ok","plan_ok":true}"#),
+        make_step("done"),
+      ],
+      |session| MockTools::new(ToolBehavior::Err("e1")).with_session(session),
+      |config| config.with_reflection(true),
+    );
+    let report = drive(&run, input()).await.expect("回合完成");
+    assert_eq!(report.reflections, 1);
+    assert_eq!(
+      run.config.usage.snapshot().total.context_tokens(),
+      20,
+      "反思与终答各 10 token 均应计入账本"
+    );
+    let seen = prompts.lock().expect("prompts lock");
+    assert_eq!(seen.len(), 2, "反思与终答各发起一次请求");
+    assert_eq!(seen[0], seen[1], "system prompt 必须逐字节相等");
+  }
+
+  // 场景：多轮工具循环中每次请求前按最终请求视图更新当前使用量估算。
+  // 预期：最后一次请求前的 current_tokens 等于该请求消息的估算值，
+  // 装配时写入的 total/compressed 保持不变。
+  #[tokio::test]
+  async fn request_view_stats_follow_latest_request() {
+    let run = test_run(
+      vec![
+        tool_use_step("c1"),
+        tool_use_step("c2"),
+        complete_step(StopReason::Stop, text_assistant("done")),
+      ],
+      ToolBehavior::Ok,
+    );
+    let build_stats = crate::session::CompactionStats {
+      total_tokens: 7777,
+      compressed_tokens: 2222,
+      current_tokens: 11,
+    };
+    run.session.set_compaction_stats(build_stats);
+
+    let report = drive(&run, input()).await.expect("回合完成");
+    let stats = run.session.compaction_stats().expect("统计存在");
+    assert_eq!(stats.total_tokens, build_stats.total_tokens);
+    assert_eq!(stats.compressed_tokens, build_stats.compressed_tokens);
+    assert!(
+      stats.current_tokens > build_stats.current_tokens,
+      "工具循环内请求视图变大后应更新"
+    );
+    // 最后一轮请求发出前：本轮输入 + 此前所有产出（不含本轮最终回复）
+    let before_last_request =
+      &report.new_messages[..report.new_messages.len() - 1];
+    assert_eq!(
+      stats.current_tokens,
+      ra_core::message::estimate_context_tokens(before_last_request),
+      "current_tokens 应等于最后请求的估算占用"
+    );
+  }
+
+  // 场景：连续三轮输出被上限截断且带工具调用。
+  // 预期：第三轮前返回 agent.repeated_truncation，工具不执行，
+  // 并补发 agent_end 终态事件；已产出消息保留在转录。
+  #[tokio::test]
+  async fn repeated_truncation_stops_loop() {
+    let call = tool_call("c1", "echo", serde_json::json!({}));
+    let run = test_run(
+      vec![
+        complete_step(
+          StopReason::Length,
+          truncated_assistant_with_tool_calls(vec![call.clone()]),
+        ),
+        complete_step(
+          StopReason::Length,
+          truncated_assistant_with_tool_calls(vec![call.clone()]),
+        ),
+        complete_step(
+          StopReason::Length,
+          truncated_assistant_with_tool_calls(vec![call]),
+        ),
+      ],
+      ToolBehavior::Ok,
+    );
+
+    let err = drive(&run, input()).await.expect_err("应收敛终止");
+
+    assert_eq!(err.code(), REPEATED_TRUNCATION);
+    assert_eq!(run.provider.record().len(), 3);
+    assert!(run.tools.calls().is_empty(), "截断工具调用不应执行");
+    let events = run.collector.snapshot();
+    assert!(events.last().expect("至少一个事件").is_terminal());
+  }
+
+  // 场景：空参数 + 入参校验错误（provider 未识别截断时的兜底引导）。
+  // 预期：错误文本追加分块写入提示；非空参数与熔断错误保持原语义。
+  #[test]
+  fn empty_arguments_invalid_error_hints_chunking() {
+    let err = ra_tools::error::invalid_arguments(
+      "write",
+      "\"path\" is a required property",
+    );
+    let text = user_facing_tool_error_text(&err, true);
+    assert!(text.contains("split large content into smaller chunks"));
+
+    let text = user_facing_tool_error_text(&err, false);
+    assert!(!text.contains("split large content into smaller chunks"));
+
+    let limited = ra_tools::error::rate_limited("write");
+    assert!(
+      user_facing_tool_error_text(&limited, true)
+        .contains("连续失败已触发保护熔断")
+    );
   }
 }

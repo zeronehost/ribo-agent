@@ -38,6 +38,7 @@ fn outcome_with(root: &Path, plugins: PluginsSchema) -> LoadOutcome {
     origins: Default::default(),
     code_trust: None,
     fs_mounts: Default::default(),
+    log_root_choice: Default::default(),
     fatal_error: None,
   }
 }

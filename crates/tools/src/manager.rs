@@ -17,8 +17,8 @@ use tokio::sync::mpsc;
 use crate::{
   context::ToolContext,
   error::{
-    CANCELLED, DENIED, already_registered, cancelled, denied, not_found,
-    rate_limited,
+    CANCELLED, DENIED, already_registered, cancelled, denied,
+    invalid_arguments, not_found, rate_limited,
   },
   hook::{
     AfterDecision, BeforeDecision, HookAuditEvent, HookPhase, ToolHook,
@@ -663,6 +663,7 @@ impl ToolManager {
         args_display: crate::approval::args_display(&current),
         suggested_edit: suggested_edit.clone(),
         reason: policy_note.clone().unwrap_or_default(),
+        question: None,
       };
       self.emit_audit(
         call,
@@ -761,6 +762,21 @@ impl ToolManager {
             &current,
           );
           return Ok(current);
+        }
+        // 风险审批路径不应收到人类提问回执；按 fail-closed 拒绝处理。
+        Some(crate::approval::ApprovalOutcome::Answer(_)) => {
+          let reason =
+            "unexpected answer outcome for tool approval; denied (fail-closed)"
+              .to_string();
+          self.emit_audit(
+            call,
+            HookPhase::Before,
+            "approval_deny",
+            Some(reason.clone()),
+            started.elapsed().as_millis(),
+            &current,
+          );
+          return Err(denied(name, reason));
         }
         // 通道故障：fail-closed 拒绝，不重试不放行
         None => {
@@ -941,6 +957,19 @@ impl ToolManager {
           );
         })?;
 
+    // 上游工具调用模板残留检测：GLM 等模型可能把 XML 标签混入
+    // function.arguments 字符串，导致合法 JSON 但参数值被污染。
+    // 仅当同一批参数同时出现 <tool_call> 与 <arg_key>/<arg_value> 时判定，
+    // 避免误伤正常文档或代码中单独出现的标签文本。
+    if has_upstream_tool_markup(&args) {
+      tracing::warn!(tool = %name, "upstream tool call markup detected in arguments");
+      return Err(invalid_arguments(
+        name,
+        "upstream tool call markup detected in arguments; \
+         regenerate the call using plain JSON arguments",
+      ));
+    }
+
     // Schema 校验（读锁内取缓存副本，缩小临界区）
     let validator = {
       let guard = self.validators.read().expect("validator lock poisoned");
@@ -1039,6 +1068,45 @@ impl ToolManager {
         Err(cancelled(name))
       }
     }
+  }
+}
+
+/// 检测工具参数中是否混入上游 XML 工具调用模板标记。
+///
+/// 递归扫描所有字符串值，只有 `<tool_call>` 与 `<arg_key>` / `<arg_value>`
+/// 同时出现才判为污染，避免误伤正常文档或代码里的单个标签文本。
+fn has_upstream_tool_markup(value: &serde_json::Value) -> bool {
+  let mut has_call = false;
+  let mut has_arg = false;
+  collect_markup(value, &mut has_call, &mut has_arg);
+  has_call && has_arg
+}
+
+/// 递归收集模板标记出现情况（短电路：两者齐备即停止遍历）。
+fn collect_markup(
+  value: &serde_json::Value,
+  has_call: &mut bool,
+  has_arg: &mut bool,
+) {
+  if *has_call && *has_arg {
+    return;
+  }
+  match value {
+    serde_json::Value::String(text) => {
+      *has_call |= text.contains("<tool_call>");
+      *has_arg |= text.contains("<arg_key>") || text.contains("<arg_value>");
+    }
+    serde_json::Value::Array(items) => {
+      for item in items {
+        collect_markup(item, has_call, has_arg);
+      }
+    }
+    serde_json::Value::Object(map) => {
+      for item in map.values() {
+        collect_markup(item, has_call, has_arg);
+      }
+    }
+    _ => {}
   }
 }
 
@@ -2889,5 +2957,47 @@ mod tests {
       .await
       .expect("unmatched policy keeps execution");
     assert_eq!(first_text(&result), "ok");
+  }
+
+  /// 场景：上游工具调用模板标记混入参数字符串。
+  ///
+  /// 预期：只有 `<tool_call>` 与 `<arg_key>` / `<arg_value>` 同时出现才判污染；
+  /// 正常文档或代码里单独出现的标签文本不误伤。
+  #[test]
+  fn upstream_tool_markup_detection() {
+    assert!(has_upstream_tool_markup(&json!({
+      "x": "/home/jinbin/workspace crate\n<tool_call>limit</arg_key>\n<arg_value>200"
+    })));
+    assert!(has_upstream_tool_markup(&json!({
+      "x": "<tool_call>", "y": "<arg_value>200"
+    })));
+    assert!(!has_upstream_tool_markup(&json!({
+      "x": "example: <tool_call>name</tool_call>"
+    })));
+    assert!(!has_upstream_tool_markup(&json!({ "x": "plain text" })));
+  }
+
+  /// 场景：execute 在 schema 校验前拦截被上游标记污染的参数。
+  ///
+  /// 预期：返回 `tool.invalid_arguments` 且提示上游标记，工具不执行。
+  #[tokio::test]
+  async fn execute_rejects_upstream_markup_before_tool_run() {
+    let manager = ToolManager::new();
+    manager
+      .register(TestTool::controlled("read", Behavior::Succeed))
+      .expect("register");
+
+    let err = manager
+      .execute(
+        &call(
+          "read",
+          json!({ "x": "/home/jinbin/workspace crate\n<tool_call>limit</arg_key>\n<arg_value>200" }),
+        ),
+        &ToolContext::detached(),
+      )
+      .await
+      .expect_err("polluted arguments should be rejected");
+    assert_eq!(err.code(), INVALID_ARGUMENTS);
+    assert!(err.message().contains("upstream tool call markup"));
   }
 }

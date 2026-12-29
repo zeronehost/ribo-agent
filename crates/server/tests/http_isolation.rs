@@ -155,6 +155,7 @@ async fn spawn_pending_request(
     args_display: "{}".to_string(),
     suggested_edit: None,
     reason: String::new(),
+    question: None,
   };
   let handle = tokio::spawn(async move { channel.request(request).await });
   while !router.is_pending(request_id) {

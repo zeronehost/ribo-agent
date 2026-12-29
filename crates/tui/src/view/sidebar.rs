@@ -3,11 +3,11 @@
 //! 由根布局横向切分后占据左侧固定宽度；内容均为 `AppState` 只读快照，
 //! 与主循环事件解耦。
 
-use ratatui::Frame;
-use ratatui::layout::Rect;
-use ratatui::style::{Color, Modifier, Style};
-use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Paragraph};
+use ratatui_kit::ratatui::Frame;
+use ratatui_kit::ratatui::layout::Rect;
+use ratatui_kit::ratatui::style::{Color, Modifier, Style};
+use ratatui_kit::ratatui::text::{Line, Span};
+use ratatui_kit::ratatui::widgets::{Block, Paragraph};
 
 use super::View;
 use crate::render_helpers::format_compact_tokens;
@@ -44,22 +44,23 @@ impl View for SidebarView {
   fn render(&self, frame: &mut Frame, area: Rect, state: &AppState) {
     let s = &state.status;
     let mode = match s.mode {
-      ra_cli::config::ConfigMode::Real => "real",
-      ra_cli::config::ConfigMode::Mock => "mock",
+      ra_config::ConfigMode::Real => "real",
+      ra_config::ConfigMode::Mock => "mock",
     };
     let mode_color = if mode == "mock" {
       Color::Yellow
     } else {
       Color::Green
     };
-    // 上下文三态：总量 token / 已压缩占总量百分比 /
-    // 当前使用 token + 占窗口百分比；未装配过统一显示「—」。
+    // 上下文三态：压缩前消息估算 token（不含 system prompt）/ 已压缩占其比例 /
+    // 当前请求估算 token（system prompt + 压缩后消息）+ 占窗口百分比；
+    // 未装配过统一显示「—」。
     let ctx_stats = s.compaction;
     let total_text = match ctx_stats {
       Some(stats) => format_compact_tokens(stats.total_tokens),
       None => "—".into(),
     };
-    // 已压缩量 ÷ 使用总量（反映"多大比例的历史已被摘要替代"）
+    // 已压缩量 ÷ 压缩前消息估算（反映"多大比例的历史已被摘要替代"）
     let compressed_text = match ctx_stats {
       Some(stats) if stats.total_tokens > 0 => {
         format!(
@@ -119,7 +120,7 @@ impl View for SidebarView {
       Line::from(""),
       Line::from(Span::styled("上下文", bold)),
       Line::from(vec![
-        Span::styled("总量  ", Style::default().fg(Color::DarkGray)),
+        Span::styled("压缩前 ", Style::default().fg(Color::DarkGray)),
         Span::raw(total_text),
       ]),
       Line::from(vec![
@@ -127,7 +128,7 @@ impl View for SidebarView {
         Span::raw(compressed_text),
       ]),
       Line::from(vec![
-        Span::styled("当前  ", Style::default().fg(Color::DarkGray)),
+        Span::styled("当前   ", Style::default().fg(Color::DarkGray)),
         Span::raw(current_text),
       ]),
       Line::from(Span::styled(bar, bar_style)),
@@ -146,8 +147,8 @@ impl View for SidebarView {
     frame.render_widget(Paragraph::new(lines).block(block), area);
   }
 
-  fn constraints(&self) -> ratatui::layout::Constraint {
-    ratatui::layout::Constraint::Length(SIDEBAR_WIDTH)
+  fn constraints(&self) -> ratatui_kit::ratatui::layout::Constraint {
+    ratatui_kit::ratatui::layout::Constraint::Length(SIDEBAR_WIDTH)
   }
 }
 
@@ -172,10 +173,10 @@ mod tests {
   // 预期：1502 / 2048 → `1.5K/2.0K (73%)`；窗口未知时只显示当前量。
   #[test]
   fn current_line_shows_current_over_window_ratio() {
-    use ratatui::backend::TestBackend;
+    use ratatui_kit::ratatui::backend::TestBackend;
 
     let mut state = AppState::new(
-      ra_cli::config::ConfigMode::Mock,
+      ra_config::ConfigMode::Mock,
       "p".into(),
       "m".into(),
       Vec::new(),
@@ -189,7 +190,8 @@ mod tests {
     state.status.context_window = 2048;
 
     let mut terminal =
-      ratatui::Terminal::new(TestBackend::new(40, 20)).expect("backend");
+      ratatui_kit::ratatui::Terminal::new(TestBackend::new(40, 20))
+        .expect("backend");
     terminal
       .draw(|frame| SidebarView.render(frame, frame.area(), &state))
       .expect("draw");

@@ -1,11 +1,11 @@
-//! SDK 扩展点演示：外部 crate 只依赖公开 API 注册原生工具与钩子。
+//! SDK 原生插件演示：外部 crate 只依赖公开 API 注册原生工具与钩子。
 //!
-//! 本 crate 是真正的外部视角：除了 `ra-sdk`（扩展接口）与 `ra-tools`
+//! 本 crate 是真正的外部视角：除了 `ra-sdk`（原生插件接口）与 `ra-tools`
 //! / `ra-core`（工具与钩子的公开 trait），不依赖任何宿主内部模块。
-//! 宿主（`ra-cli`）在装配期调用 [`DemoExtension::register`]，登记的
+//! 宿主（`ra-cli`）在装配期调用 [`DemoPlugin::register`]，登记的
 //! 工具与钩子最终接进工具管理器。
 //!
-//! 适用边界：原生扩展走本示例的 trait 方式；wasm 插件见
+//! 适用边界：原生插件走本示例的 trait 方式；wasm 插件见
 //! `examples/plugin-demo`（`ra-plug-pdk`），两套体系不混用。
 
 use std::sync::{Arc, Mutex};
@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use ra_core::error::RiboResult;
 use ra_core::message::{Schema, TextContent, ToolCall, ToolSchema};
-use ra_sdk::{Extension, ExtensionRegistry};
+use ra_sdk::{NativePlugin, NativePluginRegistry};
 use ra_tools::context::ToolContext;
 use ra_tools::hook::{AfterDecision, BeforeDecision, ToolHook};
 use ra_tools::traits::AgentTool;
@@ -22,7 +22,7 @@ use ra_tools::types::{ToolExecutionResult, ToolOutput};
 /// 演示工具：回显入参 `text` 字段。
 ///
 /// 工具名即身份（`schema().name` 与管理器检索口径一致），
-/// 因此名字全局唯一，命名建议带扩展前缀避免与内置工具冲突。
+/// 因此名字全局唯一，命名建议带插件前缀避免与内置工具冲突。
 pub struct EchoTool;
 
 #[async_trait]
@@ -31,7 +31,7 @@ impl AgentTool for EchoTool {
     static SCHEMA: std::sync::OnceLock<ToolSchema> = std::sync::OnceLock::new();
     SCHEMA.get_or_init(|| ToolSchema {
       name: "demo.echo".to_string(),
-      description: "echo the text back, prefixed by the extension".to_string(),
+      description: "echo the text back, prefixed by the plugin".to_string(),
       input_schema: Schema(serde_json::json!({
         "type": "object",
         "properties": { "text": { "type": "string" } },
@@ -116,15 +116,15 @@ impl ToolHook for RecordingHook {
   }
 }
 
-/// 演示扩展：登记一个工具与一个钩子。
-pub struct DemoExtension;
+/// 演示原生插件：登记一个工具与一个钩子。
+pub struct DemoPlugin;
 
-impl Extension for DemoExtension {
+impl NativePlugin for DemoPlugin {
   fn id(&self) -> &'static str {
     "sdk-demo"
   }
 
-  fn register(&self, registry: &mut ExtensionRegistry) -> RiboResult<()> {
+  fn register(&self, registry: &mut NativePluginRegistry) -> RiboResult<()> {
     registry.add_tool(Arc::new(EchoTool))?;
     registry.add_hook(Arc::new(RecordingHook::new().0))?;
     Ok(())
@@ -133,18 +133,18 @@ impl Extension for DemoExtension {
 
 #[cfg(test)]
 mod tests {
-  use ra_sdk::Extension;
+  use ra_sdk::{NativePlugin, NativePluginRegistry};
 
   use super::*;
 
-  // 场景：扩展注册一个工具与一个钩子。
+  // 场景：插件注册一个工具与一个钩子。
   // 预期：注册成功，注册表数量为 2。
   #[test]
-  fn demo_extension_registers_tool_and_hook() {
-    let mut registry = ExtensionRegistry::default();
-    DemoExtension
+  fn demo_plugin_registers_tool_and_hook() {
+    let mut registry = NativePluginRegistry::default();
+    DemoPlugin
       .register(&mut registry)
-      .expect("demo extension registers cleanly");
+      .expect("demo plugin registers cleanly");
     assert_eq!(registry.len(), 2);
   }
 
@@ -153,10 +153,10 @@ mod tests {
   #[test]
   fn registry_order_is_stable() {
     for _ in 0..3 {
-      let mut registry = ExtensionRegistry::default();
-      DemoExtension
+      let mut registry = NativePluginRegistry::default();
+      DemoPlugin
         .register(&mut registry)
-        .expect("demo extension registers cleanly");
+        .expect("demo plugin registers cleanly");
       let (tools, hooks) = registry.into_parts();
       assert_eq!(hooks.len(), 1);
       assert_eq!(tools.len(), 1);
@@ -168,7 +168,7 @@ mod tests {
   // 预期：返回错误，错误文本含工具名。
   #[test]
   fn duplicate_tool_name_is_rejected() {
-    let mut registry = ExtensionRegistry::default();
+    let mut registry = NativePluginRegistry::default();
     registry
       .add_tool(Arc::new(EchoTool))
       .expect("first registration succeeds");
@@ -178,14 +178,14 @@ mod tests {
     assert!(err.message().contains("demo.echo"));
   }
 
-  // 场景：完整接线——把扩展登记的工具与钩子接进工具管理器后执行。
+  // 场景：完整接线——把插件登记的工具与钩子接进工具管理器后执行。
   // 预期：工具可检索并回显；钩子记录到这次调用；审计事件到达。
   #[tokio::test]
-  async fn wired_manager_executes_extension_tool() {
-    let mut registry = ExtensionRegistry::default();
-    DemoExtension
+  async fn wired_manager_executes_plugin_tool() {
+    let mut registry = NativePluginRegistry::default();
+    DemoPlugin
       .register(&mut registry)
-      .expect("demo extension registers cleanly");
+      .expect("demo plugin registers cleanly");
     let (tools, hooks) = registry.into_parts();
 
     // 宿主装配的接线方式：工具逐个注册，钩子追加到链尾
@@ -208,7 +208,7 @@ mod tests {
     let result = manager
       .execute(&call, &ToolContext::detached())
       .await
-      .expect("extension tool executes");
+      .expect("plugin tool executes");
     let ToolOutput::Text(text) = &result.content[0] else {
       panic!("echo tool returns a text output");
     };
@@ -220,5 +220,28 @@ mod tests {
       .await
       .expect("hook audit event should arrive");
     assert_eq!(event.tool, "demo.echo");
+  }
+
+  // 场景：外部 crate 视角构造 NativePluginContext 并读取 getter。
+  // 预期：new 与 getter 可见，四种能力组合均按传入值返回；字段不可直接构造由
+  // ra-sdk 的 compile_fail 文档测试固定。
+  #[test]
+  fn context_capabilities_are_accessible_from_external_crate() {
+    use ra_sdk::{FsRoot, NativePluginContext, SkillIndex};
+
+    let empty = NativePluginContext::new(None, None);
+    assert!(empty.fs_root().is_none());
+    assert!(empty.skill_index().is_none());
+
+    let fs_root = Arc::new(
+      FsRoot::new(std::path::Path::new(".")).expect("workspace root exists"),
+    );
+    let index = Arc::new(SkillIndex::new());
+    let ctx = NativePluginContext::new(
+      Some(Arc::clone(&fs_root)),
+      Some(Arc::clone(&index)),
+    );
+    assert!(Arc::ptr_eq(&fs_root, ctx.fs_root().expect("fs root")));
+    assert!(Arc::ptr_eq(&index, ctx.skill_index().expect("skill index")));
   }
 }

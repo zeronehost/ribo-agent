@@ -4,11 +4,11 @@
 //! 帧计数——保持即时模式渲染纪律。
 
 use ra_agent::turn_state::TurnPhase;
-use ratatui::Frame;
-use ratatui::layout::Rect;
-use ratatui::style::{Color, Modifier, Style};
-use ratatui::text::{Line, Span};
-use ratatui::widgets::Paragraph;
+use ratatui_kit::ratatui::Frame;
+use ratatui_kit::ratatui::layout::Rect;
+use ratatui_kit::ratatui::style::{Color, Modifier, Style};
+use ratatui_kit::ratatui::text::{Line, Span};
+use ratatui_kit::ratatui::widgets::Paragraph;
 
 use super::View;
 use crate::state::AppState;
@@ -56,7 +56,7 @@ impl View for LoadingView {
             .add_modifier(Modifier::BOLD),
         ),
         Span::styled(
-          format!("{phase}{progress}（Ctrl-C 取消）"),
+          format!("{phase}{progress}"),
           Style::default().fg(Color::DarkGray),
         ),
       ])
@@ -66,8 +66,8 @@ impl View for LoadingView {
     frame.render_widget(Paragraph::new(line), area);
   }
 
-  fn constraints(&self) -> ratatui::layout::Constraint {
-    ratatui::layout::Constraint::Length(1)
+  fn constraints(&self) -> ratatui_kit::ratatui::layout::Constraint {
+    ratatui_kit::ratatui::layout::Constraint::Length(1)
   }
 }
 

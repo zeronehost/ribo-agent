@@ -1,14 +1,18 @@
-//! 宿主侧原生扩展 SDK：装配期声明式注册工具与钩子。
+//! 宿主侧原生插件 SDK：装配期声明式注册工具与钩子。
 //!
 //! 外部 crate 只依赖本 crate 与 `ra-tools` 的公开 trait，即可为宿主
 //! 提供原生工具与决策钩子；注册发生在宿主装配层（`ra-cli` 的装配
-//! 入口），不需要改宿主内部模块。适用边界：原生扩展编译进宿主进程，
+//! 入口），不需要改宿主内部模块。适用边界：原生插件编译进宿主进程，
 //! 走本 crate 的普通 trait；wasm 插件面向 guest 侧组件 ABI（见
 //! `ra-plug-pdk`），两套体系不合并、不混用。
 //!
+//! [`NativePluginContext`] 只供宿主构造内置原生插件时注入受控能力
+//! （[`FsRoot`] / [`SkillIndex`]）；[`NativePlugin::register`] 不接收
+//! 上下文，外置原生插件拿不到宿主的受控能力实例。
+//!
 //! # Examples
 //!
-//! 实现一个扩展并注册工具与钩子：
+//! 实现一个插件并注册工具与钩子：
 //!
 //! ```
 //! use std::sync::Arc;
@@ -16,7 +20,7 @@
 //! use async_trait::async_trait;
 //! use ra_core::error::RiboResult;
 //! use ra_core::message::{ToolCall, ToolSchema, Schema};
-//! use ra_sdk::{Extension, ExtensionRegistry};
+//! use ra_sdk::{NativePlugin, NativePluginRegistry};
 //! use ra_tools::context::ToolContext;
 //! use ra_tools::hook::{AfterDecision, BeforeDecision, ToolHook};
 //! use ra_tools::traits::AgentTool;
@@ -88,23 +92,23 @@
 //!   }
 //! }
 //!
-//! // 扩展本体：装配期被宿主调用一次
-//! struct DemoExtension;
+//! // 插件本体：装配期被宿主调用一次
+//! struct DemoPlugin;
 //!
-//! impl Extension for DemoExtension {
+//! impl NativePlugin for DemoPlugin {
 //!   fn id(&self) -> &'static str {
 //!     "demo"
 //!   }
 //!
-//!   fn register(&self, registry: &mut ExtensionRegistry) -> RiboResult<()> {
+//!   fn register(&self, registry: &mut NativePluginRegistry) -> RiboResult<()> {
 //!     registry.add_tool(Arc::new(EchoTool))?;
 //!     registry.add_hook(Arc::new(NoopHook))?;
 //!     Ok(())
 //!   }
 //! }
 //!
-//! let mut registry = ExtensionRegistry::default();
-//! DemoExtension.register(&mut registry).expect("extension registers cleanly");
+//! let mut registry = NativePluginRegistry::default();
+//! DemoPlugin.register(&mut registry).expect("plugin registers cleanly");
 //! assert_eq!(registry.len(), 2);
 //! ```
 
@@ -114,54 +118,60 @@ use ra_core::error::{RiboError, RiboResult};
 use ra_tools::hook::ToolHook;
 use ra_tools::traits::AgentTool;
 
+/// 宿主注入内置原生插件的受控能力类型，供装配层与外部视角测试使用。
+pub use ra_tools::{fs::FsRoot, skill::SkillIndex};
+
 /// 本 crate 产生的错误统一归属的领域。
 const DOMAIN: &str = "sdk";
 
 /// 同名工具重复注册的错误码。
 const CODE_DUPLICATE_TOOL: &str = "duplicate_tool";
 
-/// 宿主侧原生扩展：装配期一次性登记本扩展提供的工具与钩子。
+/// 宿主侧原生插件：装配期一次性登记本插件提供的工具与钩子。
 ///
 /// 实现方持有自身 immutable 状态，`register` 在装配期被宿主调用
 /// 恰好一次；运行期不会再触发注册。工具与钩子通过
-/// [`ExtensionRegistry`] 登记，宿主最终把它们接进工具管理器。
+/// [`NativePluginRegistry`] 登记，宿主最终把它们接进工具管理器。
 ///
-/// 错误语义：`register` 返回 `Err` 表示扩展自身装配失败，宿主按
-/// 启动致命处理，错误会带上 [`Extension::id`] 归因；工具与钩子的
+/// 错误语义：`register` 返回 `Err` 表示插件自身装配失败，宿主按
+/// 启动致命处理，错误会带上 [`NativePlugin::id`] 归因；工具与钩子的
 /// 登记错误经 `?` 透传即可，不要吞掉。
-pub trait Extension: Send + Sync {
-  /// 扩展唯一标识，用于日志与错误归因。
+pub trait NativePlugin: Send + Sync {
+  /// 插件唯一标识，用于日志与错误归因。
   ///
   /// 同一宿主进程内应保持唯一；重复标识不拦截，但会让错误归属
   /// 无法区分，实现方应避免。
   fn id(&self) -> &'static str;
 
-  /// 向注册表登记本扩展提供的工具与钩子。
+  /// 向注册表登记本插件提供的工具与钩子。
+  ///
+  /// 本方法不接收宿主上下文：外置原生插件只能登记自己构造的工具与钩子，
+  /// 不获得宿主的 [`FsRoot`] / [`SkillIndex`] 实例。
   ///
   /// # Errors
   ///
-  /// 工具名重复（[`ExtensionRegistry::add_tool`]）或扩展自身
+  /// 工具名重复（[`NativePluginRegistry::add_tool`]）或插件自身
   /// 初始化失败时返回错误；宿主按启动致命处理。
-  fn register(&self, registry: &mut ExtensionRegistry) -> RiboResult<()>;
+  fn register(&self, registry: &mut NativePluginRegistry) -> RiboResult<()>;
 }
 
 /// 注册表消费产出的类型别名：登记完成的工具与钩子列表。
-pub type RegistryParts = (Vec<Arc<dyn AgentTool>>, Vec<Arc<dyn ToolHook>>);
+pub type NativePluginParts = (Vec<Arc<dyn AgentTool>>, Vec<Arc<dyn ToolHook>>);
 
-/// 扩展注册表：装配期收集工具与钩子的纯数据容器。
+/// 注册表：装配期收集工具与钩子的纯数据容器。
 ///
-/// 宿主在装配阶段构建并交给各扩展登记；登记完成后经
-/// [`ExtensionRegistry::into_parts`] 一次性取走，接进工具管理器。
+/// 宿主在装配阶段构建并交给各插件登记；登记完成后经
+/// [`NativePluginRegistry::into_parts`] 一次性取走，接进工具管理器。
 /// 本类型不持有任何运行时状态，也不是工具的长期持有者。
 #[derive(Default)]
-pub struct ExtensionRegistry {
+pub struct NativePluginRegistry {
   /// 已登记的工具（按登记顺序）。
   tools: Vec<Arc<dyn AgentTool>>,
   /// 已登记的钩子（按登记顺序）。
   hooks: Vec<Arc<dyn ToolHook>>,
 }
 
-impl ExtensionRegistry {
+impl NativePluginRegistry {
   /// 登记一个工具。
   ///
   /// 工具身份取 `tool.schema().name`（工具名即身份，与工具管理器
@@ -178,7 +188,7 @@ impl ExtensionRegistry {
   ///
   /// use async_trait::async_trait;
   /// use ra_core::message::ToolSchema;
-  /// use ra_sdk::ExtensionRegistry;
+  /// use ra_sdk::NativePluginRegistry;
   /// use ra_tools::traits::AgentTool;
   ///
   /// struct StubTool;
@@ -209,7 +219,7 @@ impl ExtensionRegistry {
   ///   }
   /// }
   ///
-  /// let mut registry = ExtensionRegistry::default();
+  /// let mut registry = NativePluginRegistry::default();
   /// registry.add_tool(Arc::new(StubTool)).expect("first register succeeds");
   /// // 同名工具重复登记被拒绝
   /// assert!(registry.add_tool(Arc::new(StubTool)).is_err());
@@ -233,8 +243,8 @@ impl ExtensionRegistry {
   ///
   /// [`ToolHook`] trait 没有 id 方法，钩子不去重、按登记顺序执行；
   /// 同一钩子实例登记多次就是执行多次，这是语义而非缺陷。本方法
-  /// 不会失败，返回 [`RiboResult`] 只为与 [`ExtensionRegistry::add_tool`]
-  /// 形态一致，便于扩展注册流程统一用 `?` 透传。
+  /// 不会失败，返回 [`RiboResult`] 只为与 [`NativePluginRegistry::add_tool`]
+  /// 形态一致，便于插件注册流程统一用 `?` 透传。
   ///
   /// # Errors
   ///
@@ -261,8 +271,73 @@ impl ExtensionRegistry {
   /// 消费接口：宿主装配层取走后接进工具管理器；取走后注册表归空，
   /// 不可重复消费。
   #[must_use]
-  pub fn into_parts(self) -> RegistryParts {
+  pub fn into_parts(self) -> NativePluginParts {
     (self.tools, self.hooks)
+  }
+}
+
+/// 宿主注入内置原生插件的受控能力上下文。
+///
+/// 字段私有且类型带 `#[non_exhaustive]`，后续新增宿主能力时只扩本结构，
+/// 不改 [`NativePlugin::register`] 签名。该上下文是能力注入容器，
+/// 不是安全隔离：外置插件无法通过 [`NativePlugin::register`] 获得宿主的
+/// 能力实例；即使自行构造本结构，也只是自建能力，拿不到宿主实例。
+/// 原生插件本就是构建期选定的可信代码。
+///
+/// 外部 crate 无法通过结构体字面量直接构造本类型：
+///
+/// ```compile_fail
+/// use ra_sdk::NativePluginContext;
+///
+/// let _ctx = NativePluginContext { fs_root: None };
+/// ```
+#[derive(Default)]
+#[non_exhaustive]
+pub struct NativePluginContext {
+  /// 文件系统沙箱根（仅 `builtin.fs` 需要）。
+  fs_root: Option<Arc<FsRoot>>,
+  /// 技能正文索引（仅 `builtin.skills` 需要）。
+  skill_index: Option<Arc<SkillIndex>>,
+}
+
+impl NativePluginContext {
+  /// 由宿主装配层构造上下文；两项能力按候选插件按需传入。
+  ///
+  /// # Examples
+  ///
+  /// ```
+  /// use std::sync::Arc;
+  ///
+  /// use ra_sdk::{FsRoot, NativePluginContext, SkillIndex};
+  ///
+  /// let ctx = NativePluginContext::new(
+  ///   Some(Arc::new(FsRoot::new(std::path::Path::new("."))?)),
+  ///   Some(Arc::new(SkillIndex::new())),
+  /// );
+  /// assert!(ctx.fs_root().is_some());
+  /// assert!(ctx.skill_index().is_some());
+  /// # Ok::<(), ra_core::error::RiboError>(())
+  /// ```
+  pub fn new(
+    fs_root: Option<Arc<FsRoot>>,
+    skill_index: Option<Arc<SkillIndex>>,
+  ) -> Self {
+    Self {
+      fs_root,
+      skill_index,
+    }
+  }
+
+  /// 宿主注入的文件系统沙箱根。
+  #[must_use]
+  pub fn fs_root(&self) -> Option<&Arc<FsRoot>> {
+    self.fs_root.as_ref()
+  }
+
+  /// 宿主注入的技能索引快照。
+  #[must_use]
+  pub fn skill_index(&self) -> Option<&Arc<SkillIndex>> {
+    self.skill_index.as_ref()
   }
 }
 
@@ -347,7 +422,7 @@ mod tests {
   // 预期：len 为 2；空注册表 len 为 0 且 is_empty 为真。
   #[test]
   fn len_counts_tools_and_hooks() {
-    let mut registry = ExtensionRegistry::default();
+    let mut registry = NativePluginRegistry::default();
     assert!(registry.is_empty());
     registry
       .add_tool(StubTool::new("a"))
@@ -367,7 +442,7 @@ mod tests {
   // 预期：返回错误，错误文本含工具名与 sdk 领域错误码。
   #[test]
   fn duplicate_tool_name_is_rejected() {
-    let mut registry = ExtensionRegistry::default();
+    let mut registry = NativePluginRegistry::default();
     registry
       .add_tool(StubTool::new("dup"))
       .expect("first register");
@@ -383,7 +458,7 @@ mod tests {
   // 预期：全部成功，不误伤。
   #[test]
   fn distinct_tool_names_all_accepted() {
-    let mut registry = ExtensionRegistry::default();
+    let mut registry = NativePluginRegistry::default();
     registry.add_tool(StubTool::new("a")).expect("register a");
     registry.add_tool(StubTool::new("b")).expect("register b");
     assert_eq!(registry.len(), 2);
@@ -393,7 +468,7 @@ mod tests {
   // 预期：工具按 a、b、c 顺序返回，钩子为空。
   #[test]
   fn into_parts_preserves_registration_order() {
-    let mut registry = ExtensionRegistry::default();
+    let mut registry = NativePluginRegistry::default();
     registry.add_tool(StubTool::new("a")).expect("register a");
     registry.add_tool(StubTool::new("b")).expect("register b");
     registry.add_tool(StubTool::new("c")).expect("register c");
@@ -410,7 +485,7 @@ mod tests {
   #[tokio::test]
   async fn duplicate_hook_instances_are_kept_in_order() {
     let calls = Arc::new(Mutex::new(Vec::new()));
-    let mut registry = ExtensionRegistry::default();
+    let mut registry = NativePluginRegistry::default();
     let hook: Arc<dyn ToolHook> = Arc::new(TagHook {
       tag: "same",
       calls: Arc::clone(&calls),
@@ -432,5 +507,41 @@ mod tests {
       hook.before_tool_call(&call, &ctx).await;
     }
     assert_eq!(*calls.lock().expect("lock poisoned"), vec!["same", "same"]);
+  }
+
+  // 场景：上下文四种 Some/None 组合。
+  // 预期：getter 原样返回对应 Option<&Arc<...>>，且共享同一 Arc 实例。
+  #[test]
+  fn context_getters_reflect_all_capability_combinations() {
+    let empty = NativePluginContext::new(None, None);
+    assert!(empty.fs_root().is_none());
+    assert!(empty.skill_index().is_none());
+
+    let fs_root = Arc::new(
+      FsRoot::new(std::path::Path::new(".")).expect("workspace root exists"),
+    );
+    let skill_index = Arc::new(SkillIndex::new());
+
+    let fs_only = NativePluginContext::new(Some(Arc::clone(&fs_root)), None);
+    assert!(Arc::ptr_eq(&fs_root, fs_only.fs_root().expect("fs root")));
+    assert!(fs_only.skill_index().is_none());
+
+    let skills_only =
+      NativePluginContext::new(None, Some(Arc::clone(&skill_index)));
+    assert!(skills_only.fs_root().is_none());
+    assert!(Arc::ptr_eq(
+      &skill_index,
+      skills_only.skill_index().expect("skill index")
+    ));
+
+    let both = NativePluginContext::new(
+      Some(Arc::clone(&fs_root)),
+      Some(Arc::clone(&skill_index)),
+    );
+    assert!(Arc::ptr_eq(&fs_root, both.fs_root().expect("fs root")));
+    assert!(Arc::ptr_eq(
+      &skill_index,
+      both.skill_index().expect("skill index")
+    ));
   }
 }

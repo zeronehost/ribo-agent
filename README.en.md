@@ -29,15 +29,21 @@ Ribo Agent ships two binaries — `ribo` (a streaming command-line REPL) and `ri
 
 | Crate | Responsibility |
 | :--- | :--- |
-| `ra-core` | Unified error type and conversation message model (user / assistant / tool / usage). |
+| `ra-core` | Unified error type, conversation message model, and cross-layer shared defaults. |
 | `ra-provider` | Provider abstraction, model catalog, gateway (fallback / circuit-break / admission), and OpenAI-compatible adapters. |
-| `ra-tools` | `AgentTool` declaration, registry, schema validation, circuit-break orchestration, and built-in tools. |
+| `ra-tools` | `AgentTool` declaration, registry, schema validation, circuit-break orchestration, and controlled capabilities (`FsRoot` / `SkillIndex`). |
+| `ra-sdk` | Native plugin API for external crates: `NativePlugin` / `NativePluginRegistry` / `NativePluginContext`. |
+| `ra-builtin-plugins` | Built-in tools as native plugins: `builtin.core` / `builtin.fs` / `builtin.skills` (directory `crates/builtin`). |
+| `ra-config` | Unified configuration layer: schema, layered loading and merging, field-level origin tracking, `auth.toml` credentials, and project code trust. |
 | `ra-agent` | Event-driven agent loop, session, abort / queue. |
 | `ra-harness` | Session container: persistence, context compaction, system prompt, and skill loading. |
-| `ra-cli` | Command-line interaction layer: REPL, streaming render, layered config (binary `ribo`). |
+| `ra-plugins` | WASM plugin host and component runtime (ACL sandbox, signature verification, event gate). |
+| `ra-plug-pdk` / `ra-plug-pdk-macro` | Component PDK and proc macros for plugin authors. |
+| `ra-cli` | Command-line interaction layer and runtime assembly: REPL, one-shot commands, grants, and audit (binary `ribo`). |
 | `ra-tui` | Terminal TUI: five-zone full-screen interaction (binary `ribo-tui`). |
+| `ra-server` | HTTP service layer: session endpoints, SSE streams, approval routes, and OpenAPI spec. |
 
-The workspace is organized in `Cargo.toml` with `resolver = "3"`; members are `crates/*` and `internals/git-hook`.
+The workspace is organized in `Cargo.toml` with `resolver = "3"`; members are `crates/*`, `examples/*`, and `internals/git-hook`.
 
 ---
 
@@ -107,6 +113,8 @@ Inside the REPL / TUI, a line starting with `/` is treated as a command; any oth
 ## Configuration
 
 Configuration uses a **multi-layer schema**; each layer is independent with zero cross-layer coupling. `[routing].default` is an explicit `(provider, model)` entry: one provider can declare multiple models via its `models` array, with automatic fallback through the implicit same-provider chain and `[[routing.fallback]]` rules.
+
+The configuration model, layered loading, origin tracking, credentials, and project code trust live in `ra-config`; `ra-cli::config` re-exports its API as a compatibility facade, while runtime assembly and authorization hooks stay in `ra-cli`.
 
 | Layer | Key fields | Defaults |
 | :--- | :--- | :--- |
@@ -218,7 +226,7 @@ The gateway layer provides retries, first-token timeout, cross-provider fallback
 
 ## Built-in Tools
 
-Registered via `ra_tools::builtin::register_builtin`, **13** in total (plus `skill_read` when a skill index is configured). `echo` is registered in development builds only (`cfg(debug_assertions)`) and does not exist in release builds.
+Provided by `ra-builtin-plugins` as three native plugins (`builtin.core` / `builtin.fs` / `builtin.skills`), **13** in total (plus `skill_read` when a skill index is configured). The `ra-cli` assembly layer constructs `NativePluginContext` with controlled capabilities and registers them through `register_host_extensions` alongside external native plugins. `echo` is registered in development builds only (`cfg(debug_assertions)`) and does not exist in release builds.
 
 | Tool | Description | Sandbox |
 | :--- | :--- | :--- |

@@ -1,0 +1,24 @@
+[package]
+name = "ra-builtin-plugins"
+description = "宿主内置原生插件：核心、受限文件系统与技能读取工具族"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+publish.workspace = true
+repository.workspace = true
+readme.workspace = true
+license.workspace = true
+
+[dependencies]
+ra-core.workspace = true
+ra-tools.workspace = true
+ra-sdk.workspace = true
+async-trait.workspace = true
+evalexpr.workspace = true
+glob.workspace = true
+jiff.workspace = true
+regex.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true

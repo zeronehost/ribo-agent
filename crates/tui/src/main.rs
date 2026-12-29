@@ -10,6 +10,7 @@
 //! 「there is no reactor running」；若改回手工构建 `Runtime`，必须把
 //! 构建与 `enter()` 提前到启动键盘 task **之前**。
 
+use std::io::IsTerminal as _;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -17,27 +18,36 @@ use clap::Parser;
 use ra_cli::config::assemble::{
   AssembleOptions, CliSession, assemble_with_options,
 };
-use ra_cli::config::{LoadOutcome, resolve_config_path};
+use ra_config::{LoadOutcome, resolve_config_path};
 use ra_core::error::for_error;
 
 mod app;
+mod approval;
+mod collapse;
+mod command_dispatch;
+mod event_reducer;
 mod input;
+mod input_dispatch;
+mod kit;
 mod lifecycle;
+mod mouse;
+mod plan;
 mod render_helpers;
+mod session_history;
 mod state;
+mod transcript;
 mod trust_gate;
 mod turn;
 mod view;
 
-use crate::app::App;
-use crate::lifecycle::RawModeGuard;
+use ratatui_kit::{element, prelude::*};
 
 /// ra-tui 启动参数。
 #[derive(Debug, Parser)]
 #[command(name = "ribo-tui", version, about = "Ribo Agent 终端 TUI")]
 pub struct TuiArgs {
   /// 配置文件路径；未指定时自动探测 ribo.toml
-  ///（与 ra-cli 共用 `resolve_config_path`）。
+  ///（与 ra-cli 共用 `ra_config::resolve_config_path`）。
   #[arg(short, long, value_name = "PATH")]
   pub config: Option<PathBuf>,
 
@@ -79,13 +89,12 @@ async fn main() -> ExitCode {
     eprintln!("配置错误：{}", for_error(err));
     return ExitCode::FAILURE;
   }
-  let root = outcome.harness.root.clone();
-
   // 日志落文件（stdout 由 TUI 全屏占用）
-  // 全局域启用 → 日志写全局目录；否则写项目目录（失败自动回退）
+  // 由 [global].logs_to_global 独立选择：默认项目 .ribo/logs，
+  // 显式开启才写全局目录；失败回退项目 .ribo/logs
   let log_guard = match ra_cli::logging::init_file_logging_with_fallback(
     &outcome.log_root(),
-    &root,
+    &outcome.log_fallback_root(),
   ) {
     Ok(guard) => guard,
     Err(err) => {
@@ -103,6 +112,12 @@ async fn main() -> ExitCode {
   for w in &outcome.warnings {
     tracing::warn!(warning = %w, "config warning");
   }
+  tracing::info!(
+    config = %config_path.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),
+    harness_root = %outcome.harness.root.display(),
+    cwd = %std::env::current_dir().map(|p| p.display().to_string()).unwrap_or_default(),
+    "resolved harness root"
+  );
 
   // Ctrl-C 超时（[tui] 层，读实际生效的配置文件）
   // 必须基于解析后的路径：未指定 --config 时 args.config 为 None，
@@ -170,43 +185,56 @@ async fn main() -> ExitCode {
   // 插件事件分发 task：入口在 runtime 内 spawn（装配层只构造、不 spawn）
   session.spawn_event_dispatcher();
 
-  // raw mode + panic hook + 主循环
-  let _log_guard = log_guard; // guard 持有至进程结束（非阻塞 writer）
-  let _raw = match RawModeGuard::enter() {
-    Ok(guard) => guard,
-    Err(err) => {
-      eprintln!("终端初始化失败：{err}");
-      return ExitCode::FAILURE;
-    }
-  };
+  // 终端可用性预检：TUI 需要真实 TTY（raw mode / 备用屏）。伪终端宿主
+  // （内嵌代理终端、管道重定向）下 ratatui init 可能**静默阻塞**——
+  // 与其卡死无输出，不如快速失败并给出明确指引。
+  if !std::io::stdin().is_terminal() && !std::io::stdout().is_terminal() {
+    eprintln!(
+      "ribo-tui 需要在真实终端中运行（未检测到 TTY）。\n\
+       请在真正的终端模拟器 / IDE 内置终端 / tmux 中启动，\
+       不要通过管道或内嵌代理终端运行。"
+    );
+    return ExitCode::FAILURE;
+  }
+
+  // 初始化阶段探针：终端 raw mode / 备用屏 / 光标状态全部交给 kit
+  // `fullscreen()`（内部 `ratatui::init` 进入、`RestoreGuard` 退出恢复），
+  // 这里不重复执行——手动进入与框架恢复不匹配会留下残留状态（如手动
+  // 隐藏光标后无人恢复）。探针只作为进入框架前的阶段标记：任一步卡死时
+  // 全局日志会停在最后一条 `tui init` 上，据此定位冻结点。
+  tracing::info!("tui init: step1 raw mode");
+  tracing::info!("tui init: step1 ok");
+  tracing::info!("tui init: step2 alt screen");
+  tracing::info!("tui init: step2 ok");
+  // 注意：此处刻意不预创建 crossterm EventStream 探针——其构造/Drop 会
+  // 触碰 crossterm 全局事件 reader 单例（INTERNAL_EVENT_READER），Drop 还
+  // 会向全局 waker 注入假唤醒，污染后续 kit 框架自建 EventStream 的事件
+  // 送达（PTY E2E 事故复盘：按键全无响应的头号嫌疑即此探针）。
+  tracing::info!("tui init: step3 ok, entering fullscreen");
+
+  // ratatui-kit 运行时：终端 raw mode / 备用屏 / 鼠标捕获 / 事件流 / 渲染循环
+  // 由框架接管（RestoreGuard 恢复）；键盘与鼠标事件由框架 `terminal.next_event()`
+  // 读取，经 RiboApp 的 Global handler 转投 `Runtime` 输入通道。
   lifecycle::install_panic_hook();
 
-  // spawn_blocking 需要 Tokio 上下文：此处已在 #[tokio::main] 的 runtime 内。
-  // 若改为手工 Runtime::block_on，必须先构建并 enter() 到本行之前。
-  let (key_rx, keyboard_task) = crate::app::spawn_keyboard();
-  let terminal = match ratatui::Terminal::new(
-    ratatui::backend::CrosstermBackend::new(std::io::stdout()),
-  ) {
-    Ok(terminal) => terminal,
-    Err(err) => {
-      eprintln!("终端后端初始化失败：{err}");
-      return ExitCode::FAILURE;
-    }
-  };
+  let runtime = std::sync::Arc::new(kit::Runtime::new(session, ctrl_c_timeout));
+  // RiboApp 经 `use_context::<Arc<Runtime>>` 取会话服务：根上下文只有
+  // SystemContext，必须用 ContextProvider 包裹注入。
+  let run_result = element!(ContextProvider(value: Some(ratatui_kit::Context::owned(std::sync::Arc::clone(&runtime)))) {
+    kit::RiboApp()
+  })
+  .fullscreen_with(RunOptions { mouse: true })
+  .await;
+  tracing::info!("tui init: fullscreen returned");
 
-  let mut app = App::new(session, key_rx);
-  app.state.ctrl_c_timeout = ctrl_c_timeout;
-  // runtime 由 #[tokio::main] 提供，直接 await 主循环即可
-  let run_result = app.run(terminal).await;
-
-  // 键盘 task 在主循环退出后由 blocking_send 失败自然结束
-  let _ = keyboard_task.is_finished();
+  let _log_guard = log_guard; // guard 持有至进程结束（非阻塞 writer）
 
   match run_result {
     Ok(()) => ExitCode::SUCCESS,
     Err(err) => {
-      // run 内部错误路径已由 panic hook / guard 兜底恢复终端
-      eprintln!("TUI 运行错误：{err:#}");
+      // 框架 RestoreGuard / panic hook 兜底恢复终端
+      tracing::error!(error = %err, "tui run failed");
+      eprintln!("TUI 运行错误：{err}");
       ExitCode::FAILURE
     }
   }

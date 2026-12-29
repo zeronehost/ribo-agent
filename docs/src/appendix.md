@@ -30,6 +30,7 @@ api_key = "$OPENAI_API_KEY"
 id = "your-model-name"
 context_window = 131072       # 可选，默认 8192；按模型供应商文档填写
                                 # 用途：状态行 ctx 占比分母 + 压缩触发预算
+# max_tokens = 16384          # 可选，单次生成输出上限；缺省沿用提供方默认
 
 [[providers]]
 provider_id = "anthropic-backup"
@@ -62,21 +63,23 @@ initial_backoff_ms = 500       # 默认 500，首次重试基础退避
 jitter_ratio = 0.25            # 默认 0.25，延迟 ±25% 随机抖动
 
 # ── compression 层 ──────────────────────────────────────────
-# enabled = false 时本段其余参数全部不生效；summarizer_model 缺省时压缩
-# 退化为纯滑窗，max_summary_input_tokens 也不参与计算。
+# enabled = false 时本段其余参数全部不生效；summarizer_model 缺省时使用
+# 主模型生成摘要（默认同模型），显式指定的模型必须已在 providers 注册。
 [compression]
 enabled = false                # 默认 false：未显式开启绝不丢弃历史
 trigger_ratio = 0.75           # 默认 0.75，估算 token 超过 context_window × 比例触发
-keep_recent_turns = 4          # 默认 4，保留最近 4 个 user 轮
-# summarizer_model = "..."     # Option 字段：注释掉即 None（默认），无摘要模型时
-#                              # 压缩退化为纯滑窗；填写则用该模型生成摘要
+keep_recent_ratio = 0.25       # 默认 0.25，recent 保留预算占可用输入预算比例（范围 0.05–0.90）
+# summarizer_model = "..."     # Option 字段：注释掉即 None（默认），使用主模型生成摘要；
+#                              # 填写则用该模型生成摘要，未注册拒绝启动
 max_summary_chars = 2048       # 默认 2048，摘要按字符截断
 hysteresis_ratio = 1.10        # 默认 1.10，估算需达到上次触发的该倍数才重摘要（范围 1–10）
-cooldown_turns = 2             # 默认 2，触发后冷却轮数（冷却期复用摘要、不调 LLM，≤100）
+cooldown_checks = 2            # 默认 2，最小判定次数间隔（冷却期复用摘要、不调 LLM，≤100）
 enable_incremental = true      # 默认 true，增量压缩（false = 每次全量摘要）
 incremental_rebuild_every = 8  # 默认 8，每 N 次增量强制全量重建（范围 1–32；
                                 # 仅增量开启时生效；1 = 每次全量，与 false 等价）
-# max_summary_input_tokens = 0 # 默认 0 = 自动取摘要模型窗口 70%；>0 手动指定摘要输入上限
+# max_summary_input_tokens = 0 # 默认 0 = 自动取 min(摘要模型窗口 70%, 可用输入预算)；
+#                              # >0 手动指定摘要输入上限，超过自动上限启动即报错
+summary_timeout_secs = 120     # 默认 120，摘要链路总截止秒数（范围 5–600），超时走降级链
 
 # ── session 层 ──────────────────────────────────────────────
 [session]
@@ -88,7 +91,9 @@ checkpoint_max_turns = 1       # 默认 1（每轮落盘）；自上次落盘以
 # ── tools 层 ────────────────────────────────────────────────
 # fs 沙箱 = harness.root（v3：无独立 fs_root 配置；项目外数据走挂载点）。
 [tools]
-builtin_enabled = true         # 默认 true，注册全部内置工具
+builtin_enabled = true         # 默认 true，注册全部内置原生插件
+# enabled_plugins = [...]      # 可选：按插件 id 启停全部原生插件
+# profile = "coding"           # 可选：命名工具集 profile，与 enabled_plugins 二选一
 
 # 输出统一截断（进入模型上下文前；默认与内置 fs 工具上限对齐）
 [tools.output]
@@ -116,7 +121,9 @@ include_environment = true     # 默认 true，系统提示注入 <environment> 
 
 # ── global 层（全局域，跨项目共享；默认启用）─────────────────
 # [global]
-# enabled = true                 # 默认 true；目录不存在时自动禁用（非致命）
+# enabled = true                 # 默认 true；全局域/信任闸门开关，目录不存在时自动禁用（非致命）
+# logs_to_global = false         # 默认 false；独立控制日志根：true 才写 <global-dir>/logs，
+#                                # false 写 <harness.root>/.ribo/logs（与 enabled 正交）
 # dir = "/home/you/.config/ribo" # 可选；须绝对路径（~ 不展开）；--global-dir 优先；
 #                                # 未设置时用平台默认配置目录 + /ribo。
 #                                # 全局配置 settings.toml、auth.toml 与信任记录
@@ -181,7 +188,8 @@ include_environment = true     # 默认 true，系统提示注入 <environment> 
     ├── skills/            # 项目技能（固定扫描根）
     ├── plugins/           # 插件 wasm（固定扫描目录；缺失 = 软跳过）
     ├── sessions/          # 会话存储
-    ├── logs/              # 日志（全局域启用时日志写全局目录）
+    ├── memory/            # 长期记忆（records.jsonl / cursor.json，[memory] 启用时）
+    ├── logs/              # 日志（默认落点；仅 [global] logs_to_global = true 时改写全局目录）
     └── trusted_keys.json  # 插件签名公钥白名单（require_signature=true 时必须存在）
 ```
 
@@ -211,6 +219,7 @@ api_key = "$OPENAI_API_KEY"      # 留空时从 auth.toml 补充（Global 来源
 [[providers.models]]
 id             = "your-model-name"
 context_window = 131072        # 可选，默认 8192；ctx 占比与压缩预算共用
+# max_tokens    = 16384        # 可选，单次生成输出上限
 
 [retry]
 max_retries = 3
@@ -265,7 +274,8 @@ note = "reviewed by reading plugins/*.wasm"
 | 产物 | 位置 | 说明 |
 | :--- | :--- | :--- |
 | 会话存储 | `<root>/.ribo/sessions/{hash前2}/{hash}.jsonl` | JSONL 会话流，程序自动读写；文件名取会话键的 blake3 哈希，原始键在首行 meta |
-| 日志 | `<root>/.ribo/logs/cli.log.<日期>`（或全局域 logs/） | 按日滚动，非阻塞写入线程持有 |
+| 长期记忆 | `<root>/.ribo/memory/records.jsonl`、`cursor.json` | `[memory] enabled = true` 时由投影器写入；旧 `<root>/memory/` 不读取、不迁移 |
+| 日志 | `<root>/.ribo/logs/cli.log.<日期>`（仅 `[global] logs_to_global = true` 时为 `<global-dir>/logs/`） | 按日滚动，非阻塞写入线程持有；全局目录不可写时回退项目 `.ribo/logs` |
 
 ## 相关章节
 

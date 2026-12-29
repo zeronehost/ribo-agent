@@ -31,14 +31,17 @@ Ribo Agent 以 `ribo` / `ribo-tui` 两个二进制提供命令行与全屏终端
 
 | Crate | 职责 |
 | :--- | :--- |
-| `ra-core` | 统一错误类型与对话消息模型（用户 / 助手 / 工具 / 用量）。 |
+| `ra-core` | 统一错误类型、对话消息模型与跨层共享默认值。 |
 | `ra-provider` | Provider 抽象、模型目录、网关（降级 / 熔断 / 准入）与 OpenAI 兼容适配器。 |
-| `ra-tools` | `AgentTool` 声明、注册表、Schema 校验、熔断编排与内置工具。 |
+| `ra-tools` | `AgentTool` 声明、注册表、Schema 校验、熔断编排与受控能力（`FsRoot` / `SkillIndex`）。 |
+| `ra-sdk` | 外部原生插件 API：`NativePlugin` / `NativePluginRegistry` / `NativePluginContext`。 |
+| `ra-builtin-plugins` | 内置工具原生插件：`builtin.core` / `builtin.fs` / `builtin.skills`（目录 `crates/builtin`）。 |
+| `ra-config` | 统一配置层：配置模型、分层加载与合并、字段级来源追踪、`auth.toml` 凭据与项目代码信任。 |
 | `ra-agent` | 事件驱动的 agent loop、会话、abort / queue。 |
 | `ra-harness` | 会话容器：持久化、上下文压缩、系统提示与技能加载。 |
 | `ra-plugins` | WASM 插件宿主与组件运行时（ACL 沙箱、签名校验、事件门禁）。 |
 | `ra-plug-pdk` / `ra-plug-pdk-macro` | 插件作者用的组件 PDK 与过程宏。 |
-| `ra-cli` | 命令行交互层：REPL、一次性子命令与分层配置（二进制 `ribo`）。 |
+| `ra-cli` | 命令行交互层与运行时装配：REPL、一次性子命令、授权与审计（二进制 `ribo`）。 |
 | `ra-tui` | 终端 TUI：五区全屏交互（二进制 `ribo-tui`）。 |
 | `ra-server` | HTTP 服务层：会话维护端点、SSE 事件流、审批路由与 OpenAPI 规格。 |
 
@@ -121,6 +124,8 @@ cargo run -p ra-tui        # 全屏终端 TUI
 ## 配置
 
 配置采用**多层 schema**，各层相互独立、层间零交叉；`[routing].default` 为网关查询入口的显式 `(provider, model)` 二元组，一个 provider 可经 `models` 数组声明多个模型，失败时按隐式链与 `[[routing.fallback]]` 规则自动降级。
+
+配置模型、分层加载、来源追踪、凭据与项目代码信任由 `ra-config` 提供；`ra-cli::config` 重导出其 API 作为兼容门面，运行时装配与授权钩子留在 `ra-cli`。
 
 | 层 | 关键字段 | 默认值 |
 | :--- | :--- | :--- |
@@ -261,7 +266,7 @@ ribo rpc [--session KEY]                     # 从 stdin 逐行读 NDJSON 命令
 
 ## 内置工具
 
-注册入口为 `ra_tools::builtin::register_builtin`，共 **13** 个（另有配置技能索引时附加的 `skill_read`）。其中 `echo` 仅在开发环境（debug 构建）注册，发布构建中不存在。
+内置工具由 `ra-builtin-plugins` 以 `builtin.core` / `builtin.fs` / `builtin.skills` 三个原生插件提供，共 **13** 个（另有配置技能索引时附加的 `skill_read`）。`ra-cli` 装配层构造 `NativePluginContext` 注入受控能力后，经 `register_host_extensions` 与外置原生插件统一注册。其中 `echo` 仅在开发环境（debug 构建）注册，发布构建中不存在。
 
 | 工具 | 说明 | 沙箱 |
 | :--- | :--- | :--- |

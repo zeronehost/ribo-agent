@@ -157,7 +157,8 @@ struct RpcRequest {
   provider: Option<String>,
   model: Option<String>,
   // approve 命令字段：`request_id` 关联挂起审批，
-  // `action` 取 approve / deny / edit；edit 时 `args` 为改后参数
+  // `action` 取 approve / deny / edit / answer；edit 时 `args` 为改后参数，
+  // answer 时 `selected` 为预设选项、`answer` 为自定义 / 自由输入正文
   #[serde(default)]
   request_id: Option<String>,
   #[serde(default)]
@@ -166,6 +167,10 @@ struct RpcRequest {
   args: Option<Value>,
   #[serde(default)]
   note: Option<String>,
+  #[serde(default)]
+  selected: Option<String>,
+  #[serde(default)]
+  answer: Option<String>,
 }
 
 /// 解析一行请求；坏 JSON 或字段类型不符返回 `Err(rpc.bad_request)`。
@@ -535,19 +540,7 @@ async fn handle_line(
         return LineOutcome::Continue;
       };
       let action = request.action.as_deref().unwrap_or("");
-      let note = request.note.clone();
-      // action → 决策：approve 一次通过不落盘 grant；edit 必须带改后参数。
-      let outcome = match action {
-        "approve" => {
-          Some(ra_tools::approval::ApprovalOutcome::Approve { grant: None })
-        }
-        "deny" => Some(ra_tools::approval::ApprovalOutcome::Deny { note }),
-        "edit" => request
-          .args
-          .clone()
-          .map(|args| ra_tools::approval::ApprovalOutcome::Edit { args, note }),
-        _ => None,
-      };
+      let outcome = rpc_approval_outcome(&request);
       let Some(outcome) = outcome else {
         result_line(out, &id, false, Some("rpc.bad_request"));
         return LineOutcome::Continue;
@@ -573,6 +566,40 @@ async fn handle_line(
       error_line(out, &id, "rpc.unknown_command");
       LineOutcome::Continue
     }
+  }
+}
+
+/// 把 RPC `approve` 命令映射为人工决策；非法或缺参返回 `None`（`rpc.bad_request`）。
+fn rpc_approval_outcome(
+  request: &RpcRequest,
+) -> Option<ra_tools::approval::ApprovalOutcome> {
+  use ra_tools::approval::{ApprovalOutcome, HumanAnswer};
+  match request.action.as_deref()? {
+    "approve" => Some(ApprovalOutcome::Approve { grant: None }),
+    "deny" => Some(ApprovalOutcome::Deny {
+      note: request.note.clone(),
+    }),
+    "edit" => request.args.clone().map(|args| ApprovalOutcome::Edit {
+      args,
+      note: request.note.clone(),
+    }),
+    "answer" => {
+      let selected = request
+        .selected
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+      let text = request
+        .answer
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| selected.clone())?;
+      Some(ApprovalOutcome::Answer(HumanAnswer { selected, text }))
+    }
+    _ => None,
   }
 }
 
@@ -683,5 +710,44 @@ mod tests {
     let value: Value = serde_json::from_str(&line).expect("合法 JSON");
     assert_eq!(value["ok"], true);
     assert!(value.get("code").is_none(), "成功时不应带 code");
+  }
+
+  // 场景：RPC approve 的 answer 动作支持预设选项与自定义文本；缺正文拒绝。
+  #[test]
+  fn rpc_approval_outcome_parses_answer() {
+    let chosen: RpcRequest = serde_json::from_value(serde_json::json!({
+      "type": "approve",
+      "request_id": "req-1",
+      "action": "answer",
+      "selected": "方案 B"
+    }))
+    .expect("request");
+    assert!(matches!(
+      rpc_approval_outcome(&chosen),
+      Some(ra_tools::approval::ApprovalOutcome::Answer(answer))
+        if answer.selected.as_deref() == Some("方案 B")
+          && answer.text == "方案 B"
+    ));
+
+    let custom: RpcRequest = serde_json::from_value(serde_json::json!({
+      "type": "approve",
+      "request_id": "req-1",
+      "action": "answer",
+      "answer": "保留旧接口"
+    }))
+    .expect("request");
+    assert!(matches!(
+      rpc_approval_outcome(&custom),
+      Some(ra_tools::approval::ApprovalOutcome::Answer(answer))
+        if answer.selected.is_none() && answer.text == "保留旧接口"
+    ));
+
+    let empty: RpcRequest = serde_json::from_value(serde_json::json!({
+      "type": "approve",
+      "request_id": "req-1",
+      "action": "answer"
+    }))
+    .expect("request");
+    assert!(rpc_approval_outcome(&empty).is_none());
   }
 }

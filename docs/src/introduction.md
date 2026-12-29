@@ -24,6 +24,18 @@ Ribo Agent 是一个运行在终端里的 AI 代理（agent）应用：用自然
 
 产品本体由一组职责单一的 Rust crate 组成：模型提供方抽象、工具系统、事件驱动的 agent 循环、会话容器与配置装配。架构与 crate 划分见[项目开发指南](./development.md)。
 
+## 编码场景快速开始
+
+仓库根目录的 `config/coding.toml` 给出一份可直接改用的配置：按需 `plan` 工具、编码工具集 `profile = "coding"`、工具输出截断、输入侧脱敏与注入检测，以及对六个文件修改工具的人工审批规则。复制到项目根目录并填入自己的端点、模型名与 `$OPENAI_API_KEY` 后即可运行：
+
+```bash
+cp config/coding.toml ribo.toml
+# 按需修改 ribo.toml 中的 base_url 与模型名，然后设置 OPENAI_API_KEY
+ribo
+```
+
+`ribo.toml` 被 .gitignore 忽略，不会覆盖模板。其他配置项见[配置详解](./configuration.md)。
+
 ## 本文档的范围
 
 文档分为两部分：

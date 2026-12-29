@@ -12,12 +12,13 @@
 use std::sync::Arc;
 
 use ra_agent::{
-  error::context_build_error, session::Session, traits::ContextProvider,
-  types::AgentContext,
+  error::context_build_error, session::Session, session_meta::SessionKind,
+  traits::ContextProvider, types::AgentContext,
 };
 use ra_core::{
   error::RiboResult,
-  message::{Content, Message},
+  message::{Message, UserContent, UserMessage},
+  utils::time::now_ms,
 };
 use ra_provider::options::CancelToken;
 
@@ -36,6 +37,10 @@ use crate::{
 /// 注入路径固定的记忆类型过滤。
 const MEMORY_INJECT_KINDS: [MemoryKind; 2] =
   [MemoryKind::Episodic, MemoryKind::Semantic];
+
+/// A1 进度判断指令：作为临时 user 段追加到请求上下文末尾，
+/// 与 `ra_agent::planning::plan_markdown_text` 识别的计划格式配合。
+const PROGRESS_INSTRUCTION: &str = "当前任务有既定计划（见上方「## 步骤」）。先判断进度：已完成哪些步骤、正在执行哪一步、是否有步骤失败。按计划继续；若计划与现状明显不符，先说明原因再给出修订后的步骤。";
 
 /// Harness 上下文装配器。
 ///
@@ -57,6 +62,10 @@ pub struct HarnessContext {
   memory_config: MemoryConfig,
   /// 输入侧防护开关（脱敏 / 注入检测，默认全开）。
   input_guard: InputGuardConfig,
+  /// 是否追加 A1 进度判断临时段（跟随 `[session] planning`）。
+  planning: bool,
+  /// 是否追加 C 工具失败经验临时段（跟随 `[session] tool_notes`）。
+  tool_notes: bool,
 }
 
 impl HarnessContext {
@@ -88,6 +97,8 @@ impl HarnessContext {
       memory: None,
       memory_config: MemoryConfig::default(),
       input_guard: InputGuardConfig::default(),
+      planning: false,
+      tool_notes: false,
     }
   }
 
@@ -95,6 +106,23 @@ impl HarnessContext {
   /// 缺省构造即全开，无需调用）。
   pub fn with_input_guard(mut self, guard: InputGuardConfig) -> Self {
     self.input_guard = guard;
+    self
+  }
+
+  /// 装配推理增强的临时注入段开关（`[session]` 同源）。
+  ///
+  /// - `planning`：A1 进度判断指令，仅当 `Session::snapshot()` 中存在
+  ///   历史计划消息且其后已有其他消息时追加；
+  /// - `tool_notes`：C 工具失败经验段，内容由 `Session::tool_notes_summary`
+  ///   每轮按当前笔记表生成。
+  ///
+  /// 两段都在 `build` 返回前追加到请求消息末尾，不进转录、不改 system
+  /// prompt（保证 prompt caching 命中）、不参与压缩；顺序固定为「进度指令 →
+  /// 失败经验」。子会话跳过这两段，其余装配（输入侧防护、压缩、记忆与
+  /// system prompt）照常执行。
+  pub fn with_reasoning(mut self, planning: bool, tool_notes: bool) -> Self {
+    self.planning = planning;
+    self.tool_notes = tool_notes;
     self
   }
 
@@ -277,7 +305,8 @@ impl ContextProvider for HarnessContext {
     // system prompt 估算 + 回写 overhead 基准
     // 循环依赖破解：本轮预算用上一轮的 last_overhead（在 compact 内读取），
     // 本轮组装完成的实际 prompt 长度写回，作为下一轮的基准。
-    let prompt_tokens = estimate_prompt_tokens(&system_prompt);
+    let prompt_tokens =
+      ra_core::message::estimate_prompt_tokens(&system_prompt);
     if let Some(compactor) = &self.compactor {
       compactor.set_last_overhead(&session.key, prompt_tokens);
       tracing::debug!(
@@ -287,10 +316,10 @@ impl ContextProvider for HarnessContext {
       );
     }
 
-    // 压缩三态统计（总量 / 已压缩 / 当前）
-    // 总量 = 压缩前完整历史（含本轮输入）；已压缩 = 被移出视图的 prefix；
-    // 当前 = 最近请求视图（outcome.messages）+ system prompt（含摘要注入）。
-    // 口径统一走 唯一真值估算函数。
+    // 压缩三态统计（压缩前 / 已压缩 / 当前）
+    // 压缩前 = 压缩时可见消息序列（含本轮输入，不含 system prompt）；
+    // 已压缩 = 被移出视图的 prefix；当前 = 最近请求视图（outcome.messages）
+    // + system prompt（含摘要注入）。口径统一走唯一真值估算函数。
     let stats = ra_agent::session::CompactionStats {
       total_tokens: ra_core::message::estimate_context_tokens(&messages),
       compressed_tokens: outcome.compressed_tokens,
@@ -306,37 +335,64 @@ impl ContextProvider for HarnessContext {
       "compaction stats written to session"
     );
 
+    // 临时注入段：固定在压缩、记忆检索、system prompt 组装与压缩统计
+    // 之后，不参与压缩、不进转录、不改 system prompt、不影响 UsageLedger。
+    // 子会话复用同一个 HarnessContext，这里只跳过 A1 / C 两段，其余装配照常。
+    let mut messages = outcome.messages;
+    if session.kind() != SessionKind::Subagent {
+      // A1：判定基于历史 snapshot（本轮刚生成的计划尚未落库）
+      if self.planning && has_executed_plan(&session.snapshot()) {
+        push_temp_instruction(&mut messages, PROGRESS_INSTRUCTION);
+      }
+      // C：按当前笔记表每轮重新生成临时经验段
+      if self.tool_notes {
+        let notes = session.tool_notes_summary();
+        if !notes.is_empty() {
+          push_temp_instruction(&mut messages, &notes);
+        }
+      }
+    }
+
     // 产物
     // compaction_triggered / compaction_failed 由压缩原因推导（互斥）；
     // 冷却抑制 / 复用摘要二者皆为 false，不发射事件。
     Ok(AgentContext::new(
       system_prompt,
-      outcome.messages,
+      messages,
       outcome.reason == crate::compaction::CompactionReason::Summarized,
       outcome.reason == crate::compaction::CompactionReason::SummaryFailed,
     ))
   }
 }
 
-/// system prompt 的 token 估算（唯一真值口径）。
+/// 历史转录中是否存在「已落库计划 + 其后已有其他消息」。
 ///
-/// 图片 / 工具调用占位在系统提示中不出现，保守计 0。
-fn estimate_prompt_tokens(system_prompt: &[Content]) -> usize {
-  system_prompt
-    .iter()
-    .map(|content| match content {
-      Content::Text(text) => {
-        ra_core::message::estimate_tokens_from_chars(&text.content)
-      }
-      _ => 0,
-    })
-    .sum()
+/// 计划由 `ra_agent::planning::plan_markdown_text` 识别（`plan` 工具的
+/// 成功结果或旧转录中的纯文本助手计划），不新增消息元数据；
+/// 若计划被压缩摘要替代、转录里找不到标记，则本轮不注入 A1 进度指令。
+fn has_executed_plan(snapshot: &[Message]) -> bool {
+  let Some(pos) = snapshot.iter().rposition(|message| {
+    ra_agent::planning::plan_markdown_text(message).is_some()
+  }) else {
+    return false;
+  };
+  // 计划消息恰为末条时不注入：还没有任何执行历史可供判断进度
+  pos + 1 < snapshot.len()
+}
+
+/// 追加一条临时 user 指令段（不写回会话转录）。
+fn push_temp_instruction(messages: &mut Vec<Message>, text: &str) {
+  messages.push(Message::User(UserMessage {
+    visibility: None,
+    content: UserContent::Text(text.to_string()),
+    timestamp: now_ms(),
+  }));
 }
 
 /// 冷启动统计估算（`SessionStatsEstimator` 实现）。
 ///
-/// 冷启动尚未发生压缩：总量 = 当前转录估算，已压缩 = 0。
-/// 「当前使用量」为 **0**——本次进程尚未发起任何请求，窗口尚未被占用；
+/// 冷启动尚未发生压缩：压缩前 = 当前转录中可见消息的估算，已压缩 = 0。
+/// 「当前请求估算」为 **0**——本次进程尚未发起任何请求，窗口尚未被占用；
 /// 首次 `build` 后由真实请求视图覆写（冷启动不预填当前量）。
 impl crate::session_provider::SessionStatsEstimator for HarnessContext {
   fn estimate_stats(
@@ -412,6 +468,29 @@ mod tests {
     make_compactor_with(Vec::new(), context_window)
   }
 
+  /// 摘要链路测试专用压缩器：窗口 16384、输出预留 64。
+  ///
+  /// 摘要请求与普通请求一样受 Gateway 硬预算门禁约束（输入估算 +
+  /// instruction + 输出预留 + 1024 余量 ≤ 窗口），窗口 64 的旧辅助会被
+  /// 门禁拒绝、摘要必然失败；本辅助与 [`summary_transcript`] 的消息
+  /// 体量配套，保证摘要链路真实可达。
+  fn make_summary_compactor_with(steps: Vec<MockStep>) -> Arc<Compactor> {
+    let provider_id = ProviderId::parse("mock").unwrap();
+    let model = Model::new(
+      provider_id.clone(),
+      ModelId::parse("mock-model").unwrap(),
+      "Mock Model",
+      "http://localhost",
+    )
+    .with_context_window(16384)
+    .with_max_tokens(64);
+    let mock =
+      Arc::new(MockProvider::new(provider_id, vec![model.clone()], steps));
+    let mut gateway = Gateway::new(GatewayConfig::default());
+    gateway.register(mock).unwrap();
+    Arc::new(Compactor::new(Arc::new(gateway), model))
+  }
+
   /// 产出固定文本增量的摘要步骤。
   ///
   /// `MockStep::Complete` 同步路径只推 `Start` + `Done`、不发
@@ -466,6 +545,23 @@ mod tests {
       .collect()
   }
 
+  /// 大体量转录（12 对大消息，全部 User 消息）：估算约 12650 token，
+  /// 超过触发预算（0.75 × 16384 − 200 = 12088）；prefix 约 10550，
+  /// 不超摘要输入上限（min(0.7 × 16384, usable) = 11468）且可通过
+  /// 硬预算门禁。
+  fn summary_transcript() -> Vec<Message> {
+    let pad =
+      "lorem ipsum dolor sit amet consectetur adipiscing elit ".repeat(38);
+    (0..12)
+      .flat_map(|i| {
+        vec![
+          user_text_message(format!("q{i} with padding {pad}")),
+          user_text_message(format!("a{i} with padding {pad}")),
+        ]
+      })
+      .collect()
+  }
+
   /// passthrough 退化为直通，snapshot + input 原样拼接。
   #[tokio::test]
   async fn passthrough_builds_transcript_plus_input() {
@@ -498,7 +594,7 @@ mod tests {
         compaction: CompactionConfig {
           enabled: true,
           trigger_ratio: 0.75,
-          keep_recent_turns: 2,
+          keep_recent_ratio: 0.25,
           summarizer_model: None,
           ..CompactionConfig::default()
         },
@@ -600,14 +696,13 @@ mod tests {
   #[tokio::test]
   async fn compaction_summary_flows_into_system_prompt() {
     let session = Session::new("s1");
-    let msgs = padded_transcript();
+    let msgs = summary_transcript();
     session.append_messages(&msgs);
 
     // 摘要步骤固定返回结构化 JSON，mock 网关按调用顺序消费
-    let compactor = make_compactor_with(
-      vec![text_step(&summary_text("kept decisions and paths"))],
-      64,
-    );
+    let compactor = make_summary_compactor_with(vec![text_step(
+      &summary_text("kept decisions and paths"),
+    )]);
     let provider = HarnessContext::new(
       builder("TPL"),
       Some(compactor),
@@ -616,7 +711,7 @@ mod tests {
         compaction: CompactionConfig {
           enabled: true,
           trigger_ratio: 0.75,
-          keep_recent_turns: 2,
+          keep_recent_ratio: 0.25,
           summarizer_model: Some(ModelId::parse("mock-model").unwrap()),
           ..CompactionConfig::default()
         },
@@ -653,13 +748,12 @@ mod tests {
   #[tokio::test]
   async fn compaction_triggered_flag_flows_into_agent_context() {
     let session = Session::new("s1");
-    let msgs = padded_transcript();
+    let msgs = summary_transcript();
     session.append_messages(&msgs);
 
-    let compactor = make_compactor_with(
-      vec![text_step(&summary_text("kept decisions and paths"))],
-      64,
-    );
+    let compactor = make_summary_compactor_with(vec![text_step(
+      &summary_text("kept decisions and paths"),
+    )]);
     let provider = HarnessContext::new(
       builder("TPL"),
       Some(compactor),
@@ -668,7 +762,7 @@ mod tests {
         compaction: CompactionConfig {
           enabled: true,
           trigger_ratio: 0.75,
-          keep_recent_turns: 2,
+          keep_recent_ratio: 0.25,
           summarizer_model: Some(ModelId::parse("mock-model").unwrap()),
           ..CompactionConfig::default()
         },
@@ -697,7 +791,7 @@ mod tests {
         compaction: CompactionConfig {
           enabled: true,
           trigger_ratio: 0.75,
-          keep_recent_turns: 2,
+          keep_recent_ratio: 0.25,
           summarizer_model: None,
           ..CompactionConfig::default()
         },
@@ -735,15 +829,14 @@ mod tests {
   #[tokio::test]
   async fn overhead_writeback_keeps_second_build_alive() {
     let session = Session::new("s1");
-    let msgs = padded_transcript();
+    let msgs = summary_transcript();
     session.append_messages(&msgs);
 
     // 只注入一步摘要：第二次 build 若再次调 LLM 会脚本耗尽失败回退——
     // 但只要状态正确，第二次要么被冷却/滞回抑制（不调 LLM），要么回退滑窗。
-    let compactor = make_compactor_with(
-      vec![text_step(&summary_text("kept decisions and paths"))],
-      64,
-    );
+    let compactor = make_summary_compactor_with(vec![text_step(
+      &summary_text("kept decisions and paths"),
+    )]);
     let provider = HarnessContext::new(
       builder("TPL"),
       Some(compactor),
@@ -752,9 +845,9 @@ mod tests {
         compaction: CompactionConfig {
           enabled: true,
           trigger_ratio: 0.75,
-          keep_recent_turns: 2,
+          keep_recent_ratio: 0.25,
           summarizer_model: Some(ModelId::parse("mock-model").unwrap()),
-          cooldown_turns: 2,
+          cooldown_checks: 2,
           ..CompactionConfig::default()
         },
         include_environment: false,
@@ -1131,5 +1224,226 @@ mod tests {
       .unwrap();
 
     assert_eq!(clean.system_prompt, flagged.system_prompt);
+  }
+
+  /// 构造 `render_plan_markdown` 既定格式的计划消息。
+  fn plan_assistant_message(text: &str) -> Message {
+    let mut assistant = AssistantMessage::empty("mock", "mock-model", 0);
+    assistant.content = vec![Content::Text(TextContent {
+      content: text.to_string(),
+      signature: None,
+    })];
+    Message::Assistant(assistant)
+  }
+
+  /// 取出上下文中的临时 user 指令文本。
+  fn temp_instructions(ctx: &AgentContext) -> Vec<&str> {
+    ctx
+      .messages
+      .iter()
+      .filter_map(|message| match message {
+        Message::User(user) => match &user.content {
+          UserContent::Text(text) => Some(text.as_str()),
+          _ => None,
+        },
+        _ => None,
+      })
+      .collect()
+  }
+
+  const PLAN_MARKDOWN: &str =
+    "## 目标\n\n整理目录\n\n## 步骤\n\n1. 列出文件\n2. 归类移动\n";
+
+  // 场景：A1 进度指令的真实时序与不变量。
+  // 预期：计划消息恰为末条时不注入；其后已有消息时注入；
+  // planning 关闭与开启的 system prompt 逐字节相等，转录不写回。
+  #[tokio::test]
+  async fn a1_progress_injection_timing_and_invariants() {
+    let session = Session::new("a1");
+    let enabled =
+      HarnessContext::passthrough("system").with_reasoning(true, false);
+    let disabled = HarnessContext::passthrough("system");
+
+    let before = session.snapshot();
+    let without_plan = enabled
+      .build(&session, vec![user_text_message("开始")])
+      .await
+      .unwrap();
+    assert!(
+      !temp_instructions(&without_plan)
+        .iter()
+        .any(|text| text.contains("先判断进度"))
+    );
+
+    // 计划刚产出但尚未落库：snapshot 中只有历史条目，不含计划
+    session.append_messages(&[plan_assistant_message(PLAN_MARKDOWN)]);
+    let plan_only = enabled.build(&session, Vec::new()).await.unwrap();
+    assert!(
+      !temp_instructions(&plan_only)
+        .iter()
+        .any(|text| text.contains("先判断进度")),
+      "计划为末条时不注入"
+    );
+
+    // 计划之后已有执行消息（下一次用户输入触发的 build）
+    session.append_messages(&[user_text_message("执行第一步")]);
+    let transcript_before = session.snapshot();
+    let with_progress = enabled.build(&session, Vec::new()).await.unwrap();
+    assert!(
+      temp_instructions(&with_progress)
+        .iter()
+        .any(|text| text.contains("先判断进度"))
+    );
+    assert_eq!(before, session.snapshot()[..before.len()]);
+    assert_eq!(session.snapshot(), transcript_before, "临时段不进转录");
+    let baseline = disabled.build(&session, Vec::new()).await.unwrap();
+    assert_eq!(with_progress.system_prompt, baseline.system_prompt);
+  }
+
+  // 场景：计划被压缩摘要替代、转录里找不到既定标记。
+  // 预期：A1 本轮不注入（不回溯历史压缩前内容）。
+  #[tokio::test]
+  async fn a1_not_injected_when_plan_absent_from_snapshot() {
+    let session = Session::new("a1-compacted");
+    session.append_messages(&[
+      plan_assistant_message("历史摘要：已完成目录整理"),
+      user_text_message("继续"),
+    ]);
+    let provider =
+      HarnessContext::passthrough("system").with_reasoning(true, false);
+    let ctx = provider.build(&session, Vec::new()).await.unwrap();
+    assert!(
+      !temp_instructions(&ctx)
+        .iter()
+        .any(|text| text.contains("先判断进度"))
+    );
+  }
+
+  // 场景：计划来自模型按需调用的 plan 工具结果。
+  // 预期：成功结果在后续消息存在时触发 A1；失败的 plan 结果不触发。
+  #[tokio::test]
+  async fn a1_progress_injection_recognizes_plan_tool_result() {
+    use ra_core::message::{Content, TextContent, ToolResultMessage};
+
+    let plan_result = |is_error: bool| {
+      Message::ToolResult(ToolResultMessage {
+        tool_call_id: "c1".into(),
+        tool_name: ra_agent::planning::PLAN_TOOL_NAME.into(),
+        is_error,
+        timestamp: 0,
+        content: vec![Content::Text(TextContent {
+          content: PLAN_MARKDOWN.into(),
+          signature: None,
+        })],
+        details: None,
+        usage: None,
+        added_tool_names: Vec::new(),
+        visibility: None,
+      })
+    };
+    let provider =
+      HarnessContext::passthrough("system").with_reasoning(true, false);
+
+    let session = Session::new("a1-tool-plan");
+    session
+      .append_messages(&[plan_result(false), user_text_message("执行第一步")]);
+    let ctx = provider.build(&session, Vec::new()).await.unwrap();
+    assert!(
+      temp_instructions(&ctx)
+        .iter()
+        .any(|text| text.contains("先判断进度"))
+    );
+
+    let failed = Session::new("a1-tool-plan-failed");
+    failed
+      .append_messages(&[plan_result(true), user_text_message("执行第一步")]);
+    let ctx = provider.build(&failed, Vec::new()).await.unwrap();
+    assert!(
+      !temp_instructions(&ctx)
+        .iter()
+        .any(|text| text.contains("先判断进度"))
+    );
+  }
+
+  // 场景：C 工具失败经验按当前表注入、A1 与 C 的顺序、system prompt 稳定。
+  // 预期：空表不含经验段；非空表末尾含经验段；A1 在前、C 在后；
+  // system prompt 与未开启时逐字节相等，转录不写回。
+  #[tokio::test]
+  async fn tool_notes_injection_order_and_invariants() {
+    let session = Session::new("notes-ctx");
+    let enabled =
+      HarnessContext::passthrough("system").with_reasoning(true, true);
+    let baseline_provider = HarnessContext::passthrough("system");
+
+    session.append_messages(&[
+      plan_assistant_message(PLAN_MARKDOWN),
+      user_text_message("执行第一步"),
+    ]);
+    let empty = enabled.build(&session, Vec::new()).await.unwrap();
+    let empty_temp: Vec<&str> = temp_instructions(&empty)
+      .into_iter()
+      .filter(|text| {
+        text.contains("先判断进度") || text.contains("本会话工具失败经验")
+      })
+      .collect();
+    assert_eq!(empty_temp.len(), 1, "空表仅含 A1 段");
+
+    session.record_tool_failure("fs.write", "path api_key=secret1234 missing");
+    let transcript_before = session.snapshot();
+    let ctx = enabled.build(&session, Vec::new()).await.unwrap();
+    let temp: Vec<&str> = temp_instructions(&ctx)
+      .into_iter()
+      .filter(|text| {
+        text.contains("先判断进度") || text.contains("本会话工具失败经验")
+      })
+      .collect();
+    assert_eq!(temp.len(), 2);
+    assert!(temp[0].contains("先判断进度"), "A1 在前");
+    assert!(temp[1].contains("本会话工具失败经验"), "C 在后");
+    assert!(!temp[1].contains("secret1234"), "凭据应脱敏");
+    assert_eq!(session.snapshot(), transcript_before, "临时段不进转录");
+    let baseline = baseline_provider.build(&session, Vec::new()).await.unwrap();
+    assert_eq!(ctx.system_prompt, baseline.system_prompt);
+  }
+
+  // 场景：子会话复用同一个 HarnessContext（builder 开关为 true）。
+  // 预期：只跳过 A1 / C 临时段，input_guard 脱敏、system prompt 组装照常。
+  #[tokio::test]
+  async fn subagent_skips_reasoning_temp_segments_keeps_guard() {
+    let session = Session::with_usage_kind(
+      "sub/run",
+      Arc::new(ra_agent::usage::UsageLedger::new()),
+      ra_agent::SessionKind::Subagent,
+      Some("parent".to_string()),
+    );
+    session.append_messages(&[
+      plan_assistant_message(PLAN_MARKDOWN),
+      user_text_message("执行"),
+      tool_result_message(serde_json::json!({ "api_key": "sk-abc" })),
+    ]);
+    session.record_tool_failure("fs.write", "path missing");
+    let provider =
+      HarnessContext::passthrough("system").with_reasoning(true, true);
+    let ctx = provider.build(&session, Vec::new()).await.unwrap();
+
+    let instructions = temp_instructions(&ctx);
+    assert!(!instructions.iter().any(|text| text.contains("先判断进度")));
+    assert!(
+      !instructions
+        .iter()
+        .any(|text| text.contains("本会话工具失败经验"))
+    );
+    let details = match &ctx.messages[2] {
+      Message::ToolResult(t) => t.details.as_ref().expect("details"),
+      other => panic!("unexpected message: {other:?}"),
+    };
+    assert_eq!(details["api_key"], "<redacted>", "子会话仍过 input_guard");
+    assert_eq!(
+      ctx.system_prompt,
+      vec![Content::Text(TextContent {
+        content: "system".into(),
+        signature: None,
+      })]
+    );
   }
 }

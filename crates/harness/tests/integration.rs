@@ -1189,3 +1189,60 @@ async fn prompt_with_attribution_persists_under_caller_run_id() {
     .snapshot();
   assert_eq!(replayed.len(), 2, "回放应还原 2 条消息，无重复");
 }
+
+/// 只读读取：内存命中取快照、磁盘未命中仅回放、缺失 key 不写 meta。
+#[tokio::test]
+async fn read_session_messages_is_strictly_read_only() {
+  fn jsonl_files(dir: &std::path::Path) -> usize {
+    fn walk(dir: &std::path::Path) -> usize {
+      std::fs::read_dir(dir)
+        .map(|entries| {
+          entries
+            .filter_map(Result::ok)
+            .map(|e| {
+              let path = e.path();
+              if path.is_dir() {
+                walk(&path)
+              } else if path.extension().is_some_and(|ext| ext == "jsonl") {
+                1
+              } else {
+                0
+              }
+            })
+            .sum()
+        })
+        .unwrap_or(0)
+    }
+    walk(dir)
+  }
+
+  let dir = test_dir("read_session_messages_is_strictly_read_only");
+  let store = Arc::new(JsonlSessionStore::new(dir.clone()));
+  let key = "parent/sub/run_1/c1";
+  store
+    .append(key, "run_1", &[user_text_message("子任务输入")])
+    .await
+    .unwrap();
+  assert_eq!(jsonl_files(&dir), 1);
+
+  let (harness, provider) = build_harness(store.clone(), vec![]);
+  // 磁盘回放：不物化内存会话，不新增文件
+  let disk = harness.read_session_messages(key).await.unwrap();
+  assert_eq!(disk.len(), 1);
+  assert!(provider.get(key).await.is_none());
+  assert_eq!(jsonl_files(&dir), 1);
+
+  // 内存命中：先经 session_messages 物化，再只读读取取同一快照
+  let in_mem = harness.session_messages(key).await.unwrap();
+  assert_eq!(in_mem.len(), 1);
+  assert_eq!(
+    harness.read_session_messages(key).await.unwrap().len(),
+    in_mem.len()
+  );
+  assert_eq!(jsonl_files(&dir), 1);
+
+  // 不存在的 key：返回错误且不创建空会话文件
+  assert!(harness.read_session_messages("missing/key").await.is_err());
+  assert_eq!(jsonl_files(&dir), 1);
+  assert!(provider.get("missing/key").await.is_none());
+}

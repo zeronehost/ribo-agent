@@ -91,6 +91,15 @@ API 端点。
 
 默认值 8192 对多数现代模型偏小，会让占比虚高、压缩过早触发。每个模型都应显式填写供应商公布的窗口值；配置模板用的是 131072。缺省该字段不会报错，但行为通常不是你想要的。
 
+### providers.models.max_tokens
+
+- 类型：`u64`
+- 默认值：缺省（沿用提供方默认）
+
+单次生成的最大输出 token 数。配置后会下发到请求体（字段名受 `providers.compat.max_tokens_field` 控制），并作为发送前硬预算门禁的输出预留；未配置时请求体不含上限字段，由提供方决定输出上限，硬预算门禁回退到内部基线 1024。
+
+长文档写入等大输出场景建议显式填写，使上限可观测且与预算估算一致。输出撞上限时工具参数 JSON 可能被截断，循环会回灌「分块写入」提示并在连续三轮截断后终止，避免空参数反复重试。
+
 ### providers.compat
 
 - 类型：`[providers.compat]` 表（可选）
@@ -231,19 +240,19 @@ targets = [{ provider = "anthropic-backup" }]
 
 估算 token 超过 `context_window × trigger_ratio` 时触发压缩。允许取值 0–1；填 0 表示任何非空上下文都触发，通常不实用。
 
-### compression.keep_recent_turns
+### compression.keep_recent_ratio
 
-- 类型：`usize`
-- 默认值：`4`
+- 类型：`f64`
+- 默认值：`0.25`（范围 0.05–0.90）
 
-压缩时保留最近的 user 轮数，不参与摘要。
+压缩时保留给最近消息的预算占可用输入预算的比例。切分按 token 预算从尾部选择安全边界（user 消息边界或工具调用结果完整边界），保证 recent 部分尽量大且不会截断未闭合的工具调用对。
 
 ### compression.summarizer_model
 
 - 类型：`Option<String>`
 - 默认值：`None`
 
-摘要模型（如 `"gpt-4o-mini"`）。缺省时压缩退化为纯滑窗。
+摘要模型（如 `"gpt-4o-mini"`）。缺省时使用当前主模型生成摘要（默认同模型）；显式指定的模型必须在 providers 中已注册，否则拒绝启动。运行期摘要请求失败会回退主模型重试，仍失败则走降级链（见下文 summary_timeout_secs 与失败门控）。
 
 ### compression.max_summary_chars
 
@@ -259,12 +268,12 @@ targets = [{ provider = "anthropic-backup" }]
 
 滞回比例：估算需达到上次触发值的该倍数才重新摘要，防止边界来回抖动。
 
-### compression.cooldown_turns
+### compression.cooldown_checks
 
 - 类型：`u32`
 - 默认值：`2`（上限 100）
 
-触发后的冷却轮数：冷却期复用上次摘要、不调 LLM。
+两次有效压缩动作之间的最小判定次数间隔：冷却期内复用上次摘要、不调 LLM。压缩判定在每次请求装配时进行（而不是每回合一次），因此该值按判定次数计。
 
 ### compression.enable_incremental
 
@@ -283,9 +292,20 @@ targets = [{ provider = "anthropic-backup" }]
 ### compression.max_summary_input_tokens
 
 - 类型：`usize`
-- 默认值：`0`（自动取摘要模型窗口的 70%）
+- 默认值：`0`（自动取 min(摘要模型窗口的 70%, 可用输入预算)）
 
-摘要输入的 token 上限。超限时丢弃最早的增量部分，保留摘要块与最近增量。
+摘要输入的 token 上限。超限时丢弃最早的增量部分，保留摘要块与最近增量。手动指定的值超过自动上限时启动即报错（fail-fast），不会静默放大。
+
+### compression.summary_timeout_secs
+
+- 类型：`u64`
+- 默认值：`120`（范围 5–600）
+
+摘要链路的总截止时间（秒）。同一压缩动作内按候选顺序依次尝试各摘要模型（含回退主模型），共享这一个总截止；超时后按摘要失败处理，走降级链（近两轮内连续失败且窗口允许时延迟压缩，否则回退滑窗）。
+
+### 废弃配置键迁移
+
+`keep_recent_turns` 与 `cooldown_turns` 已废弃：加载配置时仍可解析，但会被忽略并输出警告日志，请改用 `keep_recent_ratio` 与 `cooldown_checks`。
 
 ### 摘要格式与文件跟踪（0.0.10 起）
 
@@ -331,9 +351,37 @@ REPL 启动时的会话键；`/sessions <名称>` 可切换或新建会话。
 - 类型：`bool`
 - 默认值：`false`
 
-回合前的显式规划开关。开启后每个回合先让模型按固定 schema（`goal` + `steps`）输出一份结构化计划，计划作为普通助手消息进入转录，后续轮次自动看到并遵循；规划失败或预算剩余不足时自动降级为直接工具循环，会话不中断。
+按需规划开关。开启后向模型注册 `plan` 工具，入参按固定 schema（`goal` + 非空 `steps`，单字段上限 200 字符）由工具管理器校验：`steps` 为对象数组 `[{"title": "...", "status": "pending|in_progress|done|error"}]`（`status` 缺省 `pending`），兼容旧字符串数组。执行结果渲染为带状态标记的 Markdown（目标 + 编号步骤）作为普通工具结果进会话转录；模型可随任务进展再次调用 `plan` 提交全量最新状态动态调整计划，每次调用在转录与 TUI 折叠面板中各保留一份独立彩色步骤列表（未开始默认色、已完成绿色、错误红色、进行中蓝色）。模型按任务自行决定是否调用：复杂多步骤任务可先规划，简单问答无需多一轮调用；工具本身不发起额外 LLM 请求，取消、预算、事件与工具审计走既有工具链路。子代理的工具白名单不含 `plan`。
 
-开启后**每个回合都会多一次 LLM 调用**——适合多步骤长任务；简单问答场景不建议开启。规划消耗计入 `[budget]` 预算：预算任一 token 维度剩余低于预留阈值（1000 token）时跳过规划，规划把预算烧穿时循环会在轮首立即熔断（计划消息保留在转录），这是预算语义的直接结果。
+主会话另外固定注册 `ask_user`（不受本开关控制，子代理不可用）：模型不确定决策时可弹框提问或给出选项（宿主强制追加自定义项），用户回答作为工具结果回灌；当上下文已有计划且本开关开启时，主循环在结果末尾追加重新规划指令，提示模型据此再次调用 `plan` 调整计划。非交互形态无审批通道时 `ask_user` 返回「自行决策」文本，不触发失败熔断，详见[人类参与提问](./hooks.md#人类参与提问)。
+
+规划结果由以下两项跟随本开关的能力识别（`plan` 工具的成功结果，以及旧转录中以纯文本助手消息落库的历史计划）：
+
+- **A1 进度注入**：历史转录中存在已落库的计划，且其后已有其他消息时，在请求上下文末尾追加一条临时 user 进度判断指令；计划恰为末条、或已被压缩摘要替代时不注入。
+- **A2 失败重规划**：仅在 `reflection = true` 时生效（见下节），反思判定计划失效时追加修订计划，旧计划保留形成对照。
+
+### session.reflection
+
+- 类型：`bool`
+- 默认值：`false`
+
+失败触发的反思阶段。工具批次中**任一**结果 `is_error` 即算失败批次（批次全部成功、无失败结果才清零）；**连续 3 个失败批次**，或**剩余轮数 < 10 且本回合已有失败批次**时，在下一轮 LLM 调用前插入一次 `structured_call`（`diagnosis` ≤ 300 字符、`plan_ok`、`revised_steps` 每条 ≤ 200 字符）。
+
+- 诊断渲染为纯文本助手消息落库并计入 `LoopReport.reflections`；`plan_ok = false` 且 `revised_steps` 非空、同时 `planning = true` 时，按计划既定格式追加一条修订计划消息（旧计划保留）。
+- **预算与上限**：复用规划的 1000 token 预留阈值，预算不足跳过反思；单回合最多反思 2 次；`structured_call` 失败降级直通循环，取消经 `Err` 透传并走取消终态；反思消耗计入 `[budget]` 账本。
+- 所有模型产出的落库文本字段一律经 `ra_core::redact::redact_text` 窄值级脱敏，且不修改 system prompt（保持 prompt caching 命中）。
+
+### session.tool_notes
+
+- 类型：`bool`
+- 默认值：`false`
+
+本会话工具失败经验注入。工具批次落定后只记录失败结果：每条为「工具名 + 脱敏错误摘要（≤ 120 字符）+ 去重计数」，容量 20 条、超限淘汰最旧；成功调用按工具名清除该工具的所有历史失败条目（固定顺序：先清本批次成功工具的历史条目，再记本批次失败结果，因此同批次同一工具一成功一失败时保留本批次失败）。
+
+- 内容由上下文装配器每轮按当前笔记表生成，追加到请求上下文末尾（与 A1 同时开启时按「进度指令 → 失败经验」顺序），标注「本会话工具失败经验」。
+- 临时段**不进转录、不落盘、不跨会话、不改 system prompt、不参与压缩**；摘要经窄值级脱敏防正文泄漏。
+
+三个开关相互独立可组合，全关时循环行为与未引入前完全一致；装配层把同一份 `[session]` 值分别传给 `HarnessContext::with_reasoning(planning, tool_notes)` 与 `BaseAgent`。子代理会话强制关闭 `planning` / `reflection` / `tool_notes`，并跳过 A1 / C 临时段，但输入侧防护、压缩与 system prompt 组装照常执行，保证 `extract_reply` 取到的仍是任务最终答案。
 
 ### 会话文件布局
 
@@ -349,7 +397,7 @@ REPL 启动时的会话键；`/sessions <名称>` 可切换或新建会话。
 
 ## memory 层
 
-长期记忆：从会话历史中提取记忆条目，注入系统提示。默认关闭——注入会改变模型输入，属于高影响行为，需要显式开启。
+长期记忆：从会话历史中提取记忆条目，注入系统提示。默认关闭——注入会改变模型输入，属于高影响行为，需要显式开启。启用后记忆文件落 `<harness.root>/.ribo/memory/`（`records.jsonl` 与 `cursor.json`）；旧布局 `<harness.root>/memory/` 不读取、不迁移、不兼容。
 
 ### memory.enabled
 
@@ -388,7 +436,7 @@ REPL 启动时的会话键；`/sessions <名称>` 可切换或新建会话。
 
 ## budget 层
 
-按会话累计用量设置限额，触限即在下一轮开始前熔断，避免长跑任务无限消耗。账本是内存态：同一会话跨回合累计，进程重启后清零；不做账单级持久化。
+按会话累计用量设置限额，触限即在下一轮开始前熔断，避免长跑任务无限消耗。账本是内存态：同一会话跨回合累计，进程重启后清零；不做账单级持久化。该口径是累计消费量（含每轮重复上报的缓存读取 token），不是单次请求的上下文占用；上下文压缩按窗口估算独立触发，两者互不影响。
 
 三个限额取 `0` 表示不限。负值没有对应语义，费用限额填 `nan` 也一样——这两种写法会在装配期报 `config.invalid_budget` 并拒绝启动，不会静默当作不限额。
 
@@ -601,7 +649,25 @@ URL 装配期校验：只接受 `http` / `https`；scheme 缺失、主机名空�
 - 类型：`bool`
 - 默认值：`true`
 
-是否注册内置工具（fs / calculator / current_time 等；`echo` 仅开发构建注册），见[内置工具与文件系统沙箱](./tools.md)。
+是否注册内置原生插件（`builtin.core` / `builtin.fs` / `builtin.skills`）提供的工具（calculator、current_time、文件系统 10 件套与 `skill_read`；`echo` 仅开发构建注册），见[内置工具与文件系统沙箱](./tools.md)。
+
+### tools.enabled_plugins
+
+- 类型：`string[]`（可选）
+- 默认值：不配置（全部候选原生插件注册）
+
+按原生插件 id 启停工具。作用域是全部原生插件：内置三个插件与外部通过宿主 API 注册的原生插件一视同仁；wasm 插件不在此配置范围内。`[]`（空数组）表示不注册任何原生插件，与不配置（`None`）含义不同。`builtin_enabled = false` 时内置插件根本不进候选，写在 `enabled_plugins` 里的内置 id 不会触发额外告警；外部插件仍按白名单过滤。未知插件 id 只记告警、不拒绝启动。与 `profile` 同时配置时以 `enabled_plugins` 为准并记告警。
+
+这只是注册白名单，不是权限或信任域边界：关闭某插件仅仅是不注册它的工具，审批、风险策略、审计与沙箱仍按原有链路执行。
+
+### tools.profile
+
+- 类型：`string`（可选）
+- 默认值：不配置
+
+命名工具集 profile，展开为一组插件 id。预置 `coding` = `["builtin.core", "builtin.fs", "builtin.skills"]`，保留编码所需的全部内置能力。profile 与 `enabled_plugins` 都是完整白名单：`profile = "coding"` 会排除不在列表里的外部原生插件，若构建中接入了外部原生插件，需把它的 id 加进 `enabled_plugins` 或改用自定义 profile。未知 profile 名只记告警并按未配置处理（注册全部候选插件），不创建空 profile。
+
+编码场景的现成配置见仓库根目录的 `config/coding.toml`，复制为 `ribo.toml` 后填入自己的端点、模型名与 `$ENV` 密钥即可使用。原生插件由构建者决定、wasm 插件按信任域加载。
 
 ### tools.output.max_lines
 
@@ -660,7 +726,18 @@ URL 装配期校验：只接受 `http` / `https`；scheme 缺失、主机名空�
 - 类型：`bool`
 - 默认值：`true`
 
-全局域开关。`false` 时禁用；目录不存在时自动禁用（非致命，不会主动创建）。
+全局域开关（含代码信任闸门与全局配置层合并）。`false` 时禁用；目录不存在时自动禁用（非致命，不会主动创建）。**不控制日志落点**，日志根由 `global.logs_to_global` 独立决定。
+
+### global.logs_to_global
+
+- 类型：`bool`
+- 默认值：`false`
+
+日志根独立开关，只在项目 `ribo.toml` 中读取（与 `global.enabled` 一样不从全局 `settings.toml` 读取）：
+- `false`（默认）：日志写 `<harness.root>/.ribo/logs/cli.log.<日期>`；
+- `true`：日志写 `<global-dir>/logs/cli.log.<日期>`（目录由 `--global-dir` / `[global].dir` / 平台默认配置目录 + `/ribo` 解析；不可用时回退项目 `.ribo/logs` 并记告警）。
+
+与 `global.enabled` 完全正交：关闭全局域仍可单独开启全局日志；启用全局域（信任闸门生效）默认也不会把日志写进全局目录，避免无项目配置的临时运行污染用户级目录。
 
 ### global.dir
 
@@ -683,3 +760,9 @@ ribo config --explain
 ```
 
 来源标记同时用于技能清单的 `origin` 属性与 `/skills` 输出，两处保持一致。
+
+## 代码归属
+
+配置模型（`schema`）、分层加载与合并、字段级来源追踪（`origin`）、`auth.toml` 凭据（`credentials`）与项目代码信任读写（`trust`、`code_trust`）位于 `ra-config`，只依赖 `ra-core` 与序列化 / TOML 等基础库；重试、会话轮次与 checkpoint 的共享默认值定义在 `ra_core::defaults`，由 `ra-config`、`ra-provider`、`ra-agent` 共用同一真值。
+
+`ra-cli::config` 重导出 `ra-config` 的全部配置 API 作为兼容门面；运行时装配（`assemble.rs`）、授权钩子（`grants.rs`）与审计日志（`audit.rs`）仍留在 `ra-cli`，配置层不反向依赖运行时 crate。`ra-tui` 的纯配置引用直接使用 `ra_config`，装配入口仍经 `ra_cli::config::assemble`。

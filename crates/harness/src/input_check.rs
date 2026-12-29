@@ -6,7 +6,7 @@
 //!   展示值（`details` 字段）递归替换敏感键的值为 `<redacted>`，本体
 //!   是 [`ra_core::redact::redact_sensitive`]，键名判定与审计摘要共用
 //!   同一口径；`content` 文本块用窄值级正则替换高置信度凭据值为
-//!   `[REDACTED]`（见 [`redact_text`]），超过单块扫描上限时跳过扫描。
+//!   `[REDACTED]`（见 [`ra_core::redact::redact_text`]），超过单块扫描上限时跳过扫描。
 //!   用户消息正文不脱敏。
 //! - **注入检测**：第一版纯规则（最小短语集合），只做标记与日志，
 //!   不拒绝输入、不改正文、不向系统提示追加任何文本（追加会破坏
@@ -15,45 +15,10 @@
 //! 助手消息是模型自己生成的，不做任何处理；工具调用参数对象不在
 //! 入参里（执行真值由 `ra-tools` 持有），不会被本模块修改。
 
-use std::borrow::Cow;
-use std::sync::LazyLock;
-
-use ra_core::message::{Content, Message, UserContent};
-use ra_core::redact::redact_sensitive;
-use regex::Regex;
-
-/// 单个 `Content::Text` 块的最大扫描长度（UTF-8 字节数）。超限跳过正则
-/// 扫描并记 warn，避免大工具输出拖慢回合；被跳过的块不脱敏。
-const MAX_TEXT_SCAN_BYTES: usize = 64 * 1024;
-
-/// 高置信度凭据值的窄值级模式，按 R1 → R2 → R3 顺序应用。
-/// 只匹配凭据形态，不做手机号、通用数字或宽松关键词，以压低误判。
-static REDACT_RULES: LazyLock<[(Regex, &'static str); 3]> = LazyLock::new(
-  || {
-    [
-    // R1：sk- / pk- 前缀长随机串，整串替换
-    (
-      Regex::new(r"(?i)\b(sk|pk)-[A-Za-z0-9_-]{20,128}\b")
-        .expect("valid R1 regex"),
-      "[REDACTED]",
-    ),
-    // R2：Bearer 后跟 token，只替换第 2 组并保留 "Bearer " 前缀
-    (
-      Regex::new(r"(?i)\b(Bearer\s+)([A-Za-z0-9._~+/=-]{16,256})")
-        .expect("valid R2 regex"),
-      "${1}[REDACTED]",
-    ),
-    // R3：四个独立键名的显式赋值，只替换值；前置字符类排除带前缀的键
-    (
-      Regex::new(
-        r#"(?i)(^|[^A-Za-z0-9_.-])(x-token|api_key|password|token)=([^\s"',;]{8,256})"#,
-      )
-      .expect("valid R3 regex"),
-      "${1}${2}=[REDACTED]",
-    ),
-  ]
-  },
-);
+use ra_core::{
+  message::{Content, Message, UserContent},
+  redact::{redact_sensitive, redact_text},
+};
 
 /// 输入侧防护开关：装配层从 `[input_guard]` 配置段传入；默认全开
 /// （脱敏是纯收益、注入处置为标记 + 日志，都不改变合法输入语义）。
@@ -153,29 +118,6 @@ fn match_injection_rules(text: &str) -> Vec<&'static str> {
     .collect()
 }
 
-/// 对单个工具结果文本块做窄值级凭据脱敏，返回是否发生替换。
-///
-/// 超过 [`MAX_TEXT_SCAN_BYTES`] 的块跳过扫描并记 warn，只记块长度不记正文。
-fn redact_text(text: &mut String) -> bool {
-  if text.len() > MAX_TEXT_SCAN_BYTES {
-    tracing::warn!(
-      bytes = text.len(),
-      limit = MAX_TEXT_SCAN_BYTES,
-      "skip credential redaction for oversized tool text block"
-    );
-    return false;
-  }
-  // 逐条规则顺序替换，R1 / R2 先于 R3，保证 `api_key=sk-<长串>` 输出幂等。
-  let mut changed = false;
-  for (regex, replacement) in REDACT_RULES.iter() {
-    if let Cow::Owned(next) = regex.replace_all(text.as_str(), *replacement) {
-      *text = next;
-      changed = true;
-    }
-  }
-  changed
-}
-
 /// 对即将进入模型上下文的消息做脱敏与注入检测。
 ///
 /// 只处理两类：user（注入检测，扫文本不改正文）与 tool_result
@@ -254,8 +196,9 @@ pub(crate) fn check_message(
 
 #[cfg(test)]
 mod tests {
-  use ra_core::message::{
-    AssistantMessage, TextContent, ToolResultMessage, UserMessage,
+  use ra_core::{
+    message::{AssistantMessage, TextContent, ToolResultMessage, UserMessage},
+    redact::MAX_TEXT_SCAN_BYTES,
   };
   use serde_json::json;
 
@@ -464,33 +407,6 @@ mod tests {
     };
     assert_eq!(details["path"], "/tmp/x");
     assert_eq!(details["retries"], 3);
-  }
-
-  // 场景：阈值、前置边界与已接受误判的边界固定。
-  // 预期：短串与带前缀键不替换；长示例值按规则打码；
-  // "Bearer <token>" 因尖括号不在字符集内不匹配。
-  #[test]
-  fn tool_result_content_redaction_boundaries() {
-    let raw = concat!(
-      "api_key=short\n",
-      "foo-token=secret1234 foo_api_key=secret1234 foo.api_key=secret1234\n",
-      "Bearer <token>\n",
-      "api_key=example_value_12345678\n",
-      "Bearer exampletoken123456"
-    );
-    let mut message = tool_result_with_content(raw);
-    let result = check_message(&mut message, &InputGuardConfig::default());
-    assert!(result.redacted);
-    assert_eq!(
-      first_text(&message),
-      concat!(
-        "api_key=short\n",
-        "foo-token=secret1234 foo_api_key=secret1234 foo.api_key=secret1234\n",
-        "Bearer <token>\n",
-        "api_key=[REDACTED]\n",
-        "Bearer [REDACTED]"
-      )
-    );
   }
 
   // 场景：超长文本块跳过扫描（性能边界，不写成全量覆盖）。

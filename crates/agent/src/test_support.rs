@@ -184,6 +184,8 @@ pub enum ToolBehavior {
   /// 置位 ctx 批量终止标志后成功（after 钩子 EarlyStop 的等价模拟，
   /// 顺序批调度器跳过后续调用测试用）。
   HaltBatch,
+  /// 返回带 `human_answered: true` details 的模拟人工回答（重规划测试用）。
+  Answer(&'static str),
 }
 
 /// 可编程工具桩：替代真实 `ToolManager`，记录调用并按调用 ID 派发行为。
@@ -287,6 +289,13 @@ impl ToolProvider for MockTools {
 
     match behavior {
       ToolBehavior::Ok => Ok(text_result("mock tool ok")),
+      ToolBehavior::Answer(text) => {
+        let mut result = text_result(text);
+        result.details = Some(serde_json::json!({
+          crate::human::HUMAN_ANSWERED_DETAILS_KEY: true,
+        }));
+        Ok(result)
+      }
       ToolBehavior::Err(message) => Err(RiboError::new(
         "tool",
         ra_tools::error::EXEC_FAILED,

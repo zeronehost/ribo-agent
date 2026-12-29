@@ -61,9 +61,11 @@ stdin 逐行读 NDJSON 命令，stdout 逐行回 NDJSON 响应与事件。stdin 
 | `parent_id` | string? | `prompt` 的分支父节点 ID |
 | `provider` / `model` | string | `set_model` 参数：目标模型二元组，`provider` 省略时沿用装配默认 provider；未知模型回 `agent.model_not_found`，运行中回 `agent.session_busy` |
 | `request_id` | string | `approve` 的目标请求 ID（来自 `approval_request` 帧），缺失或空白回 `rpc.bad_request` |
-| `action` | string | `approve` 的决策：`approve` / `deny` / `edit` |
+| `action` | string | `approve` 的决策：`approve` / `deny` / `edit` / `answer` |
 | `args` | object | `action=edit` 时的改后完整参数；缺失回 `rpc.bad_request` |
 | `note` | string? | `deny` / `edit` 的人工备注 |
+| `selected` | string? | `action=answer` 时选中的预设选项（来自 `human_question` 帧的 `options`） |
+| `answer` | string? | `action=answer` 时的自定义 / 自由输入回答；与 `selected` 均空回 `rpc.bad_request` |
 
 响应对象：`{"type":"result","id":...,"ok":...,"code":...}`（`ok=true` 时省略 `code`）；`list_sessions` 额外带 `sessions` 数组，`status` 带 `provider` / `model` / `session`。运行期事件先原样流出（附加同一 `id`），再写最终 result。协议错误是 `{"type":"error","code":"rpc.unknown_command"|"rpc.bad_request","id":...}`。
 
@@ -76,6 +78,8 @@ stdin 逐行读 NDJSON 命令，stdout 逐行回 NDJSON 响应与事件。stdin 
 ```
 
 客户端以 `{"type":"approve","id":"<关联ID>","request_id":"...","action":"approve|deny|edit"}` 回传决策，回合在工具链内挂起等待；`request_id` 不存在 / 已决策 / 已超时统一回 `{"ok":false,"code":"approval.not_found"}`，不泄露通道内部状态。等待超时（`[approval].timeout_secs`，默认 120s）fail-closed 拒绝，等待期间 `abort` 以 `provider.cancelled` 收敛。
+
+模型调用 `ask_user` 时同样经审批桥挂起，并推送 `human_question` NDJSON 帧（`question`、`options` 含强制追加的 `custom_option`），客户端以 `{"type":"approve","id":"<关联ID>","request_id":"...","action":"answer","selected":"..."}` 或 `"answer": "<自定义需求>"` 回传回答；回答作为工具结果回灌模型，已有计划且 `planning = true` 时追加重新规划指令。超时或通道不可用时工具降级为自行决策。
 
 同一时刻至多一个 prompt 在跑；运行期收到新 prompt 回 `rpc.busy`，不排队。`abort` 调用会话取消，运行中的 prompt 以 `{"ok":false,"code":"provider.cancelled"}` 收尾，进程继续接受下一命令。当前版本不复用 REPL 的 TUI 渲染，也不做多路复用并发 prompt。
 
@@ -213,6 +217,16 @@ ribo replay --session <KEY> [--run RUN_ID] [--leaf NODE_ID]
 工具结果按 `tool_call_id` 与发起调用配对——并行批的结果完成序与源顺序解耦，按 id 配对才能还原正确对应。`compaction` 界标不带 run_id，按消息区间近似归属并标注 `(approximate)`；`run_end` / `partial` 自带 run_id，归属精确。
 
 压缩对比视图：原始视图 = 该 run 结束前的全部消息；压缩视图 = 摘要文本 + 保留的近期消息。压缩记录带保留集节点 id 时精确重建；旧记录（无该字段）按「界标之后的消息」近似重建，标注 `reconstructed (approximate)`。
+
+### 失败请求体落盘（排障）
+
+提供方返回非 2xx 时，如需核对发出去的原始请求 JSON，可在启动前设置 `RIBO_DUMP_FAILED_REQUEST_DIR` 指向一个本地目录：
+
+```bash
+RIBO_DUMP_FAILED_REQUEST_DIR=.ribo/logs/request-dumps CUSTOM_API_KEY=... cargo run -- print "继续"
+```
+
+未设置或为空时完全关闭，不产生额外写盘。开启后仅当响应非 2xx 时，把该次请求的原始 body 以 `failed-<毫秒时间戳>-<进程号>-<状态码>-<模型>.json` 写入指定目录，日志记下文件路径；请求头（含鉴权密钥）与成功请求一律不落盘。3xx/超时等场景不落盘，落盘失败只记告警、不改原有错误语义。目录内容可能包含会话正文，排障结束请自行清理。
 
 ## 退出码
 

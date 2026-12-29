@@ -7,7 +7,7 @@ members = [
 resolver = "3"
 
 [workspace.package]
-version = "0.0.16"
+version = "0.0.17"
 authors = ["jinbin <1447281971@qq.com>"]
 edition = "2024"
 publish = false
@@ -81,9 +81,11 @@ rpassword = "7"
 criterion = "0.5"
 
 # TUI（ra-tui 专用）
-# 三者版本须一起锁定：ratatui 与 ratatui-textarea 共用 ratatui-core / ratatui-widgets，
-# crossterm 由 ratatui-crossterm 绑定，改版本会破坏 Input::from(KeyEvent) 的类型匹配。
-ratatui = "0.30.2"
+# ratatui-kit 0.12 依赖 ratatui 0.30.x、crossterm 0.29，并 re-export 两者；
+# ratatui-textarea 与 ratatui-kit::ratatui 共用 ratatui-core / ratatui-widgets，
+# 改版本会破坏 Input::from(KeyEvent) 的类型匹配。atom 提供进程级共享状态，
+# test-util 供组件离屏渲染测试。
+ratatui-kit = { version = "0.12.0", features = ["atom", "test-util"] }
 crossterm = "0.29"
 ratatui-textarea = { version = "0.9.4", features = ["crossterm"] }
 anyhow = "1"
@@ -119,7 +121,9 @@ syn = { version = "2", features = ["full"] }
 ra-core = { path = "./crates/core" }
 ra-provider = { path = "./crates/provider" }
 ra-tools = { path = "./crates/tools" }
+ra-config = { path = "./crates/config" }
 ra-sdk = { path = "./crates/sdk" }
+ra-builtin-plugins = { path = "./crates/builtin" }
 ra-agent = { path = "./crates/agent" }
 ra-harness = { path = "./crates/harness" }
 ra-cli = { path = "./crates/cli" }
@@ -140,3 +144,6 @@ strip = true          # 剥离 debuginfo 与符号表（等价 strip symbols）
 # poisoned_module_cache 测试的注释）；abort 会把它升级为进程级崩溃。
 # 构建命令：cargo build --release --locked -p ra-cli -p ra-tui
 # 产物：target/release/ribo 与 ribo-tui
+
+[profile.dev.package."*"]
+debug = 0

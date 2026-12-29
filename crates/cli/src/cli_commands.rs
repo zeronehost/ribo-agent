@@ -1216,7 +1216,9 @@ fn check_skills(report: &mut DoctorReport, outcome: &LoadOutcome) {
   let mut bad_files = Vec::new();
   for diag in diagnostics {
     match diag.code {
-      SkillDiagnosticCode::ListFailed => listing_failed += 1,
+      SkillDiagnosticCode::RootMissing | SkillDiagnosticCode::ListFailed => {
+        listing_failed += 1
+      }
       other => {
         let name = diag
           .location

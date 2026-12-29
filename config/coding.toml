@@ -1,0 +1,81 @@
+# 编码场景配置模板。
+#
+# 用法：复制本文件为项目根目录的 ribo.toml（或 --config config/coding.toml），
+# 填入真实端点与模型名，并设置环境变量 OPENAI_API_KEY；密钥一律走 "$ENV_NAME"
+# 占位，不落盘。ribo.toml 被 .gitignore 忽略，本模板入库可跟踪。
+#
+# 工具集说明：[tools].profile = "coding" 展开为 builtin.core / builtin.fs /
+# builtin.skills，作用于全部原生插件的完整白名单。若在构建中接入了外部
+# 原生插件，请把它的 id 加进 enabled_plugins 或改用自定义 profile，
+# 否则使用 coding 会将其排除。原生插件由构建者决定、wasm 插件按信任域加载，
+# profile 只决定注册哪些原生插件的工具，不是权限或信任域边界。
+
+# adapter 白名单：openai-chat | openai-responses | anthropic
+[[providers]]
+provider_id = "coding-primary"
+adapter = "openai-chat"
+base_url = "https://your-endpoint.example.com"
+api_key = "$OPENAI_API_KEY"
+
+[[providers.models]]
+id = "your-model-name"
+context_window = 131072       # 按模型文档填写，用于上下文预算与压缩触发
+
+[routing]
+default = { provider = "coding-primary", model = "your-model-name" }
+
+[session]
+planning = true               # 按需注册 plan 工具，由模型决定是否规划
+reflection = false            # 默认关闭，避免多步骤编码任务默认多烧 token
+tool_notes = false            # 默认关闭，不注入本会话工具失败经验
+
+[tools]
+profile = "coding"
+# enabled_plugins = ["builtin.core", "builtin.fs", "builtin.skills", "<外部插件 id>"]
+# 与 profile 同时配置时以 enabled_plugins 为准；空数组表示不注册任何原生插件。
+
+[tools.output]
+max_lines = 400               # 与内置 read 单次行数上限对齐
+max_bytes = 32768             # 与内置 read 单次字节上限对齐（32 KiB）
+strategy = "head"
+
+[input_guard]
+redaction = true              # 保持默认：工具结果 details 按键名 + content 窄值级脱敏
+injection = true              # 保持默认：提示注入检测只记规则 ID 不拒绝
+
+# 文件修改工具的审批规则按声明顺序求值、首条命中生效。
+# tool 填裸名（不带 fs. 前缀）；写不存在的工具名不会报错，但规则永不命中。
+[approval]
+timeout_secs = 120
+
+[[approval.rules]]
+tool = "write"
+params = { path = "/etc/*" }
+action = "ask_with_edit"
+note = "系统目录写入需人工确认"
+
+[[approval.rules]]
+tool = "write"
+action = "ask"
+note = "写入文件需人工确认"
+
+[[approval.rules]]
+tool = "edit"
+action = "ask"
+note = "编辑文件需人工确认"
+
+[[approval.rules]]
+tool = "mkdir"
+action = "ask"
+
+[[approval.rules]]
+tool = "rm"
+action = "ask"
+
+[[approval.rules]]
+tool = "move"
+action = "ask"
+
+[[approval.rules]]
+tool = "copy"
+action = "ask"

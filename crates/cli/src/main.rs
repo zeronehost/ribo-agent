@@ -120,10 +120,11 @@ async fn main() -> ExitCode {
   // 日志落文件（stdout 只留对话渲染）
   // guard 持有到进程结束：非阻塞写入线程随 guard drop 停止，
   // 提前 drop 会丢尾部日志
-  // 全局域启用 → 日志写全局目录；否则写项目目录（失败自动回退）
+  // [global].logs_to_global 独立选择：默认项目 .ribo/logs，
+  // 显式开启才写全局目录；失败回退项目 .ribo/logs
   let _log_guard = match init_file_logging_with_fallback(
     &outcome.log_root(),
-    &outcome.harness.root,
+    &outcome.log_fallback_root(),
   ) {
     Ok(guard) => guard,
     Err(e) => {
@@ -228,7 +229,7 @@ async fn run_serve(args: &CliArgs, bind_override: Option<&str>) -> ExitCode {
 
   let _log_guard = match init_file_logging_with_fallback(
     &outcome.log_root(),
-    &outcome.harness.root,
+    &outcome.log_fallback_root(),
   ) {
     Ok(guard) => guard,
     Err(err) => {
@@ -306,7 +307,7 @@ async fn run_headless(args: &CliArgs, mode: HeadlessMode) -> ExitCode {
 
   let _log_guard = match init_file_logging_with_fallback(
     &outcome.log_root(),
-    &outcome.harness.root,
+    &outcome.log_fallback_root(),
   ) {
     Ok(guard) => guard,
     Err(err) => {

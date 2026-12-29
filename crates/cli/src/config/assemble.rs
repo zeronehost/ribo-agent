@@ -24,8 +24,8 @@ use ra_harness::{
   CompactionConfig, Compactor, ContextConfig, FileMemoryStore, Harness,
   HarnessContext, InstructionRoot, JsonlSessionStore, LlmExtractor,
   MemoryConfig, MemoryExtractor, MemoryStore, PersistentSessionProvider,
-  RuleExtractor, SkillRoot, SkillsLoader, SystemPromptBuilder,
-  load_instructions,
+  RuleExtractor, SkillDiagnosticCode, SkillRoot, SkillsLoader,
+  SystemPromptBuilder, load_instructions,
 };
 
 use crate::audit::{AuditKind, AuditLogger, AuditRecord};
@@ -62,7 +62,10 @@ use crate::config::schema::{
   FallbackTargetSchema, MemoryExtractorSchema, ProviderEntry,
 };
 
-use ra_tools::builtin::FsRoot;
+use ra_tools::{
+  fs::FsRoot,
+  skill::{SkillEntry, SkillIndex},
+};
 
 /// CLI 内置系统提示模板（不提供配置入口）。
 const DEFAULT_CLI_TEMPLATE: &str = "\
@@ -79,6 +82,19 @@ You are a focused sub-agent executing one delegated task in a terminal \
 workspace. The task description contains everything you need; you cannot \
 see the parent conversation. Use the available tools to complete the task, \
 then reply with a concise final answer.";
+
+/// 按 `[session] planning` 装配系统提示组装器：开启时静态注入
+/// 「按任务复杂度使用 plan 规划」指引段，关闭时不注入。
+fn cli_system_prompt_builder(
+  outcome: &LoadOutcome,
+  instructions: ra_harness::instructions::Instructions,
+) -> SystemPromptBuilder {
+  SystemPromptBuilder::new()
+    .with_template(DEFAULT_CLI_TEMPLATE)
+    .with_instructions(instructions)
+    .with_planning(outcome.session.planning)
+    .with_subagent_guidance()
+}
 
 /// 用 [`Harness`] 实现 [`SubagentRunner`](ra_agent::subagent::SubagentRunner)：
 /// 跑一个子回合并落盘（`prompt_messages_with_attribution`，parent_id 固定
@@ -315,10 +331,15 @@ fn checkpoint_policy_from(
 /// `ribo doctor` 与装配路径共用本函数，避免命令侧另写一份路径拼接
 /// 导致诊断结果与真实加载不一致。Global 域未启用时只有项目根。
 pub(crate) fn doctor_skill_roots(outcome: &LoadOutcome) -> Vec<SkillRoot> {
-  let mut roots = vec![SkillRoot::new(
-    outcome.harness.root.join(".ribo/skills"),
-    "project",
-  )];
+  // 扫描根绝对化：技能目录尚不存在时 canonicalize 会失败，回退到
+  // cwd 与 harness.root 的拼接，避免日志只留下 "./.ribo/skills" 相对路径。
+  let project_root = outcome.harness.root.canonicalize().unwrap_or_else(|_| {
+    std::env::current_dir()
+      .unwrap_or_else(|_| std::path::PathBuf::from("."))
+      .join(&outcome.harness.root)
+  });
+  let mut roots =
+    vec![SkillRoot::new(project_root.join(".ribo/skills"), "project")];
   if let Some(groot) = outcome
     .code_trust
     .as_ref()
@@ -385,6 +406,12 @@ pub(crate) fn sessions_dir(root: &Path) -> PathBuf {
   root.join(".ribo/sessions")
 }
 
+/// 长期记忆持久化目录（硬切换——只写/只读 `.ribo/memory/`，
+/// 旧布局 `<root>/memory/` 不读取、不迁移、不兼容）。
+pub(crate) fn memory_dir(root: &Path) -> PathBuf {
+  root.join(".ribo/memory")
+}
+
 /// 解析示例用提供方 ID。
 fn pid(raw: &str) -> ProviderId {
   ProviderId::parse(raw).expect("valid provider id")
@@ -408,6 +435,21 @@ fn model_of(
   )
   .with_context_window(context_window)
   .with_max_tokens(1024)
+}
+
+/// 读取默认模型声明的单次输出上限（`[[providers.models]].max_tokens`）。
+///
+/// 未显式配置时返回 `None`，请求体沿用提供方默认，硬预算门禁回退到
+/// `Model.max_tokens` 的内部基线。
+fn default_max_output_tokens(outcome: &LoadOutcome) -> Option<u64> {
+  let default = &outcome.provider.routing.default;
+  outcome
+    .provider
+    .providers
+    .iter()
+    .find(|entry| entry.provider_id == default.provider)
+    .and_then(|entry| entry.models.iter().find(|m| m.id == default.model))
+    .and_then(|m| m.max_tokens)
 }
 
 /// 装配期 compression 配置校验。
@@ -441,10 +483,22 @@ fn validate_compression(outcome: &LoadOutcome) -> RiboResult<()> {
       compression.hysteresis_ratio
     )));
   }
-  if compression.cooldown_turns > 100 {
+  if compression.cooldown_checks > 100 {
     return Err(invalid(format!(
-      "cooldown_turns must be <= 100, got {}",
-      compression.cooldown_turns
+      "cooldown_checks must be <= 100, got {}",
+      compression.cooldown_checks
+    )));
+  }
+  if !(0.05..=0.90).contains(&compression.keep_recent_ratio) {
+    return Err(invalid(format!(
+      "keep_recent_ratio must be in [0.05, 0.90], got {}",
+      compression.keep_recent_ratio
+    )));
+  }
+  if !(5..=600).contains(&compression.summary_timeout_secs) {
+    return Err(invalid(format!(
+      "summary_timeout_secs must be in [5, 600], got {}",
+      compression.summary_timeout_secs
     )));
   }
   if !(1..=32).contains(&compression.incremental_rebuild_every) {
@@ -1680,9 +1734,10 @@ pub fn assemble_with_steps(
 /// 因此 `/model`（[`Harness::set_session_model`]）可以切到自定义
 /// provider 的模型。
 ///
-/// `host_extensions` 为宿主侧原生扩展（[`ra_sdk::Extension`]）：
-/// 装配期逐个执行注册，扩展提供的工具与钩子接进 `ToolManager`。
-/// 任一扩展注册失败 → 启动致命，错误带扩展 id 归因。
+/// `host_extensions` 为宿主侧原生插件（[`ra_sdk::NativePlugin`]）：
+/// 装配期与内置插件一起按 `[tools].enabled_plugins` / `[tools].profile`
+/// 过滤后逐个执行注册，提供的工具与钩子接进 `ToolManager`。
+/// 任一插件注册失败 → 启动致命，错误带插件 id 归因。
 ///
 /// 形态说明：这里取「传入实例列表」而非回调或可变引用——注册/校验
 /// 路径与内置适配器完全一致，且可达模型集无需宿主手工申报。
@@ -1696,7 +1751,7 @@ pub fn assemble_with_extensions(
   steps: Vec<MockStep>,
   options: AssembleOptions,
   custom_providers: Vec<Arc<dyn ra_provider::traits::Provider>>,
-  host_extensions: Vec<Arc<dyn ra_sdk::Extension>>,
+  host_extensions: Vec<Arc<dyn ra_sdk::NativePlugin>>,
 ) -> RiboResult<CliSession> {
   assemble_impl(outcome, steps, options, custom_providers, host_extensions)
 }
@@ -1715,11 +1770,11 @@ pub fn assemble_with_extensions(
 /// 原始错误经 source 链保留。
 fn register_host_extensions(
   manager: &ToolManager,
-  extensions: &[Arc<dyn ra_sdk::Extension>],
+  extensions: &[Arc<dyn ra_sdk::NativePlugin>],
 ) -> RiboResult<()> {
   // ===== 逐扩展注册阶段 =====
   for extension in extensions {
-    let mut registry = ra_sdk::ExtensionRegistry::default();
+    let mut registry = ra_sdk::NativePluginRegistry::default();
     extension.register(&mut registry).map_err(|err| {
       tracing::warn!(
         extension = extension.id(),
@@ -1775,6 +1830,109 @@ fn register_host_extensions(
   Ok(())
 }
 
+/// 计算原生插件白名单；`None` 表示不按 id 过滤。
+fn plugin_allowlist(
+  tools: &crate::config::schema::ToolsSchema,
+) -> Option<HashSet<String>> {
+  use crate::config::schema::plugin_profile_ids;
+  match (&tools.enabled_plugins, &tools.profile) {
+    (Some(ids), Some(_)) => {
+      tracing::warn!(
+        "both tools.enabled_plugins and tools.profile are set; enabled_plugins wins"
+      );
+      Some(ids.iter().cloned().collect())
+    }
+    (Some(ids), None) => Some(ids.iter().cloned().collect()),
+    (None, Some(profile)) => match plugin_profile_ids(profile) {
+      Some(ids) => Some(ids.iter().map(|id| (*id).to_string()).collect()),
+      None => {
+        tracing::warn!(
+          profile = %profile,
+          "unknown tools.profile; registering all candidate native plugins"
+        );
+        None
+      }
+    },
+    (None, None) => None,
+  }
+}
+
+/// 内置插件是否入选：受 `builtin_enabled` 与插件白名单共同约束。
+fn builtin_plugin_enabled(
+  tools: &crate::config::schema::ToolsSchema,
+  allowlist: Option<&HashSet<String>>,
+  plugin_id: &str,
+) -> bool {
+  tools.builtin_enabled && allowlist.is_none_or(|ids| ids.contains(plugin_id))
+}
+
+/// 构造候选原生插件（内置在前、外部在后）并按 id 白名单过滤。
+fn select_native_plugins(
+  tools: &crate::config::schema::ToolsSchema,
+  allowlist: Option<&HashSet<String>>,
+  fs_root: Option<Arc<FsRoot>>,
+  skill_index: Option<Arc<SkillIndex>>,
+  external_extensions: &[Arc<dyn ra_sdk::NativePlugin>],
+) -> Vec<Arc<dyn ra_sdk::NativePlugin>> {
+  let ctx = ra_sdk::NativePluginContext::new(fs_root, skill_index);
+  let mut candidates: Vec<Arc<dyn ra_sdk::NativePlugin>> = Vec::new();
+  if builtin_plugin_enabled(
+    tools,
+    allowlist,
+    crate::config::schema::BUILTIN_PLUGIN_CORE,
+  ) {
+    candidates.push(Arc::new(ra_builtin_plugins::BuiltinCorePlugin::new(&ctx)));
+  }
+  if builtin_plugin_enabled(
+    tools,
+    allowlist,
+    crate::config::schema::BUILTIN_PLUGIN_FS,
+  ) {
+    candidates.push(Arc::new(ra_builtin_plugins::BuiltinFsPlugin::new(&ctx)));
+  }
+  if builtin_plugin_enabled(
+    tools,
+    allowlist,
+    crate::config::schema::BUILTIN_PLUGIN_SKILLS,
+  ) {
+    candidates
+      .push(Arc::new(ra_builtin_plugins::BuiltinSkillsPlugin::new(&ctx)));
+  }
+  candidates.extend(external_extensions.iter().cloned());
+  filter_native_plugins(candidates, allowlist, external_extensions)
+}
+
+/// 按插件 id 白名单过滤候选原生插件，未知 id 只记告警不报错。
+fn filter_native_plugins(
+  candidates: Vec<Arc<dyn ra_sdk::NativePlugin>>,
+  allowlist: Option<&HashSet<String>>,
+  external_extensions: &[Arc<dyn ra_sdk::NativePlugin>],
+) -> Vec<Arc<dyn ra_sdk::NativePlugin>> {
+  let Some(ids) = allowlist else {
+    return candidates;
+  };
+  use crate::config::schema::{
+    BUILTIN_PLUGIN_CORE, BUILTIN_PLUGIN_FS, BUILTIN_PLUGIN_SKILLS,
+  };
+  let known: HashSet<&str> = [
+    BUILTIN_PLUGIN_CORE,
+    BUILTIN_PLUGIN_FS,
+    BUILTIN_PLUGIN_SKILLS,
+  ]
+  .into_iter()
+  .chain(external_extensions.iter().map(|ext| ext.id()))
+  .collect();
+  for id in ids {
+    if !known.contains(id.as_str()) {
+      tracing::warn!(plugin = %id, "unknown native plugin id in tools config");
+    }
+  }
+  candidates
+    .into_iter()
+    .filter(|plugin| ids.contains(plugin.id()))
+    .collect()
+}
+
 /// 装配实现体（四入口共用的唯一实现）。
 ///
 /// # Errors
@@ -1785,7 +1943,7 @@ fn assemble_impl(
   steps: Vec<MockStep>,
   options: AssembleOptions,
   custom_providers: Vec<Arc<dyn ra_provider::traits::Provider>>,
-  host_extensions: Vec<Arc<dyn ra_sdk::Extension>>,
+  host_extensions: Vec<Arc<dyn ra_sdk::NativePlugin>>,
 ) -> RiboResult<CliSession> {
   // 用户配置模型 ID 合法性校验（手误 → 结构化错误而非装配期 panic）
   validate_model_ids(outcome)?;
@@ -1840,7 +1998,23 @@ fn assemble_impl(
     .map(Path::to_path_buf);
   let (skills, diagnostics) = SkillsLoader::with_origins(skill_roots).load();
   for d in &diagnostics {
-    tracing::warn!(code = ?d.code, path = ?d.location, "skill diagnostic");
+    // 技能目录尚未创建属预期状态，降级为 debug；读取失败等真实异常仍告警，
+    // 并打印 message 以便区分 NotFound、权限与类型错误。
+    if d.code == SkillDiagnosticCode::RootMissing {
+      tracing::debug!(
+        code = ?d.code,
+        path = ?d.location,
+        message = %d.message,
+        "skill diagnostic"
+      );
+    } else {
+      tracing::warn!(
+        code = ?d.code,
+        path = ?d.location,
+        message = %d.message,
+        "skill diagnostic"
+      );
+    }
   }
   // 诊断格式化留给输出层：/skills 逐条单行展示
   let skill_diagnostics = diagnostics
@@ -1859,17 +2033,27 @@ fn assemble_impl(
   let skill_origins: Vec<String> =
     skills.iter().map(|s| s.origin.clone()).collect();
 
-  // 技能索引快照（懒加载）：loader 成功集合 → skill_read 工具
-  // 的内存快照；诊断技能不进索引（诊断责任在 loader）。运行期不重读盘。
-  let skill_index = Arc::new(ra_tools::builtin::SkillIndex::from_entries(
-    skills.iter().map(|s| {
-      ra_tools::builtin::SkillEntry::new(
+  // 原生插件白名单：决定内置 fs / skills 是否构造宿主能力。
+  let allowlist = plugin_allowlist(&outcome.tools);
+  let enable_builtin_skills = builtin_plugin_enabled(
+    &outcome.tools,
+    allowlist.as_ref(),
+    crate::config::schema::BUILTIN_PLUGIN_SKILLS,
+  );
+  // 技能索引快照（懒加载）：loader 成功集合 → skill_read 工具的
+  // 内存快照；诊断技能不进索引（诊断责任在 loader）。运行期不重读盘。
+  // skills 随后移交 HarnessContext，索引须在此之前构造。
+  let skill_index = if enable_builtin_skills {
+    Some(Arc::new(SkillIndex::from_entries(skills.iter().map(|s| {
+      SkillEntry::new(
         s.name.clone(),
         s.location.display().to_string(),
         s.content.clone(),
       )
-    }),
-  ));
+    }))))
+  } else {
+    None
+  };
 
   // 域内 AGENTS.md 拼接
   // 顺序 Global → Project → Plugin[* prompts/all]（后写更具体）；
@@ -1897,7 +2081,7 @@ fn assemble_impl(
     compaction: CompactionConfig {
       enabled: outcome.compression.enabled,
       trigger_ratio: outcome.compression.trigger_ratio,
-      keep_recent_turns: outcome.compression.keep_recent_turns,
+      keep_recent_ratio: outcome.compression.keep_recent_ratio,
       summarizer_model: outcome
         .compression
         .summarizer_model
@@ -1905,16 +2089,21 @@ fn assemble_impl(
         .map(|m| mid(m)),
       max_summary_chars: outcome.compression.max_summary_chars,
       hysteresis_ratio: outcome.compression.hysteresis_ratio,
-      cooldown_turns: outcome.compression.cooldown_turns,
+      cooldown_checks: outcome.compression.cooldown_checks,
       enable_incremental: outcome.compression.enable_incremental,
       incremental_rebuild_every: outcome.compression.incremental_rebuild_every,
       max_summary_input_tokens: outcome.compression.max_summary_input_tokens,
+      summary_timeout_secs: outcome.compression.summary_timeout_secs,
     },
     include_environment: outcome.harness.include_environment,
   };
-  // 分支摘要复用同一 Compactor 与摘要模型；未配置摘要模型时
-  // 回滚降级占位文本（与摘要失败同路径）。
-  let branch_summary_model = ctx_cfg.compaction.summarizer_model.clone();
+  // 分支摘要复用同一 Compactor 与摘要模型；未配置摘要模型时跟随主模型
+  //（主模型 id 在装配期已构造可得）。
+  let branch_summary_model = ctx_cfg
+    .compaction
+    .summarizer_model
+    .clone()
+    .unwrap_or_else(|| model.id.clone());
   // 长期记忆：Store 在注入（HarnessContext）与
   // 写后投影（Harness）之间共享同一 Arc；默认关闭（`[memory] enabled`）。
   // Store 初始化失败只降级为禁用，不阻断启动。
@@ -1925,7 +2114,7 @@ fn assemble_impl(
     min_score: outcome.memory.min_score,
   };
   let memory_store: Option<Arc<dyn MemoryStore>> = if memory_config.enabled {
-    match FileMemoryStore::new(outcome.harness.root.join("memory")) {
+    match FileMemoryStore::new(memory_dir(&outcome.harness.root)) {
       Ok(store) => Some(Arc::new(store) as Arc<dyn MemoryStore>),
       Err(err) => {
         tracing::warn!(
@@ -1938,14 +2127,48 @@ fn assemble_impl(
   } else {
     None
   };
-  // 绑定 store，启用摘要记录写入与重启恢复（与 provider 共享同一 Arc）
+  // 绑定 store，启用摘要记录写入与重启恢复（与 provider 共享同一 Arc）。
+  // effective summarizer 的窗口元数据按配置解析：显式指定且注册表可查时
+  // 用该模型窗口（小窗口摘要模型的输入上限随之收紧）；None / 同 id /
+  // 查不到时回退主模型窗口并记 warn。装配期统一 max_tokens 基线。
+  let summarizer_window = match &ctx_cfg.compaction.summarizer_model {
+    Some(summarizer) if summarizer.as_str() != model.id.as_str() => {
+      match outcome
+        .provider
+        .providers
+        .iter()
+        .flat_map(|provider| provider.models.iter())
+        .find(|entry| entry.id == summarizer.as_str())
+      {
+        Some(entry) => entry.context_window,
+        None => {
+          tracing::warn!(
+            summarizer = %summarizer,
+            "summarizer model window not found in registry; using main model window"
+          );
+          model.context_window
+        }
+      }
+    }
+    _ => model.context_window,
+  };
   let compactor = Arc::new(
-    Compactor::new(gateway.clone(), model.clone()).with_store(store.clone()),
+    Compactor::new(gateway.clone(), model.clone())
+      .with_summarizer_model_meta(summarizer_window, model.max_tokens)
+      .with_store(store.clone()),
   );
+  // 手动摘要输入上限受 effective summarizer 可用输入预算约束（fail-fast）
+  if let Err(reason) =
+    compactor.validate_summary_input_config(&ctx_cfg.compaction)
+  {
+    return Err(ra_core::error::RiboError::new(
+      CONFIG_DOMAIN,
+      "compression_invalid",
+      reason,
+    ));
+  }
   let mut context = HarnessContext::new(
-    SystemPromptBuilder::new()
-      .with_template(DEFAULT_CLI_TEMPLATE)
-      .with_instructions(instructions),
+    cli_system_prompt_builder(outcome, instructions),
     Some(compactor.clone()),
     skills,
     ctx_cfg,
@@ -1954,7 +2177,9 @@ fn assemble_impl(
   .with_input_guard(ra_harness::input_check::InputGuardConfig {
     redaction: outcome.input_guard.redaction,
     injection: outcome.input_guard.injection,
-  });
+  })
+  // 推理临时注入段开关：与 BaseAgent 共享同一个 `[session]` 配置来源
+  .with_reasoning(outcome.session.planning, outcome.session.tool_notes);
   if let Some(memory) = &memory_store {
     context = context.with_memory(memory.clone(), memory_config.clone());
   }
@@ -1983,9 +2208,6 @@ fn assemble_impl(
     );
     manager.set_risk_policy(policy);
   }
-  // 宿主原生扩展：装配期一次性注册，扩展提供的工具与钩子接进
-  // manager；任一扩展失败 → 启动致命（错误带扩展 id 归因）。
-  register_host_extensions(&manager, &host_extensions)?;
   // 审计与授权基座：Global 域启用时生效，目录来源与
   // 日志根目录一致。审计写入不走 tracing，写失败不中断。
   let audit_logger: Option<Arc<AuditLogger>> = outcome
@@ -2049,25 +2271,36 @@ fn assemble_impl(
         .ok();
     }
   }
-  if outcome.tools.builtin_enabled {
+  let enable_builtin_fs = builtin_plugin_enabled(
+    &outcome.tools,
+    allowlist.as_ref(),
+    crate::config::schema::BUILTIN_PLUGIN_FS,
+  );
+  let fs_root = if enable_builtin_fs {
     // fs 只读挂载点（取代资源域）
     let mounts = validate_fs_mounts(outcome)?;
     let main_root = outcome.harness.root.clone();
-    let fs_root = build_named_roots(&mounts, &main_root)?;
-    if fs_root.named_root_count() > 0 {
+    let root = build_named_roots(&mounts, &main_root)?;
+    if root.named_root_count() > 0 {
       tracing::info!(
-        mounts = fs_root.named_root_count(),
+        mounts = root.named_root_count(),
         "read-only mounts injected into fs"
       );
     }
-    // 懒加载：skill_read 随内置工具族注册（索引恒可构造，
-    // 空技能集时工具仍存在、执行报 skill_not_found）
-    ra_tools::builtin::register_builtin_with_root_and_skills(
-      &manager,
-      fs_root,
-      Some(skill_index),
-    )?;
-  }
+    Some(Arc::new(root))
+  } else {
+    None
+  };
+  let selected = select_native_plugins(
+    &outcome.tools,
+    allowlist.as_ref(),
+    fs_root,
+    skill_index,
+    &host_extensions,
+  );
+  // 内置与外部插件统一经 register_host_extensions 注册：
+  // GrantHook 已在链首，wasm 插件仍在最末；任一插件失败 → 启动致命。
+  register_host_extensions(&manager, &selected)?;
   // 代码信任闸门
   // Project 插件须显式 code_trust 才加载；无 Global 域（code_trust=None）
   // 时退化为自动加载（回滚开关）。未信任不致命——只弃加载 + warning，
@@ -2153,10 +2386,15 @@ fn assemble_impl(
     model_max_tokens = budget.model_max_tokens,
     "budget limits configured"
   );
+  let max_output_tokens = default_max_output_tokens(outcome);
+  tracing::info!(?max_output_tokens, "model output limit configured");
   let agent = BaseAgent::new(deps, provider.clone())
     .with_max_iterations(outcome.session.max_iterations)
     .with_budget(budget.clone())
     .with_planning(outcome.session.planning)
+    .with_reflection(outcome.session.reflection)
+    .with_tool_notes(outcome.session.tool_notes)
+    .with_max_output_tokens(max_output_tokens)
     .with_webhook_egress(webhook_egress);
   // 审批通道：交互形态（REPL / TUI）装配桥、serve 模式装配 HTTP 路由，
   // 两者互斥；其余非交互形态不注入——Ask 维持 fail-closed 拒绝。
@@ -2245,7 +2483,7 @@ fn assemble_impl(
       harness.with_memory_projection(memory.clone(), extractor, memory_config);
   }
   // 回滚分支摘要与上下文压缩共享同一 Compactor（仅消费渲染文本）。
-  harness = harness.with_compactor(compactor, branch_summary_model);
+  harness = harness.with_compactor(compactor, Some(branch_summary_model));
   // 可达模型集快照：注册表全部 (provider, model) 二元组，
   // 供 `set_session_model` 校验。Gateway 不提供运行期查询接口，
   // 装配期快照与路由实际可用集一致。
@@ -2330,10 +2568,27 @@ fn assemble_impl(
   let subagent_tool = ra_agent::subagent::SubagentTool::new(
     subagent_runtime.downgrade(),
     Arc::clone(&provider) as Arc<dyn ra_agent::traits::SessionProvider>,
-  );
+  )
+  // 子 key 确定时向父会话频道发通知，TUI 据此实时订阅子会话事件流
+  .with_session_event_hub(harness.session_event_hub());
   manager
     .register(Arc::new(subagent_tool) as Arc<dyn ra_tools::traits::AgentTool>)?;
   tracing::info!("subagent runtime assembled and registered");
+
+  // plan 工具仅在 planning 开启时提供：由模型按任务自行决定是否调用，
+  // 不再每回合强制规划。注册在子代理白名单快照之后，子代理不暴露 plan。
+  if outcome.session.planning {
+    manager.register(Arc::new(ra_agent::planning::PlanTool::new())
+      as Arc<dyn ra_tools::traits::AgentTool>)?;
+    tracing::info!("plan tool registered");
+  }
+
+  // 人类参与工具：模型不确定决策时弹框提问或给出选项（含强制自定义项）。
+  // 注册在子代理白名单快照之后，仅主会话可用；非交互形态无通道时降级为
+  // 「自行决策」文本，不影响 print / json 行为。
+  manager.register(Arc::new(ra_agent::human::AskUserTool::new())
+    as Arc<dyn ra_tools::traits::AgentTool>)?;
+  tracing::info!("ask_user tool registered");
 
   // 高危工具兜底留痕：观察事件源，无钩子注册也留痕。
   // 高危名单 = fs.write / fs.edit，与钩子审计通道互为补充，不共用过滤。
@@ -2415,6 +2670,15 @@ fn t3_sessions_live_under_ribo_dir() {
   assert_ne!(sessions_dir(root), root.join("sessions"));
 }
 
+/// 长期记忆目录硬切换到 `.ribo/memory/`，旧布局
+/// `<root>/memory/` 不读取、不迁移、不兼容。
+#[test]
+fn t3b_memory_lives_under_ribo_dir() {
+  let root = Path::new("/proj");
+  assert_eq!(memory_dir(root), Path::new("/proj/.ribo/memory"));
+  assert_ne!(memory_dir(root), root.join("memory"));
+}
+
 /// 场景：compression 配置校验。
 ///
 /// 覆盖五类非法值 → `compression_invalid`（裸码断言）、老配置新字段
@@ -2467,11 +2731,33 @@ enabled = true
   }
 
   #[test]
-  fn cooldown_turns_over_limit_rejected() {
+  fn cooldown_checks_over_limit_rejected() {
     let outcome =
-      load_outcome("[compression]\nenabled = true\ncooldown_turns = 200\n");
+      load_outcome("[compression]\nenabled = true\ncooldown_checks = 200\n");
     let err = validate_compression(&outcome).expect_err("must reject");
     assert_eq!(err.code(), "compression_invalid");
+  }
+
+  #[test]
+  fn keep_recent_ratio_out_of_range_rejected() {
+    for value in ["0.01", "0.95"] {
+      let outcome = load_outcome(&format!(
+        "[compression]\nenabled = true\nkeep_recent_ratio = {value}\n"
+      ));
+      let err = validate_compression(&outcome).expect_err("must reject");
+      assert_eq!(err.code(), "compression_invalid");
+    }
+  }
+
+  #[test]
+  fn summary_timeout_out_of_range_rejected() {
+    for value in [4, 601] {
+      let outcome = load_outcome(&format!(
+        "[compression]\nenabled = true\nsummary_timeout_secs = {value}\n"
+      ));
+      let err = validate_compression(&outcome).expect_err("must reject");
+      assert_eq!(err.code(), "compression_invalid");
+    }
   }
 
   #[test]
@@ -2525,7 +2811,7 @@ enabled = true
     );
     validate_compression(&outcome).expect("legacy config must pass");
     assert!((outcome.compression.hysteresis_ratio - 1.10).abs() < f64::EPSILON);
-    assert_eq!(outcome.compression.cooldown_turns, 2);
+    assert_eq!(outcome.compression.cooldown_checks, 2);
     assert!(outcome.compression.enable_incremental);
     assert_eq!(outcome.compression.incremental_rebuild_every, 8);
     assert_eq!(outcome.compression.max_summary_input_tokens, 0);
@@ -2722,6 +3008,83 @@ context_window = 131072
     let session = assemble_with_steps(&outcome, Vec::new()).expect("assemble");
     assert_eq!(session.context_window, 8192);
   }
+
+  // 场景：[session] 三开关全开，装配层把同一份 outcome.session 同时
+  // 传给 HarnessContext::with_reasoning 与 BaseAgent 的三个 builder。
+  // 预期：配置解析与装配成功，无降级告警；同源接线不反向依赖配置层。
+  #[test]
+  fn reasoning_flags_assemble_from_single_session_schema() {
+    let dir = tempfile::tempdir().expect("temp");
+    let path = dir.path().join("ribo.toml");
+    std::fs::write(
+      &path,
+      r#"
+[session]
+planning = true
+reflection = true
+tool_notes = true
+"#,
+    )
+    .expect("write");
+    let outcome = LoadOutcome::load(Some(&path), None);
+    assert!(outcome.session.planning);
+    assert!(outcome.session.reflection);
+    assert!(outcome.session.tool_notes);
+    let session = assemble_with_steps(&outcome, Vec::new())
+      .expect("assemble with reasoning");
+    assert!(
+      !session.warnings.iter().any(|w| {
+        w.contains("planning")
+          || w.contains("reflection")
+          || w.contains("tool_notes")
+      }),
+      "推理开关本身不应产生降级告警：{:?}",
+      session.warnings
+    );
+  }
+
+  // 场景：[session] planning 开/关两种配置。
+  // 预期：仅开启时注入「按任务复杂度使用 plan 规划」指引；子代理委派指引
+  // 恒注入、与 planning 开关无关；关闭时系统提示不含规划指引段。
+  #[test]
+  fn planning_flag_controls_system_prompt_guidance() {
+    use ra_core::message::Content;
+    use ra_harness::{PLANNING_INSTRUCTION, instructions::Instructions};
+
+    let load = |toml: &str| {
+      let dir = tempfile::tempdir().expect("temp");
+      let path = dir.path().join("ribo.toml");
+      std::fs::write(&path, toml).expect("write");
+      LoadOutcome::load(Some(&path), None)
+    };
+    let prompt_text = |outcome: &LoadOutcome| {
+      let built = cli_system_prompt_builder(
+        outcome,
+        Instructions {
+          content: String::new(),
+          sources: Vec::new(),
+        },
+      )
+      .build(&[], None);
+      match &built[0] {
+        Content::Text(t) => t.content.clone(),
+        _ => panic!("expected text content"),
+      }
+    };
+
+    let on = load("[session]\nplanning = true\n");
+    assert!(on.session.planning);
+    let on_text = prompt_text(&on);
+    assert!(on_text.contains(PLANNING_INSTRUCTION));
+    assert!(on_text.contains(ra_harness::SUBAGENT_INSTRUCTION));
+    assert!(on_text.contains("根据任务复杂度"));
+
+    let off = load("[session]\nplanning = false\n");
+    assert!(!off.session.planning);
+    let off_text = prompt_text(&off);
+    assert!(!off_text.contains("<planning-guidance>"));
+    assert!(off_text.contains(ra_harness::SUBAGENT_INSTRUCTION));
+  }
 }
 
 #[cfg(test)]
@@ -2867,6 +3230,8 @@ mod output_limit_config_tests {
     let mut outcome = LoadOutcome::load(None, None);
     outcome.tools = crate::config::schema::ToolsSchema {
       builtin_enabled: true,
+      enabled_plugins: None,
+      profile: None,
       output: ToolOutputLimitsSchema {
         max_lines: 50,
         max_bytes: 4096,
@@ -2911,6 +3276,7 @@ mod compat_config_tests {
       models: vec![ModelEntry {
         id: "m".into(),
         context_window: 8192,
+        max_tokens: None,
       }],
       compat,
     }
@@ -2998,7 +3364,7 @@ mod host_extension_tests {
 
   use async_trait::async_trait;
   use ra_core::message::{ToolCall, ToolSchema};
-  use ra_sdk::ExtensionRegistry;
+  use ra_sdk::NativePluginRegistry;
   use ra_tools::context::ToolContext;
   use ra_tools::hook::{AfterDecision, BeforeDecision, ToolHook};
   use ra_tools::manager::ToolManager;
@@ -3056,8 +3422,9 @@ mod host_extension_tests {
     }
   }
 
-  /// 测试桩钩子：before 相位把工具名追加进共享记录，其余放行。
+  /// 测试桩钩子：before 相位把标签与工具名追加进共享记录，其余放行。
   struct RecordingHook {
+    tag: &'static str,
     seen: Arc<Mutex<Vec<String>>>,
   }
 
@@ -3072,7 +3439,7 @@ mod host_extension_tests {
         .seen
         .lock()
         .expect("lock poisoned")
-        .push(call.name.clone());
+        .push(format!("{}:{}", self.tag, call.name));
       BeforeDecision::Allow { args: None }
     }
 
@@ -3086,19 +3453,34 @@ mod host_extension_tests {
     }
   }
 
-  /// 测试桩扩展：登记给定工具集与一个记录钩子。
-  struct StubExtension {
+  /// 测试桩插件：登记给定工具集与一个记录钩子。
+  struct StubPlugin {
     id: &'static str,
     tools: Vec<Arc<EchoTool>>,
     fail: bool,
+    seen: Option<Arc<Mutex<Vec<String>>>>,
   }
 
-  impl StubExtension {
+  impl StubPlugin {
     fn with_tools(id: &'static str, tools: Vec<Arc<EchoTool>>) -> Arc<Self> {
       Arc::new(Self {
         id,
         tools,
         fail: false,
+        seen: None,
+      })
+    }
+
+    fn with_tools_recording(
+      id: &'static str,
+      tools: Vec<Arc<EchoTool>>,
+      seen: Arc<Mutex<Vec<String>>>,
+    ) -> Arc<Self> {
+      Arc::new(Self {
+        id,
+        tools,
+        fail: false,
+        seen: Some(seen),
       })
     }
 
@@ -3107,16 +3489,17 @@ mod host_extension_tests {
         id,
         tools: Vec::new(),
         fail: true,
+        seen: None,
       })
     }
   }
 
-  impl ra_sdk::Extension for StubExtension {
+  impl ra_sdk::NativePlugin for StubPlugin {
     fn id(&self) -> &'static str {
       self.id
     }
 
-    fn register(&self, registry: &mut ExtensionRegistry) -> RiboResult<()> {
+    fn register(&self, registry: &mut NativePluginRegistry) -> RiboResult<()> {
       // fail = true 时模拟扩展自身初始化失败（如配置缺失）
       if self.fail {
         return Err(ra_core::error::RiboError::new(
@@ -3129,7 +3512,11 @@ mod host_extension_tests {
         registry.add_tool(Arc::clone(tool) as Arc<dyn AgentTool>)?;
       }
       registry.add_hook(Arc::new(RecordingHook {
-        seen: Arc::new(Mutex::new(Vec::new())),
+        tag: "ext",
+        seen: self
+          .seen
+          .clone()
+          .unwrap_or_else(|| Arc::new(Mutex::new(Vec::new()))),
       }))?;
       Ok(())
     }
@@ -3139,8 +3526,7 @@ mod host_extension_tests {
   #[tokio::test]
   async fn extension_tool_is_registered_and_hook_receives_audit() {
     let manager = ToolManager::new();
-    let ext =
-      StubExtension::with_tools("ext-a", vec![EchoTool::new("demo.echo")]);
+    let ext = StubPlugin::with_tools("ext-a", vec![EchoTool::new("demo.echo")]);
     register_host_extensions(&manager, &[ext]).expect("register");
 
     // 工具可检索：与既有检索口径一致（schema().name）
@@ -3180,9 +3566,9 @@ mod host_extension_tests {
   fn duplicate_tool_across_extensions_is_attributed() {
     let manager = ToolManager::new();
     let first =
-      StubExtension::with_tools("ext-1", vec![EchoTool::new("demo.same")]);
+      StubPlugin::with_tools("ext-1", vec![EchoTool::new("demo.same")]);
     let second =
-      StubExtension::with_tools("ext-2", vec![EchoTool::new("demo.same")]);
+      StubPlugin::with_tools("ext-2", vec![EchoTool::new("demo.same")]);
     let err = register_host_extensions(&manager, &[first, second])
       .expect_err("duplicate tool must fail");
     assert_eq!(err.code(), "extension_failed");
@@ -3200,7 +3586,7 @@ mod host_extension_tests {
   fn failing_extension_register_is_attributed() {
     let manager = ToolManager::new();
     let err =
-      register_host_extensions(&manager, &[StubExtension::failing("bad-ext")])
+      register_host_extensions(&manager, &[StubPlugin::failing("bad-ext")])
         .expect_err("failing extension must fail");
     assert_eq!(err.code(), "extension_failed");
     assert!(
@@ -3223,14 +3609,79 @@ mod host_extension_tests {
   fn extension_registration_order_is_stable() {
     for _ in 0..3 {
       let manager = ToolManager::new();
-      let exts: Vec<Arc<dyn ra_sdk::Extension>> = vec![
-        StubExtension::with_tools("ext-1", vec![EchoTool::new("demo.one")]),
-        StubExtension::with_tools("ext-2", vec![EchoTool::new("demo.two")]),
+      let exts: Vec<Arc<dyn ra_sdk::NativePlugin>> = vec![
+        StubPlugin::with_tools("ext-1", vec![EchoTool::new("demo.one")]),
+        StubPlugin::with_tools("ext-2", vec![EchoTool::new("demo.two")]),
       ];
       register_host_extensions(&manager, &exts).expect("register");
       assert!(manager.get("demo.one").is_some());
       assert!(manager.get("demo.two").is_some());
     }
+  }
+
+  // 场景：外部原生插件与内置工具同名。
+  // 预期：内置插件排在首位先占名，外部插件随后注册撞名并被统一包装为
+  // sdk.extension_failed，错误文本含外部插件 id 与工具名，原错误在 source 链。
+  #[test]
+  fn external_plugin_colliding_with_builtin_tool_is_attributed() {
+    let ctx = ra_sdk::NativePluginContext::new(None, None);
+    let builtin: Arc<dyn ra_sdk::NativePlugin> =
+      Arc::new(ra_builtin_plugins::BuiltinCorePlugin::new(&ctx));
+    let colliding =
+      StubPlugin::with_tools("ext-collide", vec![EchoTool::new("calculator")]);
+    let manager = ToolManager::new();
+    let err = register_host_extensions(&manager, &[builtin, colliding])
+      .expect_err("collision with builtin tool must fail");
+    assert_eq!(err.code(), "extension_failed");
+    assert!(err.message().contains("ext-collide"));
+    assert!(err.message().contains("calculator"));
+    assert!(
+      err
+        .source()
+        .map(|s| s.to_string().contains("already_registered"))
+        .unwrap_or(false),
+      "original tool.already_registered should be chained as source"
+    );
+  }
+
+  // 场景：钩子链顺序为 GrantHook → 内置插件 → 外部插件。
+  // 预期：第一版内置插件不注册钩子，故可观测顺序为 GrantHook 位置钩子先于
+  // 外部插件钩子；两者都在工具执行前触发。
+  #[tokio::test]
+  async fn grant_hook_before_builtin_before_external() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let manager = ToolManager::new();
+    // GrantHook 在 register_host_extensions 之前注册在链首；此处用同位置
+    // 的记录钩子固定相对顺序，内置插件列表插在 GrantHook 与外部插件之间。
+    manager.register_hook(Arc::new(RecordingHook {
+      tag: "grant",
+      seen: Arc::clone(&seen),
+    }));
+    let ctx = ra_sdk::NativePluginContext::new(None, None);
+    let builtin: Arc<dyn ra_sdk::NativePlugin> =
+      Arc::new(ra_builtin_plugins::BuiltinCorePlugin::new(&ctx));
+    let external = StubPlugin::with_tools_recording(
+      "ext-order",
+      vec![EchoTool::new("demo.echo")],
+      Arc::clone(&seen),
+    );
+    register_host_extensions(&manager, &[builtin, external]).expect("register");
+
+    let call = ToolCall {
+      id: "call-1".to_string(),
+      name: "demo.echo".to_string(),
+      arguments: serde_json::json!({ "text": "hi" }),
+      signature: None,
+      namespace: None,
+    };
+    manager
+      .execute(&call, &ToolContext::detached())
+      .await
+      .expect("execute");
+    assert_eq!(
+      *seen.lock().expect("lock poisoned"),
+      vec!["grant:demo.echo".to_string(), "ext:demo.echo".to_string()]
+    );
   }
 }
 
@@ -3377,6 +3828,7 @@ mod validate_model_id_tests {
         models: vec![crate::config::schema::ModelEntry {
           id: "".to_string(), // 空串非法
           context_window: 8192,
+          max_tokens: None,
         }],
         compat: None,
       });
@@ -3514,5 +3966,403 @@ mod webhook_validation_tests {
     assert!(endpoints.is_empty());
     assert_eq!(outcome.webhooks.max_concurrency, 2);
     assert!(!outcome.webhooks.allow_private_hosts);
+  }
+}
+
+/// 场景：按插件 id 启停原生插件（C4）的白名单解析、能力解耦与装配过滤。
+#[cfg(test)]
+mod plugin_profile_tests {
+  use std::sync::Arc;
+
+  use async_trait::async_trait;
+  use ra_core::message::{Schema, ToolSchema};
+  use ra_sdk::{NativePlugin, NativePluginRegistry};
+  use ra_tools::{
+    approval::RiskAction,
+    context::ToolContext,
+    traits::AgentTool,
+    types::{ToolExecutionResult, ToolOutput},
+  };
+
+  use super::*;
+  use crate::config::{
+    LoadOutcome,
+    schema::{
+      BUILTIN_PLUGIN_CORE, BUILTIN_PLUGIN_FS, BUILTIN_PLUGIN_SKILLS,
+      ToolsSchema,
+    },
+  };
+
+  /// 测试桩工具：仅提供 schema，执行返回空文本。
+  struct StubTool {
+    schema: ToolSchema,
+  }
+
+  #[async_trait]
+  impl AgentTool for StubTool {
+    fn schema(&self) -> &ToolSchema {
+      &self.schema
+    }
+
+    fn label(&self) -> &str {
+      "Stub"
+    }
+
+    async fn execute(
+      &self,
+      _tool_call_id: &str,
+      _args: serde_json::Value,
+      _ctx: &ToolContext,
+    ) -> RiboResult<ToolExecutionResult> {
+      Ok(ToolExecutionResult {
+        content: vec![ToolOutput::Text(ra_core::message::TextContent {
+          content: String::new(),
+          signature: None,
+        })],
+        details: None,
+        usage: None,
+        added_tool_names: Vec::new(),
+        terminate: false,
+      })
+    }
+  }
+
+  /// 外部原生插件测试桩：登记给定的工具名集合。
+  struct ExternalPlugin {
+    id: &'static str,
+    tool_names: Vec<&'static str>,
+  }
+
+  impl ExternalPlugin {
+    fn new(id: &'static str, tool_names: Vec<&'static str>) -> Arc<Self> {
+      Arc::new(Self { id, tool_names })
+    }
+  }
+
+  impl NativePlugin for ExternalPlugin {
+    fn id(&self) -> &'static str {
+      self.id
+    }
+
+    fn register(&self, registry: &mut NativePluginRegistry) -> RiboResult<()> {
+      for name in &self.tool_names {
+        registry.add_tool(Arc::new(StubTool {
+          schema: ToolSchema {
+            name: (*name).to_string(),
+            description: "stub external tool".to_string(),
+            input_schema: Schema(serde_json::json!({ "type": "object" })),
+            constrained_sampling: None,
+          },
+        }))?;
+      }
+      Ok(())
+    }
+  }
+
+  /// 场景：白名单解析与内置能力门控。
+  /// 预期：缺省全注册；空数组与缺省区分；coding 展开三内置；
+  /// 未知 profile 退回全注册；两者同配以 enabled_plugins 为准；
+  /// builtin_enabled = false 时内置 id 不进候选。
+  #[test]
+  fn allowlist_resolution_and_builtin_capability_gating() {
+    let default = ToolsSchema::default();
+    assert!(plugin_allowlist(&default).is_none());
+    assert!(builtin_plugin_enabled(&default, None, BUILTIN_PLUGIN_FS));
+
+    let empty: ToolsSchema =
+      toml::from_str("enabled_plugins = []").expect("empty allowlist");
+    let empty_ids = plugin_allowlist(&empty).expect("empty allowlist");
+    assert!(empty_ids.is_empty());
+    assert!(!builtin_plugin_enabled(
+      &empty,
+      Some(&empty_ids),
+      BUILTIN_PLUGIN_CORE
+    ));
+
+    let profile: ToolsSchema =
+      toml::from_str("profile = \"coding\"").expect("coding profile");
+    let ids = plugin_allowlist(&profile).expect("profile expands");
+    assert_eq!(ids.len(), 3);
+    assert!(ids.contains(BUILTIN_PLUGIN_CORE));
+    assert!(ids.contains(BUILTIN_PLUGIN_FS));
+    assert!(ids.contains(BUILTIN_PLUGIN_SKILLS));
+
+    let unknown_profile: ToolsSchema =
+      toml::from_str("profile = \"nonexistent\"").expect("unknown profile");
+    assert!(plugin_allowlist(&unknown_profile).is_none());
+
+    let both: ToolsSchema = toml::from_str(
+      "enabled_plugins = [\"builtin.core\"]\nprofile = \"coding\"\n",
+    )
+    .expect("both configured");
+    let ids = plugin_allowlist(&both).expect("enabled_plugins wins");
+    assert_eq!(ids, HashSet::from(["builtin.core".to_string()]));
+    assert!(builtin_plugin_enabled(
+      &both,
+      Some(&ids),
+      BUILTIN_PLUGIN_CORE
+    ));
+    assert!(!builtin_plugin_enabled(
+      &both,
+      Some(&ids),
+      BUILTIN_PLUGIN_FS
+    ));
+
+    let disabled = ToolsSchema {
+      builtin_enabled: false,
+      ..Default::default()
+    };
+    assert!(!builtin_plugin_enabled(
+      &disabled,
+      None,
+      BUILTIN_PLUGIN_CORE
+    ));
+  }
+
+  /// 场景：候选原生插件按 id 过滤与宿主能力解耦。
+  /// 预期：coding 排除外部插件；只选 builtin.core 时上下文两能力均为 None；
+  /// 空白名单不注册任何插件；builtin_enabled = false 时仅外部插件可按 id 入选；
+  /// 未知 profile / 未知 id 只记告警不报错。
+  #[test]
+  fn select_native_plugins_filters_and_decouples_capabilities() {
+    let dir = tempfile::tempdir().expect("temp");
+    let fs_root = Arc::new(FsRoot::new(dir.path()).expect("valid root"));
+    let skill_index = Arc::new(SkillIndex::from_entries(std::iter::empty()));
+    let ext = ExternalPlugin::new("ext.plugin", vec!["ext.tool"]);
+    let external: Vec<Arc<dyn NativePlugin>> = vec![ext.clone()];
+
+    let default = ToolsSchema::default();
+    let selected = select_native_plugins(
+      &default,
+      plugin_allowlist(&default).as_ref(),
+      Some(Arc::clone(&fs_root)),
+      Some(Arc::clone(&skill_index)),
+      &external,
+    );
+    assert_eq!(selected.len(), 4);
+    assert_eq!(selected[0].id(), BUILTIN_PLUGIN_CORE);
+    assert_eq!(selected[1].id(), BUILTIN_PLUGIN_FS);
+    assert_eq!(selected[2].id(), BUILTIN_PLUGIN_SKILLS);
+    assert_eq!(selected[3].id(), "ext.plugin");
+
+    let profile: ToolsSchema =
+      toml::from_str("profile = \"coding\"").expect("coding profile");
+    let selected = select_native_plugins(
+      &profile,
+      plugin_allowlist(&profile).as_ref(),
+      Some(fs_root),
+      Some(skill_index),
+      &external,
+    );
+    assert_eq!(selected.len(), 3);
+    assert!(selected.iter().all(|p| p.id() != "ext.plugin"));
+
+    let core_only: ToolsSchema =
+      toml::from_str("enabled_plugins = [\"builtin.core\"]")
+        .expect("core only");
+    let selected = select_native_plugins(
+      &core_only,
+      plugin_allowlist(&core_only).as_ref(),
+      None,
+      None,
+      &external,
+    );
+    assert_eq!(selected.len(), 1);
+    assert_eq!(selected[0].id(), BUILTIN_PLUGIN_CORE);
+
+    let empty: ToolsSchema =
+      toml::from_str("enabled_plugins = []").expect("empty allowlist");
+    let selected = select_native_plugins(
+      &empty,
+      plugin_allowlist(&empty).as_ref(),
+      None,
+      None,
+      &external,
+    );
+    assert!(selected.is_empty());
+
+    let disabled = ToolsSchema {
+      builtin_enabled: false,
+      enabled_plugins: Some(vec![
+        "builtin.core".to_string(),
+        "ext.plugin".to_string(),
+      ]),
+      ..Default::default()
+    };
+    let selected = select_native_plugins(
+      &disabled,
+      plugin_allowlist(&disabled).as_ref(),
+      None,
+      None,
+      &external,
+    );
+    assert_eq!(selected.len(), 1);
+    assert_eq!(selected[0].id(), "ext.plugin");
+
+    let unknown: ToolsSchema = toml::from_str(
+      "enabled_plugins = [\"missing.plugin\", \"builtin.core\"]",
+    )
+    .expect("unknown id only warns");
+    let selected = select_native_plugins(
+      &unknown,
+      plugin_allowlist(&unknown).as_ref(),
+      None,
+      None,
+      &external,
+    );
+    assert_eq!(selected.len(), 1);
+    assert_eq!(selected[0].id(), BUILTIN_PLUGIN_CORE);
+  }
+
+  /// 场景：入选插件注册到真实 ToolManager 后的工具名集合与同名冲突归因。
+  /// 预期：只选 builtin.core 时不含 fs 与 skill_read；profile 排除外部插件后
+  /// 不报同名冲突，未排除时同名外部插件报 sdk.extension_failed。
+  #[test]
+  fn selected_plugins_register_expected_tools_and_attribute_collision() {
+    let dir = tempfile::tempdir().expect("temp");
+    let fs_root = Arc::new(FsRoot::new(dir.path()).expect("valid root"));
+    let skill_index = Arc::new(SkillIndex::from_entries(std::iter::empty()));
+    let colliding =
+      ExternalPlugin::new("ext.collision", vec!["calculator", "ext.tool"]);
+    let external: Vec<Arc<dyn NativePlugin>> = vec![colliding.clone()];
+
+    let core_only: ToolsSchema =
+      toml::from_str("enabled_plugins = [\"builtin.core\"]")
+        .expect("core only");
+    let selected = select_native_plugins(
+      &core_only,
+      plugin_allowlist(&core_only).as_ref(),
+      None,
+      None,
+      &external,
+    );
+    let manager = ToolManager::new();
+    register_host_extensions(&manager, &selected).expect("register");
+    let mut names: Vec<String> = manager
+      .list()
+      .iter()
+      .map(|tool| tool.schema().name.clone())
+      .collect();
+    names.sort();
+    assert!(names.contains(&"calculator".to_string()));
+    assert!(names.contains(&"current_time".to_string()));
+    assert!(!names.iter().any(|n| n == "read" || n == "skill_read"));
+
+    let profile: ToolsSchema =
+      toml::from_str("profile = \"coding\"").expect("coding profile");
+    let selected = select_native_plugins(
+      &profile,
+      plugin_allowlist(&profile).as_ref(),
+      Some(Arc::clone(&fs_root)),
+      Some(Arc::clone(&skill_index)),
+      &external,
+    );
+    let manager = ToolManager::new();
+    register_host_extensions(&manager, &selected)
+      .expect("外部插件被排除，不应撞名");
+    let names: Vec<String> = manager
+      .list()
+      .iter()
+      .map(|tool| tool.schema().name.clone())
+      .collect();
+    for expected in [
+      "calculator",
+      "current_time",
+      "skill_read",
+      "read",
+      "write",
+      "edit",
+      "ls",
+      "glob",
+      "grep",
+      "mkdir",
+      "rm",
+      "move",
+      "copy",
+    ] {
+      assert!(names.iter().any(|n| n == expected), "缺少工具 {expected}");
+    }
+
+    let all = ToolsSchema::default();
+    let selected = select_native_plugins(
+      &all,
+      plugin_allowlist(&all).as_ref(),
+      Some(fs_root),
+      Some(skill_index),
+      &external,
+    );
+    let manager = ToolManager::new();
+    let err = register_host_extensions(&manager, &selected)
+      .expect_err("同名冲突应致命");
+    assert_eq!(err.code(), EXTENSION_FAILED_CODE);
+    assert!(err.message().contains("ext.collision"));
+  }
+
+  /// 场景：真实解析 config/coding.toml 模板。
+  /// 预期：字段都落在已知 schema 内，工具集、输出上限、输入防护与七条审批规则生效。
+  #[test]
+  fn coding_template_parses_and_rules_match() {
+    let path = Path::new(concat!(
+      env!("CARGO_MANIFEST_DIR"),
+      "/../../config/coding.toml"
+    ));
+    let text = std::fs::read_to_string(path).expect("coding template exists");
+    let document: toml::Value = toml::from_str(&text).expect("valid toml");
+    let table = document.as_table().expect("root table");
+    assert!(
+      table.keys().all(|key| matches!(
+        key.as_str(),
+        "providers"
+          | "routing"
+          | "session"
+          | "tools"
+          | "input_guard"
+          | "approval"
+      )),
+      "模板顶层字段应全部已知"
+    );
+
+    let outcome = LoadOutcome::load(Some(path), None);
+    assert!(outcome.session.planning);
+    assert!(!outcome.session.reflection && !outcome.session.tool_notes);
+    assert_eq!(outcome.tools.profile.as_deref(), Some("coding"));
+    assert_eq!(outcome.tools.output.max_lines, 400);
+    assert_eq!(outcome.tools.output.max_bytes, 32768);
+    assert!(outcome.input_guard.redaction && outcome.input_guard.injection);
+    assert_eq!(outcome.approval.rules.len(), 7);
+
+    let policy = compile_risk_policy(&outcome.approval)
+      .expect("approval rules valid")
+      .expect("non-empty rules");
+    for tool in ["write", "edit", "mkdir", "rm", "move", "copy"] {
+      assert!(
+        policy.evaluate(tool, &serde_json::json!({})).is_some(),
+        "文件修改工具 {tool} 应被审批规则覆盖"
+      );
+    }
+    let etc = policy
+      .evaluate("write", &serde_json::json!({ "path": "/etc/hosts" }))
+      .expect("/etc/* 应命中首条规则");
+    assert!(
+      matches!(&etc, RiskAction::Ask { note: Some(note), .. }
+        if note.contains("系统目录")),
+      "系统目录写入应命中首条 ask_with_edit：{etc:?}"
+    );
+    let tmp = policy
+      .evaluate("write", &serde_json::json!({ "path": "/tmp/a" }))
+      .expect("兜底规则应命中");
+    assert!(
+      matches!(&tmp, RiskAction::Ask { note: Some(note), .. }
+        if note.contains("写入文件")),
+      "普通写入应命中兜底 ask：{tmp:?}"
+    );
+    let bare_etc = policy
+      .evaluate("write", &serde_json::json!({ "path": "/etc" }))
+      .expect("兜底规则应命中");
+    assert!(
+      matches!(&bare_etc, RiskAction::Ask { note: Some(note), .. }
+        if note.contains("写入文件")),
+      "/etc 本身不匹配 /etc/*，应落到兜底 ask：{bare_etc:?}"
+    );
   }
 }

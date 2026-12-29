@@ -31,8 +31,8 @@ pub fn compile_validator(schema: &Schema) -> RiboResult<CompiledValidator> {
 
 /// 用编译好的校验器校验一次工具入参。
 ///
-/// 校验错误聚合展示：最多取前 5 条，格式为
-/// `实例路径:错误信息`，用 `; ` 连接，便于模型定位并修正。
+/// 校验错误聚合展示：最多取前 5 条，有实例路径时格式为
+/// `实例路径: 错误信息`，根节点路径为空时只输出错误信息，用 `; ` 连接，便于模型定位并修正。
 ///
 /// # Errors
 ///
@@ -46,7 +46,14 @@ pub fn validate_arguments(
   let errors: Vec<String> = validator
     .iter_errors(args)
     .take(5)
-    .map(|e| format!("{}:{e}", e.instance_path()))
+    .map(|e| {
+      let path = e.instance_path().to_string();
+      if path.is_empty() {
+        format!("{e}")
+      } else {
+        format!("{path}: {e}")
+      }
+    })
     .collect();
 
   if errors.is_empty() {
@@ -96,9 +103,18 @@ mod tests {
       validate_arguments("t", &validator, &json!({ "a": 1 })).unwrap_err();
     assert_eq!(err.code(), INVALID_ARGUMENTS);
 
-    // 缺少必填字段
+    // 缺少必填字段：根节点路径为空，不在校验条目前追加多余冒号
     let err = validate_arguments("t", &validator, &json!({})).unwrap_err();
     assert_eq!(err.code(), INVALID_ARGUMENTS);
+    let reason = err
+      .context()
+      .and_then(|ctx| ctx.get("reason"))
+      .expect("reason context");
+    assert!(
+      !reason.contains(":\""),
+      "root-level error should not start with a colon: {reason}"
+    );
+    assert_eq!(reason, "\"a\" is a required property");
 
     // additionalProperties=false：多余字段被拒
     let err =

@@ -38,7 +38,7 @@ ribo serve --bind 127.0.0.1:9000    # 命令行覆盖
 | `POST /v1/sessions/{key}/rollback` | body `{ "target": "..." }`，按节点 id 或快照名回滚，返回目标节点、放弃消息数与分支摘要；运行中 409，目标不存在 400 |
 | `GET /v1/sessions/{key}/usage` | 会话累计用量（总量 / 模型 / 工具三维），尚无用量时返回 `null` |
 | `POST /v1/sessions/{key}/steer` | body `{ "text": "..." }`，向挂起运行注入消息，返回 `{ "injected": bool }` |
-| `POST /v1/sessions/{key}/approvals/{request_id}` | 回传审批决策，body `{ "action": "approve" \| "deny" \| "edit", "note": "...", "args": {...}, "grant": {...} }`（见[人工审批](#人工审批)） |
+| `POST /v1/sessions/{key}/approvals/{request_id}` | 回传审批决策或人类参与回答，body `{ "action": "approve" \| "deny" \| "edit" \| "answer", "note": "...", "args": {...}, "grant": {...}, "selected": "...", "answer": "..." }`（见[人工审批](#人工审批)） |
 
 请求里的 `{key}` 是用户命名空间内的逻辑键，必须非空、不含 `/`、`..` 或反斜杠、长度不超过 128。非法键返回 400。
 
@@ -117,12 +117,24 @@ ribo serve --bind 127.0.0.1:9000    # 命令行覆盖
 
 | 字段 | 类型 | 说明 |
 |---|---|---|
-| `action` | string | 必填：`approve` / `deny` / `edit` |
+| `action` | string | 必填：`approve` / `deny` / `edit` / `answer` |
 | `note` | string? | 人工备注（deny 的拒绝理由 / edit 的说明） |
 | `args` | object? | `action=edit` 时的改后完整参数，缺失 400 |
 | `grant` | object? | 批准时附即席授权：`{ "kind": "oneshot" \| "session" \| "ttl", "tool": "...", "note": "...", "secs": 3600 }`（`secs` 仅 ttl，`tool` 缺省用被审批的工具名） |
+| `selected` | string? | `action=answer` 时选中的预设选项（自定义 / 自由输入留空） |
+| `answer` | string? | `action=answer` 时的回答正文（自定义 / 自由输入必填；`selected` 与 `answer` 均空时 400） |
 
 `request_id` 按 `{用户}/{key}` 命名空间校验归属：跨用户或未知 `request_id` 统一 404 `validation.approval_not_found`。`ribo serve` 之外内嵌 ra-server 的宿主可用 `ServerState::with_approval_router` 装配审批通道，未装配时该端点 404 `approval.not_found`。
+
+### 人类参与提问
+
+模型调用主会话级 `ask_user` 时，同一 SSE 流广播 `human_question` 帧（`event` 与 `data.type` 均为 `human_question`），`options` 已由宿主强制追加 `custom_option`（「自定义（输入你的需求）」）：
+
+```json
+{"type":"human_question","request_id":"req-1799999999999-2","tool":"ask_user","call_id":"call_2","question":"选哪种实现？","options":["方案 A","方案 B","自定义（输入你的需求）"],"custom_option":"自定义（输入你的需求）"}
+```
+
+以 `POST /v1/sessions/{key}/approvals/{request_id}` 提交 `{ "action": "answer", "selected": "方案 B" }` 选中预设项，或提交 `{ "action": "answer", "answer": "保留旧接口" }` 回传自定义 / 自由输入。回答作为工具结果回灌模型；当前会话已有计划且 `planning = true` 时主循环追加重新规划指令。挂起超时或通道不可用时工具降级为「自行决策」文本，不触发失败熔断。
 
 ## OpenAPI 规格
 

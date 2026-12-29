@@ -171,14 +171,22 @@ fn spawn_repl(steps: Vec<MockStep>) -> (ReplFixture, tempfile::TempDir) {
   )
 }
 
-/// 等待录制器满足条件（yield 轮询；`Complete` 步骤无定时器，时钟
-/// 空闲推进无目标，轮询安全）。
+/// 等待录制器满足条件。
+///
+/// 用轮询而非等待通知：时钟处于暂停态，运行时只在无就绪任务时推进虚拟
+/// 时间，保持本任务可运行即可避免 `Silent` 步骤的静默计时被提前触发。
+///
+/// 预算按真实时间计：纯协程让出不消耗真实时间，CPU 争抢时固定次数会在
+/// 毫秒级内空转完，而 `tokio::fs` 的阻塞池线程可能还没拿到时间片（表现为
+/// 回合看似未收敛）。每轮额外让出一次 OS 线程，把 CPU 交给阻塞池。
 async fn wait_until(renderer: &SharedRenderer, cond: impl Fn(&Record) -> bool) {
-  for _ in 0..10_000 {
+  let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+  while std::time::Instant::now() < deadline {
     if cond(&renderer.record.lock().expect("record lock")) {
       return;
     }
     tokio::task::yield_now().await;
+    std::thread::yield_now();
   }
   panic!("等待渲染条件超时（回合未收敛）");
 }

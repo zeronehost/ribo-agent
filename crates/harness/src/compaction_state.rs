@@ -72,8 +72,8 @@ pub struct CompactionStateSnapshot {
 pub struct CompactionState {
   /// 上次触发时的估算 token（滞回基准；0 表示从未触发）。
   pub last_trigger_tokens: usize,
-  /// 冷却剩余轮数。
-  pub cooldown_turns_left: u32,
+  /// 冷却剩余判定次数（按压缩判定次数计，不再按回合）。
+  pub cooldown_checks_left: u32,
   /// 上次摘要文本（增量基；渲染后的六段文本）。
   pub last_summary: Option<String>,
   /// 上次摘要的结构化 JSON（与 `last_summary` 渲染文本同源；
@@ -87,8 +87,14 @@ pub struct CompactionState {
   pub incremental_count: u32,
   /// 上一轮 system prompt 的估算 token（循环依赖破解）。
   pub last_overhead: usize,
-  /// 自上次摘要以来的 build 轮数（过期提示的 N；摘要成功时归零）。
-  pub summary_age_turns: u32,
+  /// 自上次摘要以来的压缩判定次数（过期提示的 N；摘要成功时归零）。
+  pub summary_age_checks: u32,
+  /// 连续摘要链路失败次数（进程内派生，重启归零）。
+  ///
+  /// 每次完整 `compact()` 摘要链路（含主模型回退候选）失败递增一次；
+  /// 首次失败且预判安全时保留原文（defer），连续第二次失败才滑窗。
+  /// 任一候选成功即清零；取消与 NoSplit 不计数。不进持久化缓存。
+  pub consecutive_summary_failures: u32,
   /// 文件变更跟踪表：路径 → 状态与淘汰序。
   ///
   /// 不落盘，跨重启从零累积；每个 `CompactionState` 持有自己的
@@ -368,10 +374,11 @@ mod tests {
       "kept"
     );
     assert_eq!(state.checkpoint_fingerprint, 42);
-    assert_eq!(state.cooldown_turns_left, 0);
+    assert_eq!(state.cooldown_checks_left, 0);
     assert_eq!(state.incremental_count, 0);
     assert_eq!(state.last_overhead, 0);
-    assert_eq!(state.summary_age_turns, 0);
+    assert_eq!(state.summary_age_checks, 0);
+    assert_eq!(state.consecutive_summary_failures, 0);
     assert_eq!(state.last_trigger_tokens, 0);
     assert!(state.tracked_files.is_empty());
   }
