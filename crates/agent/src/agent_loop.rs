@@ -791,7 +791,7 @@ async fn run_loop(
       }
       // 工具失败经验：开关开启时先按成功结果逐工具清除历史条目，再按
       // 失败结果记入；同批次同一工具一成功一失败时只清历史、保留本批失败。
-      if config.tool_notes {
+      if config.tool_notes && !batch.messages.is_empty() {
         record_tool_notes(session, &batch.messages);
       }
       emitter
