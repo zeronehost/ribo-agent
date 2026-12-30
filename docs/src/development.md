@@ -10,7 +10,7 @@ cargo run -p ra-cli            # 运行 REPL
 cargo run -p ra-tui            # 运行 TUI
 ```
 
-工具链由仓库根目录的 `rust-toolchain.toml` 固定为 **1.100.0**（edition 2024）。
+工具链由仓库根目录的 `rust-toolchain.toml` 指定为 **stable**（edition 2024）；CI 各工作流使用同一 `channel`，交叉编译 target 与组件必须装在该工具链上。
 
 ## 代码分层与 crate 归属
 

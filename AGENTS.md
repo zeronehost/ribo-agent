@@ -4,7 +4,7 @@ Ribo Agent — 一个模块化的 Rust 工作空间，用于构建支持工具�
 
 ## 开发环境
 
-- Rust 1.100.0（由 `rust-toolchain.toml` 固定），edition 2024。
+- Rust stable（由 `rust-toolchain.toml` 的 `channel = "stable"` 指定），edition 2024。
 - 应用项目应提交 `Cargo.lock`。
 
 ## 质量门禁

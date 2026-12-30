@@ -9,7 +9,7 @@ Ribo Agent ships two binaries — `ribo` (a streaming command-line REPL) and `ri
 ![ribo-tui screenshot](screenshots/tui-chat.png)
 
 - License: [Mulan Permissive Software License, v2 (MulanPSL-2.0)](LICENSE)
-- Toolchain: Rust **1.100.0** (pinned by `rust-toolchain.toml`), `edition = 2024`
+- Toolchain: Rust **stable** (selected by `rust-toolchain.toml`), `edition = 2024`
 
 ---
 
@@ -49,7 +49,7 @@ The workspace is organized in `Cargo.toml` with `resolver = "3"`; members are `c
 
 ## Requirements
 
-- Rust toolchain **1.100.0** (pinned by `rust-toolchain.toml` at the repository root, `edition = 2024`).
+- Rust toolchain **stable** (selected by `rust-toolchain.toml` at the repository root, `edition = 2024`).
 - The project is distributed as an executable application; committing `Cargo.lock` is recommended.
 
 ---

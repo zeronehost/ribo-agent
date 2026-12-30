@@ -18,7 +18,7 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: "1.100.0"
+          toolchain: "stable"
 
       # unsafe-libyaml 由 serde_yaml 0.9.34+deprecated 引入（monk → serde_yaml），
       # 上游已停止维护且无修复版本；本仓库代码不直接使用 serde_yaml，

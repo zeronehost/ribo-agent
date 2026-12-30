@@ -29,7 +29,7 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: "1.100.0"
+          toolchain: "stable"
           targets: wasm32-unknown-unknown
 
       # 与 ci.yml / release.yml 统一：只缓存依赖产物并自动清理，

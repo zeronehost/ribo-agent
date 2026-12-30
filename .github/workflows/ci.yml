@@ -1,5 +1,7 @@
 # 主质量门禁 CI：PR 必过四门禁。
-# Rust 工具链由 rust-toolchain.toml 固定为 1.100.0，本文件与之保持一致。
+# Rust 工具链与 rust-toolchain.toml 一致（channel = "stable"），
+# 额外 target / component 必须装在同一工具链上，否则 cargo 会按
+# rust-toolchain.toml 选用 stable 而报 E0463（找不到 core/std）。
 # plugin-demo 已为 workspace 成员，cargo test --workspace 会执行其 e2e
 # （内部 cargo build --target wasm32），故必须安装 wasm32 target。
 name: ci
@@ -21,7 +23,7 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: "1.100.0"
+          toolchain: "stable"
           targets: wasm32-unknown-unknown
           # dtolnay 默认 minimal profile 不含 rustfmt/clippy，必须显式安装
           components: rustfmt, clippy
