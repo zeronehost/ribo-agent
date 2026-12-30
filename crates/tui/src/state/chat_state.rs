@@ -50,6 +50,8 @@ pub struct AppState {
   pub dialog_area: ratatui_kit::ratatui::layout::Rect,
   /// 输入区屏幕区域（由 draw 按当前布局写入；输入框鼠标选区共用）。
   pub input_area: ratatui_kit::ratatui::layout::Rect,
+  /// 终端全屏区域（由 draw 写入；浮层折行与滚动上限共用）。
+  pub overlay_area: ratatui_kit::ratatui::layout::Rect,
   /// 滚动条悬停位置（滑块 / 轨道高亮）。
   pub scrollbar_hover: Option<ScrollbarHover>,
   /// 滚动条滑块拖拽状态（Some 为抓取点在滑块内的相对行）。
@@ -136,6 +138,12 @@ impl AppState {
       dialog_height: 24,
       dialog_area: ratatui_kit::ratatui::layout::Rect::ZERO,
       input_area: ratatui_kit::ratatui::layout::Rect::ZERO,
+      overlay_area: ratatui_kit::ratatui::layout::Rect::new(
+        0,
+        0,
+        crate::render_helpers::FALLBACK_WIDTH,
+        24,
+      ),
       scrollbar_hover: None,
       scrollbar_drag: None,
       dialog_selection: None,
@@ -389,11 +397,13 @@ pub enum TurnState {
   Running { key: String, handle: TurnHandle },
 }
 
-/// 对话区滚动条滑块拖拽状态。
+/// 滚动条滑块拖拽状态（对话区或通用浮层）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ScrollbarDrag {
   /// 鼠标按下时指针相对滑块顶部的行偏移。
   pub grab_offset: usize,
+  /// 是否拖拽通用浮层滚动条（否则为对话区）。
+  pub on_overlay: bool,
 }
 
 /// 指针悬停在滚动条上的位置（用于滑块与轨道高亮）。

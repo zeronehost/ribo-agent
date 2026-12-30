@@ -107,29 +107,42 @@ pub fn handle_key_sync(
       None
     }
     Action::ScrollUp => {
-      event_reducer::scroll_by(state, -1);
+      scroll_active(state, -1, false);
       None
     }
     Action::ScrollDown => {
-      event_reducer::scroll_by(state, 1);
+      scroll_active(state, 1, false);
       None
     }
     Action::PageUp => {
-      event_reducer::scroll_page(state, -1);
+      scroll_active(state, -1, true);
       None
     }
     Action::PageDown => {
-      event_reducer::scroll_page(state, 1);
+      scroll_active(state, 1, true);
       None
     }
     Action::Cancel => {
       if state.help_open || state.overlay_text.is_some() {
         state.help_open = false;
         state.overlay_text = None;
+        state.overlay_scroll = 0;
       } else {
         input_view::clear_editor(state);
       }
       None
     }
+  }
+}
+
+/// 滚动当前可见层：通用浮层（`/sessions` 等）优先，否则滚对话区。
+fn scroll_active(state: &mut AppState, direction: i32, page: bool) {
+  if state.overlay_text.is_some() {
+    let lines = if page { direction * 10 } else { direction };
+    crate::view::overlay::scroll_overlay(state, lines);
+  } else if page {
+    event_reducer::scroll_page(state, direction);
+  } else {
+    event_reducer::scroll_by(state, direction);
   }
 }

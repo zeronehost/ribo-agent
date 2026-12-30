@@ -416,6 +416,10 @@ pub(crate) mod live_subagent {
       crate::mouse::on_down(state, column, row);
       return None;
     }
+    if state.overlay_text.is_some() {
+      crate::mouse::on_down(state, column, row);
+      return None;
+    }
     if let Some(geo) = crate::mouse::scrollbar_geometry(state) {
       let track = geo.track;
       if column == track.x
@@ -625,6 +629,7 @@ impl App {
       // 记录对话区与输入区真实区域供鼠标命中检测共用（避免布局公式漂移）
       state.dialog_area = layout.dialog_area(frame.area(), state);
       state.input_area = layout.input_area(frame.area(), state);
+      state.overlay_area = frame.area();
       layout.render(frame, state);
     })?;
     self.draws += 1;
@@ -781,6 +786,12 @@ impl App {
     let width = crate::view::RootLayout::dialog_width(terminal_width);
     self.state.dialog_width = width;
     self.state.dialog_height = terminal_height;
+    self.state.overlay_area = ratatui_kit::ratatui::layout::Rect::new(
+      0,
+      0,
+      terminal_width,
+      terminal_height,
+    );
     render_helpers::refresh_line_cache(&mut self.state, width);
   }
 
@@ -2098,6 +2109,134 @@ mod tests {
     app.on_mouse_scroll(1);
     assert_eq!(app.state.overlay_scroll, 1);
     assert_eq!(app.state.scroll.offset, dialog_offset);
+  }
+
+  #[tokio::test]
+  async fn sessions_overlay_scrolls_and_draws_scrollbar() {
+    let (mut app, _dir) = test_app();
+    app.state.chat.push(Body::User("行".repeat(600)));
+    let dialog_offset = app.state.scroll.offset;
+    let text = (0..60)
+      .map(|i| format!("  session-{i:03}"))
+      .collect::<Vec<_>>()
+      .join("\n")
+      + "\n用法：/sessions <名称> 切换或新建";
+    app.set_overlay(text.clone());
+    app.state.overlay_area = Rect::new(0, 0, 80, 12);
+    let max =
+      crate::view::overlay::text_layout(&text, app.state.overlay_area, 0)
+        .max_scroll;
+    assert!(max > 0);
+
+    // 键盘只滚浮层，不带动背后对话区
+    app
+      .on_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE))
+      .await;
+    assert_eq!(app.state.overlay_scroll, 1);
+    assert_eq!(app.state.scroll.offset, dialog_offset);
+    app
+      .on_key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE))
+      .await;
+    assert_eq!(app.state.overlay_scroll, 11);
+    app
+      .on_key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE))
+      .await;
+    assert_eq!(app.state.overlay_scroll, 1);
+
+    // 滚轮滚浮层并 clamp 到首尾
+    app.on_mouse_scroll(1000);
+    assert_eq!(usize::from(app.state.overlay_scroll), max);
+    app.on_mouse_scroll(-1000);
+    assert_eq!(app.state.overlay_scroll, 0);
+
+    let mut terminal =
+      ratatui_kit::ratatui::Terminal::new(TestBackend::new(80, 12))
+        .expect("backend");
+    let buffer_text =
+      |terminal: &ratatui_kit::ratatui::Terminal<TestBackend>| -> String {
+        terminal
+          .backend()
+          .buffer()
+          .content()
+          .iter()
+          .map(|c| c.symbol())
+          .collect()
+      };
+    app.draw(&mut terminal).expect("draw");
+    let initial = buffer_text(&terminal);
+    assert!(initial.contains('█'), "应显示浮层滚动条滑块");
+    assert!(initial.contains("session-000"));
+    assert!(!initial.contains("session-059"));
+
+    app.state.overlay_scroll = max as u16;
+    app.draw(&mut terminal).expect("draw bottom");
+    let bottom = buffer_text(&terminal);
+    assert!(bottom.contains("session-059"), "滚到底应可见尾部会话");
+    assert!(bottom.contains("/sessions"), "滚到底应可见用法提示");
+
+    // Esc 收起浮层并复位滚动偏移
+    app
+      .on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
+      .await;
+    assert!(app.state.overlay_text.is_none());
+    assert_eq!(app.state.overlay_scroll, 0);
+  }
+
+  #[tokio::test]
+  async fn sessions_command_with_many_sessions_shows_scrollable_overlay() {
+    let (mut app, dir) = test_app();
+    let sessions = dir.path().join(".ribo/sessions");
+    for i in 0..30 {
+      let key = format!("sess-{i:03}");
+      let path = ra_harness::JsonlSessionStore::new(&sessions)
+        .session_file_path(&key)
+        .expect("session path");
+      std::fs::create_dir_all(path.parent().expect("session dir"))
+        .expect("mkdir sessions");
+      std::fs::write(
+        &path,
+        format!(
+          "{{\"v\":1,\"type\":\"meta\",\"key\":\"{key}\",\"created_at\":0}}\n"
+        ),
+      )
+      .expect("write jsonl");
+    }
+    input_view::set_editor_text(&app.state, "/sessions");
+    app
+      .on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+      .await;
+    let text = app.state.overlay_text.clone().expect("sessions overlay");
+    assert!(text.contains("sess-000"));
+    assert!(text.contains("sess-029"));
+    app.state.overlay_area = Rect::new(0, 0, 80, 12);
+    let geo = crate::view::overlay::overlay_scrollbar_geometry(&app.state)
+      .expect("多会话应显示滚动条");
+    assert!(geo.content_length > geo.viewport_length);
+    app.on_mouse_scroll(1000);
+    assert!(usize::from(app.state.overlay_scroll) > 0);
+  }
+
+  #[test]
+  fn overlay_scrollbar_drag_seeks_sessions_overlay() {
+    let (mut app, _dir) = test_app();
+    let text = (0..60)
+      .map(|i| format!("  session-{i:03}"))
+      .collect::<Vec<_>>()
+      .join("\n");
+    app.set_overlay(text);
+    app.state.overlay_area = Rect::new(0, 0, 80, 12);
+    let geo = crate::view::overlay::overlay_scrollbar_geometry(&app.state)
+      .expect("scrollable");
+    let last_row = geo.track.y + geo.track.height - 1;
+    app.on_mouse_down(geo.track.x, last_row);
+    assert!(app.state.scrollbar_drag.is_some_and(|d| d.on_overlay));
+    assert_eq!(
+      usize::from(app.state.overlay_scroll),
+      geo.content_length - 1,
+      "拖到轨道底部应到达末行"
+    );
+    app.on_mouse_up();
+    assert!(app.state.scrollbar_drag.is_none());
   }
 
   #[test]

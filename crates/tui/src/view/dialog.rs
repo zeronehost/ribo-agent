@@ -396,31 +396,39 @@ impl DialogView {
     frame.render_widget(Paragraph::new(lines), columns[0]);
     frame.render_widget(block, area);
 
-    // 3) 滚动条：几何与鼠标命中共用 scrollbar_geometry；
-    //    悬停滑块 / 轨道时分别提亮，滚到底时滑块正好贴底
+    // 3) 滚动条：几何与鼠标命中共用 scrollbar_geometry
     if draw_scrollbar && let Some(geo) = scrollbar_geometry(area, total, offset)
     {
-      let mut sb_state =
-        ScrollbarState::new(geo.content_length).position(geo.position);
-      let (thumb_color, track_color) = match state.scrollbar_hover {
-        Some(ScrollbarHover::Thumb) => (Color::White, Color::Gray),
-        Some(ScrollbarHover::Track) => (Color::Gray, Color::Gray),
-        None => (Color::Gray, Color::DarkGray),
-      };
-      let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
-        .begin_symbol(None)
-        .end_symbol(None)
-        .thumb_symbol("█")
-        .track_symbol(Some("│"))
-        .thumb_style(
-          Style::default()
-            .fg(thumb_color)
-            .add_modifier(Modifier::BOLD),
-        )
-        .track_style(Style::default().fg(track_color));
-      frame.render_stateful_widget(scrollbar, geo.track, &mut sb_state);
+      render_scrollbar(frame, &geo, state.scrollbar_hover);
     }
   }
+}
+
+/// 绘制垂直滚动条：对话区与浮层共用同一轨道/滑块样式与悬停高亮。
+pub fn render_scrollbar(
+  frame: &mut Frame,
+  geo: &ScrollbarGeometry,
+  hover: Option<ScrollbarHover>,
+) {
+  let mut sb_state =
+    ScrollbarState::new(geo.content_length).position(geo.position);
+  let (thumb_color, track_color) = match hover {
+    Some(ScrollbarHover::Thumb) => (Color::White, Color::Gray),
+    Some(ScrollbarHover::Track) => (Color::Gray, Color::Gray),
+    None => (Color::Gray, Color::DarkGray),
+  };
+  let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+    .begin_symbol(None)
+    .end_symbol(None)
+    .thumb_symbol("█")
+    .track_symbol(Some("│"))
+    .thumb_style(
+      Style::default()
+        .fg(thumb_color)
+        .add_modifier(Modifier::BOLD),
+    )
+    .track_style(Style::default().fg(track_color));
+  frame.render_stateful_widget(scrollbar, geo.track, &mut sb_state);
 }
 
 impl View for DialogView {

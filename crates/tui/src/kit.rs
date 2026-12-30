@@ -491,6 +491,7 @@ impl Component for RootView {
       let input_area = self.layout.input_area(area, &guard);
       guard.dialog_area = dialog_area;
       guard.input_area = input_area;
+      guard.overlay_area = area;
     }
     let guard = self.state.read();
     self.layout.render(drawer.frame, &guard);
