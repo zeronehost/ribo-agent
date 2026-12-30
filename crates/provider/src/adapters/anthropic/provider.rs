@@ -148,7 +148,6 @@ mod tests {
     )
   }
 
-  /// 场景：暴露 id 与 models，Provider trait 方法正确代理。
   #[test]
   fn exposes_identity_and_models() {
     init();
@@ -163,7 +162,6 @@ mod tests {
     assert!(provider.models()[0].id.as_str().contains("opus"));
   }
 
-  /// 场景：缺失 api_key 时鉴权校验返回 AUTH_FAILED。
   #[test]
   fn rejects_missing_api_key() {
     init();
@@ -177,10 +175,6 @@ mod tests {
     assert_eq!(err.code(), crate::error::AUTH_FAILED);
   }
 
-  /// 场景：请求模型目录之外的模型。
-  ///
-  /// 预期：PreStream 阶段以 INVALID_REQUEST 拒绝，且不发出 HTTP 请求
-  /// （回归防护：历史实现缺少 supports 校验）。
   #[tokio::test]
   async fn rejects_unknown_model() {
     init();
@@ -207,9 +201,6 @@ mod tests {
     assert_eq!(err.code(), INVALID_REQUEST);
   }
 
-  /// 场景：温度超出合法区间 [0, 2]。
-  ///
-  /// 预期：PreStream 阶段以 INVALID_REQUEST 拒绝。
   #[tokio::test]
   async fn rejects_out_of_range_temperature() {
     init();

@@ -16,7 +16,7 @@ use crate::{
 /// OpenAI Responses API 适配器。
 ///
 /// 与 [`crate::adapters::openai::completion::OpenAiCompatibleAdapter`] 并列：
-/// 共用同一个 Bearer 鉴权与模型目录形态，但端点、请求体与事件线格式
+/// 共用个 Bearer 鉴权与模型目录形态，但端点、请求体与事件线格式
 /// 完全不同（见 `build_params` / `sse` 模块文档）。
 pub struct OpenAiResponsesAdapter {
   /// 适配器公共骨架：身份、模型目录、HTTP 客户端与鉴权密钥。
@@ -161,9 +161,6 @@ mod tests {
     .with_max_tokens(1024)
   }
 
-  /// 场景：本地一次性服务按 Responses 线格式返回文本流。
-  ///
-  /// 预期：解析出 TextStart/TextDelta，并以 Done 携带完整文本终结。
   #[tokio::test]
   async fn streams_text_from_responses_sse() {
     crate::test_support::init();
@@ -238,9 +235,6 @@ mod tests {
     }
   }
 
-  /// 场景：未配置密钥即发起调用。
-  ///
-  /// 预期：本地校验阶段以 AUTH_FAILED 拒绝，不发出网络请求。
   #[tokio::test]
   async fn rejects_missing_api_key() {
     crate::test_support::init();
@@ -268,9 +262,6 @@ mod tests {
     assert_eq!(err.code(), AUTH_FAILED);
   }
 
-  /// 场景：调用目录外的模型。
-  ///
-  /// 预期：本地校验阶段以 INVALID_REQUEST 拒绝。
   #[tokio::test]
   async fn rejects_unknown_model() {
     crate::test_support::init();

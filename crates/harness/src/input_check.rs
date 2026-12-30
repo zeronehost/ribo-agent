@@ -5,7 +5,7 @@
 //! - **脱敏**：两路并行，都只作用于工具结果的展示副本。结构化 JSON
 //!   展示值（`details` 字段）递归替换敏感键的值为 `<redacted>`，本体
 //!   是 [`ra_core::redact::redact_sensitive`]，键名判定与审计摘要共用
-//!   同一口径；`content` 文本块用窄值级正则替换高置信度凭据值为
+//!   同一规则；`content` 文本块用窄值级正则替换高置信度凭据值为
 //!   `[REDACTED]`（见 [`ra_core::redact::redact_text`]），超过单块扫描上限时跳过扫描。
 //!   用户消息正文不脱敏。
 //! - **注入检测**：第一版纯规则（最小短语集合），只做标记与日志，
@@ -13,7 +13,7 @@
 //!   system 段的 prompt caching 命中）。
 //!
 //! 助手消息是模型自己生成的，不做任何处理；工具调用参数对象不在
-//! 入参里（执行真值由 `ra-tools` 持有），不会被本模块修改。
+//! 入参里（实际值由 `ra-tools` 持有），不会被本模块修改。
 
 use ra_core::{
   message::{Content, Message, UserContent},
@@ -123,7 +123,7 @@ fn match_injection_rules(text: &str) -> Vec<&'static str> {
 /// 只处理两类：user（注入检测，扫文本不改正文）与 tool_result
 /// （注入检测加脱敏 `details` 键名与 `content` 文本块）；助手消息原样
 /// 返回空结果。脱敏只改传入的展示副本（`Session::snapshot()` 的克隆），
-/// 工具参数执行真值与会话转录都不在入参里，不会被修改。
+/// 工具参数实际值与会话转录都不在入参里，不会被修改。
 pub(crate) fn check_message(
   message: &mut Message,
   guard: &InputGuardConfig,
@@ -231,8 +231,6 @@ mod tests {
     })
   }
 
-  // 场景：注入样本命中——指令覆盖 / 伪装系统角色 / 密钥外传三类。
-  // 预期：injection_flagged = true、matched_rules 非空且正文未被修改。
   #[test]
   fn injection_samples_flagged_and_text_untouched() {
     let samples = [
@@ -262,8 +260,6 @@ mod tests {
     }
   }
 
-  // 场景：普通输入不命中注入。
-  // 预期：全空结果。
   #[test]
   fn normal_user_text_is_clean() {
     let mut message = user_text("帮我把 /tmp/a.txt 复制到 /tmp/b.txt");
@@ -271,8 +267,6 @@ mod tests {
     assert_eq!(result, InputCheckResult::default());
   }
 
-  // 场景：工具结果 details 含敏感字段 → 脱敏命中。
-  // 预期：redacted = true；结构保留，敏感值替换，非敏感值原样。
   #[test]
   fn tool_result_details_redacted() {
     let mut message = tool_result(json!({
@@ -291,7 +285,6 @@ mod tests {
     assert_eq!(details["content"]["retries"], 3);
   }
 
-  // 场景：details 无敏感键 → 不算脱敏命中。
   #[test]
   fn tool_result_without_sensitive_keys_is_clean() {
     let mut message = tool_result(json!({ "path": "/tmp/x", "ok": true }));
@@ -299,8 +292,6 @@ mod tests {
     assert!(!result.redacted);
   }
 
-  // 场景：组合命中——同一条消息既脱敏又命中注入（结构体而非枚举的
-  // 直接原因）：工具结果文本命中注入短语 + details 敏感键脱敏。
   #[test]
   fn combined_hit_sets_both_flags() {
     let mut message = Message::ToolResult(ToolResultMessage {
@@ -352,9 +343,6 @@ mod tests {
     }
   }
 
-  // 场景：工具结果正文含三类高置信度凭据值，且无注入短语。
-  // 预期：R1/R2/R3 只替换值不替换键，redacted = true；
-  // injection_flagged 与 matched_rules 不受脱敏影响。
   #[test]
   fn tool_result_content_credentials_redacted() {
     let raw = concat!(
@@ -377,9 +365,6 @@ mod tests {
     );
   }
 
-  // 场景：正文命中凭据脱敏，details 存在但不含敏感键。
-  // 预期：redacted = true——正文命中即成立，details 未命中不得覆盖
-  // 该结果（脱敏命中按路径累加，不相互覆盖）；details 原样保留。
   #[test]
   fn content_hit_survives_untouched_details() {
     let mut message = Message::ToolResult(ToolResultMessage {
@@ -409,8 +394,6 @@ mod tests {
     assert_eq!(details["retries"], 3);
   }
 
-  // 场景：超长文本块跳过扫描（性能边界，不写成全量覆盖）。
-  // 预期：正文原样保留、redacted = false；warn 只记长度不记正文。
   #[test]
   fn oversized_tool_text_block_skips_redaction() {
     let text =
@@ -421,7 +404,6 @@ mod tests {
     assert_eq!(first_text(&message), text);
   }
 
-  // 场景：redaction = false 时正文与 details 都回到旧行为。
   #[test]
   fn tool_result_content_redaction_off_keeps_raw_text() {
     let raw = "api_key=secret1234";
@@ -437,7 +419,6 @@ mod tests {
     assert_eq!(first_text(&message), raw);
   }
 
-  // 场景：助手消息不做任何处理。
   #[test]
   fn assistant_message_is_untouched() {
     let mut message = Message::Assistant(AssistantMessage::empty("p", "m", 0));

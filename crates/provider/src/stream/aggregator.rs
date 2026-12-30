@@ -515,14 +515,12 @@ mod tests {
 
   // 新增单测
 
-  /// 场景：StreamAggregator::new() 后 had_done_sentinel 默认 false。
   #[test]
   fn aggregator_default_no_done_sentinel() {
     let agg = test_aggregator();
     assert!(!agg.had_done_sentinel, "新建聚合器不应有 done 哨兵");
   }
 
-  /// 场景：mark_done_sentinel() 置 true 后 finalize 走正常收尾路径。
   #[tokio::test]
   async fn mark_done_sentinel_stops_truncation() {
     let (producer, mut stream) = ProviderEventStreamProducer::build();
@@ -549,7 +547,6 @@ mod tests {
     assert!(matches!(events.last(), Some(ProviderEvent::Done { .. })));
   }
 
-  /// 场景：finalize 截断分支——had_done_sentinel=false 时以 Error + STREAM_INTERRUPTED 终结。
   #[tokio::test]
   async fn truncation_finalize_returns_error() {
     let (producer, mut stream) = ProviderEventStreamProducer::build();
@@ -575,7 +572,6 @@ mod tests {
     }
   }
 
-  /// 场景：截断路径触发 terminal_error，output.content 中已聚合的部分仍保留。
   #[tokio::test]
   async fn truncation_preserves_aggregated_content() {
     let (producer, mut stream) = ProviderEventStreamProducer::build();
@@ -606,10 +602,6 @@ mod tests {
 
   // 新增单测
 
-  /// 场景：finalize 必须把重建后的 ToolCall 完整 arguments 写回 output.content。
-  ///
-  /// 修复前 output.content[content_index].arguments 是占位 json!({})，
-  /// ToolCallEnd 事件是对的但 done 消息是错的；修复后两者一致。
   #[tokio::test]
   async fn finalize_backfills_tool_call_arguments_into_output_content() {
     let (producer, mut stream) = ProviderEventStreamProducer::build();
@@ -647,11 +639,6 @@ mod tests {
     }
   }
 
-  /// 场景：工具参数 JSON 在字符串中途被输出上限截断，但服务端仍返回
-  /// finish_reason=tool_calls 与 [DONE]。
-  ///
-  /// 预期：块纪律不破（ToolCallEnd 与 Done 均存在，arguments 兜底 {}），
-  /// 但最终停止原因为 Length，使上层按截断处理而非执行空参数工具。
   #[tokio::test]
   async fn finalize_marks_length_when_tool_arguments_json_truncated() {
     let (producer, mut stream) = ProviderEventStreamProducer::build();

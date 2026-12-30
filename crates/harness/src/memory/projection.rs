@@ -65,7 +65,7 @@ pub async fn project_run(
           .push((record.line, *ts, message.as_ref().clone()));
       }
       ProjectionBody::Partial { ts, messages } => {
-        // 回放口径：同一个 run 只取最后一条 partial 快照。
+        // 回放规则：同一个 run 只取最后一条 partial 快照。
         entry.partial = Some((record.line, *ts, messages.clone()));
       }
       ProjectionBody::RunEnd { .. } => {

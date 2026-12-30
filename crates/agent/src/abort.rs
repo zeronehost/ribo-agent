@@ -61,8 +61,6 @@ mod tests {
 
   use super::*;
 
-  // 场景：AbortHandle::new 与 Default 的初始状态及独立性。
-  // 预期：两者均未触发；触发其一不影响另一实例（各自持有独立令牌）。
   #[test]
   fn new_and_default_start_unaborted() {
     let handle = AbortHandle::new();
@@ -76,8 +74,6 @@ mod tests {
     assert!(!default.is_aborted(), "实例之间不应共享取消状态");
   }
 
-  // 场景：父句柄触发后子句柄级联取消（树形语义）。
-  // 预期：子句柄与孙句柄全部同步进入已触发状态。
   #[test]
   fn parent_abort_cascades_to_descendants() {
     let parent = AbortHandle::new();
@@ -92,8 +88,6 @@ mod tests {
     assert!(grandchild.is_aborted(), "孙句柄应级联触发");
   }
 
-  // 场景：cancelled() 异步等待触发，含「先 abort 再等待」的立即返回分支。
-  // 预期：等待任务在 abort 后完成；已触发句柄的 cancelled() 不挂起。
   #[tokio::test]
   async fn cancelled_await_resolves_on_abort() {
     let handle = AbortHandle::new();
@@ -112,8 +106,6 @@ mod tests {
       .expect("已触发句柄的 cancelled 应立即返回");
   }
 
-  // 场景：token() 返回内部令牌引用，与句柄共享取消状态。
-  // 预期：句柄 abort 后经 token() 克隆出的令牌同步触发（LoopConfig 联动）。
   #[test]
   fn token_reference_shares_cancellation() {
     let handle = AbortHandle::new();

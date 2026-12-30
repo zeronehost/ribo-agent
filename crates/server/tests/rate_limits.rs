@@ -131,8 +131,6 @@ async fn assert_limited_code(response: reqwest::Response, expected: &str) {
   );
 }
 
-// 场景：rate_limit_per_minute = 2，连续请求超出窗口配额。
-// 预期：前两笔 200，第三笔 429 + server.rate_limited + Retry-After 头。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rate_limit_returns_429_when_exceeded() {
   let addr = spawn_server(
@@ -172,8 +170,6 @@ async fn rate_limit_returns_429_when_exceeded() {
   assert_limited_code(response, "server.rate_limited").await;
 }
 
-// 场景：鉴权失败的请求同样计入配额（限流在鉴权之前）。
-// 预期：无效 token 的请求消耗配额，合法请求随后被 429 拒绝。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rate_limit_counts_unauthenticated_requests() {
   let addr = spawn_server(
@@ -206,8 +202,6 @@ async fn rate_limit_counts_unauthenticated_requests() {
   assert_limited_code(response, "server.rate_limited").await;
 }
 
-// 场景：max_sse_connections = 1，先建一条会话级订阅占住名额。
-// 预期：第二条 SSE 连接 429 + server.sse_limit。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sse_limit_rejects_when_saturated() {
   let addr = spawn_server(

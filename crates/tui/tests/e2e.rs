@@ -196,9 +196,6 @@ fn plain(output: &[u8]) -> String {
   out
 }
 
-// 场景：启动 → 输入英文消息 → Ctrl-C 退出。
-// 预期：退出码 0（优雅退出）；输出含备用屏进入/退出序列（终端已恢复）
-// 与对话区标题（界面已渲染）。
 #[test]
 fn pty_exit_restores_terminal() {
   let dir = tempfile::tempdir().expect("temp dir");
@@ -241,8 +238,6 @@ fn pty_exit_restores_terminal() {
   );
 }
 
-// 场景：中文 / Emoji 输入经 PTY 全链路。
-// 预期：退出码 0；用户气泡渲染出原始中文（MessageStart 进入转录）。
 #[test]
 fn pty_cjk_and_emoji_input() {
   let dir = tempfile::tempdir().expect("temp dir");
@@ -267,7 +262,6 @@ fn pty_cjk_and_emoji_input() {
   );
 }
 
-// 场景：连续输入多行消息使对话溢出 → 验证框架滚动条（滑块 / 轨道）可见。
 #[test]
 fn pty_dialog_scrollbar_is_rendered() {
   let dir = tempfile::tempdir().expect("temp dir");

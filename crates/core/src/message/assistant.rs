@@ -226,9 +226,6 @@ pub struct DeferredHandle {
 mod tests {
   use super::*;
 
-  /// 场景：`StopReason::as_str` 与 serde 的蛇形表示保持一致。
-  ///
-  /// 预期：每个变体的字符串与序列化结果相同。
   #[test]
   fn stop_reason_as_str_matches_serde() {
     let cases = [

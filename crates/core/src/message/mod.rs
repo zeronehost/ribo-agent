@@ -129,7 +129,7 @@ impl Message {
   }
 }
 
-/// 判定字符是否属于 CJK 统一表意文字（加权口径：1.0 token/char）。
+/// 判定字符是否属于 CJK 统一表意文字（加权规则：1.0 token/char）。
 ///
 /// 覆盖基本区、扩展 A/B-F 与兼容表意文字；不含日文假名与韩文音节
 /// （二者归入"其他 Unicode"档，按 0.5 计）。
@@ -156,7 +156,7 @@ fn char_token_weight(c: char) -> usize {
   }
 }
 
-/// 按加权字符口径估算任意文本的 token 数（压缩 overhead 复用此口径）。
+/// 按加权字符规则估算任意文本的 token 数（压缩 overhead 复用此规则）。
 ///
 /// 权重：ASCII 0.25、CJK 表意文字 1.0、其他 Unicode（含 Emoji）0.5
 /// token/char。内部以放大 4 倍的定点整数累加后统一整除，避免逐字符舍入。
@@ -176,10 +176,10 @@ pub fn estimate_tokens_from_chars(text: &str) -> usize {
   text.chars().map(char_token_weight).sum::<usize>() / 4
 }
 
-/// 按加权字符口径估算 system prompt 的 token 占用（唯一真值）。
+/// 按加权字符规则估算 system prompt 的 token 占用。
 ///
 /// 图片等非文本内容保守计 0；上下文装配与每次请求前的当前使用量估算
-/// 共用此函数，避免两套口径漂移。
+/// 共用此函数，避免两套规则漂移。
 ///
 /// # Examples
 ///
@@ -202,22 +202,22 @@ pub fn estimate_prompt_tokens(system_prompt: &[Content]) -> usize {
     .sum()
 }
 
-/// 按加权字符口径估算消息序列的 token 占用（唯一真值）。
+/// 按加权字符规则估算消息序列的 token 占用。
 ///
-/// 口径：各文本块加权字符数之和 / 4 + 每条消息 4 token 附加；
+/// 规则：各文本块加权字符数之和 / 4 + 每条消息 4 token 附加；
 /// 内联图片不计（base64 会严重高估），但**工具调用参数计入**——
 /// `ToolCall.arguments` 是明文 JSON，会完整发给模型，忽略它会系统性
 /// 低估（长会话里 toolCall 参数可达数千 token，使压缩永不触发、
 /// 真实请求越限）。压缩触发、agent_loop 降级窗口、TUI ctx 占比
 /// 三处共用此函数。
-/// ASCII 场景下与旧口径 `chars/4` 完全等价（定点累加后统一整除）。
+/// ASCII 场景下与旧规则 `chars/4` 完全等价（定点累加后统一整除）。
 pub fn estimate_context_tokens(messages: &[Message]) -> usize {
   fn content_weight(content: &Content) -> usize {
     match content {
       Content::Text(t) => t.content.chars().map(char_token_weight).sum(),
       Content::Thinking(t) => t.content.chars().map(char_token_weight).sum(),
       // 工具调用参数为明文 JSON（会随请求发给模型），按加权字符计入；
-      // 与 fingerprint_message 同口径取 arguments.to_string()；
+      // 与 fingerprint_message 同规则取 arguments.to_string()；
       // 工具名/id 元数据较短，一并计入更保守。
       Content::ToolCall(call) => {
         call.name.chars().map(char_token_weight).sum::<usize>()
@@ -258,8 +258,6 @@ pub fn estimate_context_tokens(messages: &[Message]) -> usize {
 mod tests {
   use super::*;
 
-  // 场景：反序列化时 role 为 toolResult。
-  // 预期：解析出的消息与完整期望对象相等（逐字段校验分支闭合）。
   #[test]
   fn deserialize_tool_result_message_test() {
     let json = serde_json::json!({
@@ -286,8 +284,6 @@ mod tests {
     assert_eq!(message, expected);
   }
 
-  // 场景：content 为空的 ToolResultMessage 先序列化再反序列化。
-  // 预期：空列表序列化时被省略，缺省字段反序列化时按空列表补回，往返保持相等。
   #[test]
   fn tool_result_empty_content_roundtrip_test() {
     let original = Message::ToolResult(ToolResultMessage {
@@ -311,8 +307,6 @@ mod tests {
     assert_eq!(restored, original);
   }
 
-  // 场景：role 取值不在三种合法角色之内。
-  // 预期：反序列化直接报错，而不是静默丢弃或错误归并。
   #[test]
   fn deserialize_unknown_role_test() {
     let json = serde_json::json!({
@@ -323,8 +317,6 @@ mod tests {
     assert!(serde_json::from_value::<Message>(json).is_err());
   }
 
-  // 场景：输入对象缺少 role 字段。
-  // 预期：以 missing_field 错误失败。
   #[test]
   fn deserialize_missing_role_test() {
     let json = serde_json::json!({
@@ -334,8 +326,6 @@ mod tests {
     assert!(serde_json::from_value::<Message>(json).is_err());
   }
 
-  // 场景：User role 消息先序列化再反序列化。
-  // 预期：JSON 中 role 字段按 camelCase 输出为 "user"，往返后消息完全相等。
   #[test]
   fn user_role_roundtrip_test() {
     let original = Message::User(UserMessage {
@@ -353,8 +343,6 @@ mod tests {
     assert_eq!(restored, original);
   }
 
-  // 场景：Assistant role 消息先序列化再反序列化。
-  // 预期：JSON 中 role 字段按 camelCase 输出为 "assistant"，往返后消息完全相等。
   #[test]
   fn assistant_role_roundtrip_test() {
     let original = Message::Assistant(AssistantMessage::empty(
@@ -372,8 +360,6 @@ mod tests {
     assert_eq!(restored, original);
   }
 
-  // 场景：三种具体消息类型通过 From 转换为 Message。
-  // 预期：分别落到 User / Assistant / ToolResult 分支，便于 map(Message::from)。
   #[test]
   fn from_impls_map_to_expected_variants_test() {
     let user = UserMessage {
@@ -403,8 +389,6 @@ mod tests {
     assert_eq!(Message::from(tool.clone()), Message::ToolResult(tool));
   }
 
-  // 场景：三类消息缺省 visibility=None，对模型可见。
-  // 预期：visible_to_model 全为 true，序列化不出现 visibility 字段（旧 wire 不变）。
   #[test]
   fn visibility_defaults_to_model_visible_and_omitted() {
     let messages = vec![
@@ -433,8 +417,6 @@ mod tests {
     }
   }
 
-  // 场景：标记 UiOnly 的消息对模型不可见，往返序列化保留标记。
-  // 预期：visible_to_model 为 false，JSON 中为 camelCase 的 "uiOnly"。
   #[test]
   fn visibility_ui_only_roundtrip_hides_from_model() {
     let original = Message::User(UserMessage {
@@ -451,8 +433,6 @@ mod tests {
     assert_eq!(restored, original);
   }
 
-  // 场景：旧会话记录（无 visibility 字段）反序列化。
-  // 预期：visibility 为 None，对模型可见，行为与加字段前一致。
   #[test]
   fn visibility_missing_field_deserializes_as_visible() {
     let json = serde_json::json!({
@@ -466,8 +446,6 @@ mod tests {
     assert!(message.visible_to_model());
   }
 
-  // 场景：加权口径——ASCII 0.25 / CJK 1.0 / 其他 0.5（定点 ×4 累加后整除）。
-  // 预期：中文不再按 /4 低估（"上下文压缩" 5 汉字 = 5 token，旧口径为 1）。
   #[test]
   fn estimate_tokens_from_chars_weights_categories() {
     assert_eq!(estimate_tokens_from_chars("abcdefgh"), 2); // 8 ASCII / 4
@@ -478,9 +456,6 @@ mod tests {
     assert_eq!(estimate_tokens_from_chars("中abcd"), 2);
   }
 
-  // 场景：estimate_context_tokens 在 ASCII 场景与旧口径 chars/4 等价，
-  // 且每条消息附加 4 token；ToolCall/Image 占位不计入字符。
-  // 预期：整段 8 ASCII 字符 → 8/4 + 4×1条 = 2 + 4 = 6。
   #[test]
   fn estimate_context_tokens_ascii_matches_legacy_and_adds_overhead() {
     let messages = vec![Message::User(UserMessage {
@@ -491,8 +466,6 @@ mod tests {
     assert_eq!(estimate_context_tokens(&messages), 6);
   }
 
-  // 场景：中文消息不再系统性低估（100 个汉字的边界样本）。
-  // 预期：100 个汉字 → 100 token，远大于旧口径的 25。
   #[test]
   fn estimate_context_tokens_cjk_not_underestimated() {
     let text = "中".repeat(100);
@@ -505,10 +478,6 @@ mod tests {
     assert_eq!(tokens, 100 + 4); // 100 CJK + 4×1条 消息开销
   }
 
-  // 场景：工具调用参数不再被忽略（回归——旧口径 ToolCall 计 0，
-  // 长会话里参数可达数千 token，使压缩永不触发、真实请求越限）。
-  // 预期：一条含 toolCall 的助手消息，其估算值明显高于同构空调用消息，
-  // 且随参数文本增长而增长。
   #[test]
   fn estimate_context_tokens_counts_tool_call_arguments() {
     fn with_arguments(value: serde_json::Value) -> Vec<Message> {
@@ -537,8 +506,6 @@ mod tests {
     assert!(short_tokens > 0);
   }
 
-  // 场景：工具调用参数按加权字符计入，CJK 参数不被低估。
-  // 预期：100 个汉字的参数文本至少贡献 100 token（不含元数据/消息开销）。
   #[test]
   fn estimate_context_tokens_tool_arguments_cjk_not_underestimated() {
     let mut assistant = AssistantMessage::empty("demo", "gpt", 0);
@@ -557,8 +524,6 @@ mod tests {
     );
   }
 
-  // 场景：system prompt 由多个文本块组成，另有空提示。
-  // 预期：逐块按 estimate_tokens_from_chars 累加；空提示为 0。
   #[test]
   fn estimate_prompt_tokens_sums_text_blocks() {
     assert_eq!(estimate_prompt_tokens(&[]), 0);

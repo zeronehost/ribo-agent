@@ -64,9 +64,6 @@ mod tests {
 
   use super::*;
 
-  /// 场景：以空技能索引构造插件并登记工具。
-  ///
-  /// 预期：`skill_read` 工具仍注册，空技能集语义不变。
   #[test]
   fn registers_skill_read_even_with_empty_index() {
     let ctx = NativePluginContext::new(None, Some(Arc::new(SkillIndex::new())));
@@ -83,9 +80,6 @@ mod tests {
     assert_eq!(tools[0].schema().name, "skill_read");
   }
 
-  /// 场景：构造上下文时未提供 `skill_index`。
-  ///
-  /// 预期：`BuiltinSkillsPlugin::new` 按文档约定 panic。
   #[test]
   #[should_panic(expected = "builtin.skills requires skill_index")]
   fn panics_when_skill_index_is_missing() {
@@ -93,9 +87,6 @@ mod tests {
     let _ = BuiltinSkillsPlugin::new(&ctx);
   }
 
-  /// 场景：从上下文取到的 `Arc<SkillIndex>` 与装配层共享所有权。
-  ///
-  /// 预期：插件持有的 Arc 与上下文来自同一实例。
   #[test]
   fn shares_skill_index_arc_with_context() {
     let index = Arc::new(SkillIndex::new());

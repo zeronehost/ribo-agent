@@ -70,8 +70,6 @@ impl PendingMessageQueue {
 mod tests {
   use super::*;
 
-  // 场景：All 模式一次排水取走全部排队消息。
-  // 预期：返回值为入队序的全量消息，队列排水后为空。
   #[test]
   fn drain_all_takes_everything_in_order() {
     let mut queue = PendingMessageQueue::new(QueueMode::All);
@@ -92,8 +90,6 @@ mod tests {
     assert!(queue.is_empty());
   }
 
-  // 场景：OneAtATime 模式一次只弹出最旧一条，其余留队。
-  // 预期：两次排水分别取到第 1、2 条；第三次排水返回空。
   #[test]
   fn drain_one_at_a_time_pops_oldest_first() {
     let mut queue = PendingMessageQueue::new(QueueMode::OneAtATime);
@@ -114,8 +110,6 @@ mod tests {
     assert!(queue.try_drain().is_empty());
   }
 
-  // 场景：空队列排水。
-  // 预期：返回空 Vec，循环据此判定「无注入」。
   #[test]
   fn drain_empty_queue_returns_empty_vec() {
     let mut queue = PendingMessageQueue::new(QueueMode::All);
@@ -123,8 +117,6 @@ mod tests {
     assert!(queue.try_drain().is_empty());
   }
 
-  // 场景：mode() 返回构造时指定的排水模式。
-  // 预期：All / OneAtATime 分别返回对应模式（读取不改状态）。
   #[test]
   fn mode_returns_configured_mode() {
     assert_eq!(
@@ -137,8 +129,6 @@ mod tests {
     );
   }
 
-  // 场景：Default 队列的初始形态。
-  // 预期：模式为 All 且队列为空（会话字段直接初始化的依据）。
   #[test]
   fn default_queue_is_all_mode_and_empty() {
     let queue = PendingMessageQueue::default();

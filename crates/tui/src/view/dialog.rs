@@ -1,7 +1,7 @@
 //! 对话区视图：气泡渲染（自折行）+ Markdown 栅栏高亮 + 粘底滚动 + 滚动条
 //!（渲染架构：按视口裁剪）。
 //!
-//! **渲染与滚动共用同一折行真值**：所有文本经 [`hard_wrap`] 折成视觉行
+//! **渲染与滚动共用折行实际值**：所有文本经 [`hard_wrap`] 折成视觉行
 //! 后交给 `Paragraph`（不再启用 WordWrapper），行数缓存 / 滚动偏移与
 //! 实际渲染严格一致；同时按视口裁剪——只折可见气泡，渲染成本与
 //! 会话总内容量解耦（内容再多也不卡、尾部始终可达）。
@@ -41,7 +41,7 @@ pub struct ScrollbarGeometry {
   pub thumb_length: usize,
 }
 
-/// 四舍五入整除（与 ratatui `Scrollbar::part_lengths` 同口径）。
+/// 四舍五入整除（与 ratatui `Scrollbar::part_lengths` 同规则）。
 const fn rounding_divide(numerator: usize, denominator: usize) -> usize {
   (numerator + denominator / 2) / denominator
 }
@@ -252,7 +252,7 @@ impl DialogView {
   /// 单气泡 → **已折行**的视觉行序列（Markdown 栅栏高亮 + 角色前缀着色）。
   ///
   /// 行数（+1 分隔空行）与 [`bubble_line_count`] 严格一致——两者共用
-  /// [`hard_wrap`] 与栅栏口径。
+  /// [`hard_wrap`] 与栅栏规则。
   fn bubble_lines(
     bubble: &crate::state::ChatBubble,
     width: u16,
@@ -263,7 +263,7 @@ impl DialogView {
       return Vec::new();
     }
     // Collapse 折叠面板（Thinking / ToolResult）与 bubble_line_count
-    // 共用同一份视觉行真值
+    // 共用份视觉行数
     if let Some(panel) = collapse_panel_for_bubble(bubble, expanded, session) {
       return panel.lines(width);
     }
@@ -332,7 +332,7 @@ fn push_text(
 }
 
 /// Markdown 渲染：代码栅栏体着黄色、语言标记着暗色，
-/// 全部经折行。与估算端 `markdown_row_count` 口径严格对应。
+/// 全部经折行。与估算端 `markdown_row_count` 规则严格对应。
 fn push_markdown(lines: &mut Vec<Line<'static>>, text: &str, w: usize) {
   let (rendered, _) = ensure_closed_fence(text);
   for (lang, body, is_code) in split_markdown_fences(&rendered) {
@@ -380,7 +380,7 @@ impl DialogView {
     draw_scrollbar: bool,
   ) {
     // 对话区最右侧 1 列给滚动条，文本宽 = area.width - Block 边框 2 - 滚动条 1
-    //（与 App::draw 的 RootLayout::dialog_width 口径一致）
+    //（与 App::draw 的 RootLayout::dialog_width 规则一致）
     let block = Block::bordered().title("对话");
     let inner = block.inner(area);
     let columns =
@@ -392,7 +392,7 @@ impl DialogView {
     // 1) 可见行裁剪与文本选区高亮（与复制路径共用 visible_lines）
     let (total, offset, lines) = visible_lines(state, width, visible);
 
-    // 2) 已折好、已裁剪：Paragraph 无 wrap 无 scroll，所见即行数真值
+    // 2) 已折好、已裁剪：Paragraph 无 wrap 无 scroll，所见即实际行数
     frame.render_widget(Paragraph::new(lines), columns[0]);
     frame.render_widget(block, area);
 

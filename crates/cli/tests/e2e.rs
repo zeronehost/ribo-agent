@@ -201,11 +201,6 @@ async fn settle() {
 
 // Silent 挂起回合 + /stop 取消渲染
 
-/// 场景：`MockStep::Silent` 挂起回合，`/stop` 取消后以 Aborted 收敛
-/// 并渲染，`/exit` 正常退出。
-///
-/// 预期：转录中助手消息 `stop_reason == Aborted`；渲染器收到终止
-/// 错误提示；REPL 正常返回。
 #[tokio::test(start_paused = true)]
 async fn silent_turn_then_stop_renders_aborted() {
   let (fx, _dir) = spawn_repl(vec![silent_step()]);
@@ -252,12 +247,6 @@ async fn silent_turn_then_stop_renders_aborted() {
 
 // 在途拒绝 + 结束后恢复
 
-/// 场景：回合进行中再次 Chat 与 `/sessions` 切换被拒绝（不留转录痕迹）；
-/// `/stop` 后两者恢复正常。
-///
-/// 预期：挂起回合的 Chat 拒绝 → 转录仅 2 条 user 输入；`/sessions x`
-/// 拒绝 → `x` 不出现在会话列表；停止后新回合成功（Complete 脚本）
-/// 且 `/sessions work` 生效（第三回合落在 work 键下）。
 #[tokio::test(start_paused = true)]
 async fn concurrent_chat_and_new_are_rejected_while_running() {
   let (fx, _dir) = spawn_repl(vec![
@@ -348,10 +337,6 @@ async fn concurrent_chat_and_new_are_rejected_while_running() {
 
 // /sessions 轮换 + 转录隔离
 
-/// 场景：`/sessions s2` 切换会话键后，两键转录互相隔离。
-///
-/// 预期：default 含第一回合（"hello" → reply-1）；s2 含第二回合
-/// （"world" → reply-2）；互不串写。
 #[tokio::test(start_paused = true)]
 async fn new_key_rotates_and_history_is_isolated() {
   let (fx, _dir) =
@@ -400,10 +385,6 @@ async fn new_key_rotates_and_history_is_isolated() {
 
 // 日志落文件而非 stdout
 
-/// 场景：WARN 日志写入 `<root>/logs/cli.log`（独立订阅器注入）。
-///
-/// 预期：文件存在且含 WARN 行；stdout 分流属结构性保证（writer
-/// 指向文件，不经过 `println!`）。
 #[tokio::test(start_paused = true)]
 async fn logs_go_to_file_not_stdout() {
   let dir = tempfile::tempdir().expect("temp dir");

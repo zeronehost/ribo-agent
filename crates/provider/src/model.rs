@@ -389,7 +389,6 @@ mod tests {
     .with_max_tokens(1024)
   }
 
-  /// 场景：`new` 只填充基础字段，其余字段取文档约定的默认值。
   #[test]
   fn new_applies_documented_defaults() {
     let model = Model::new(
@@ -413,7 +412,6 @@ mod tests {
     assert_eq!(model.compat, None);
   }
 
-  /// 场景：链式构造器逐项写入对应字段。
   #[test]
   fn builders_set_each_field() {
     let mut level_map = ThinkingLevelMap::new();
@@ -476,13 +474,11 @@ mod tests {
     assert_eq!(model.compat, Some(serde_json::json!({ "version": 2 })));
   }
 
-  /// 场景：合法配置通过校验。
   #[test]
   fn validate_accepts_valid_model() {
     assert_eq!(base_model().validate(), Ok(()));
   }
 
-  /// 场景：四类非法配置分别返回对应的错误文本。
   #[test]
   fn validate_rejects_invalid_models() {
     let empty_url = Model::new(
@@ -515,7 +511,6 @@ mod tests {
     assert!(exceed.validate().unwrap_err().contains("cannot exceed"));
   }
 
-  /// 场景：serde 往返完整保留模型字段。
   #[test]
   fn serde_roundtrip_preserves_fields() {
     let model = base_model()

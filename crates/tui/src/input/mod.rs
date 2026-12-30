@@ -59,8 +59,6 @@ mod tests {
   use super::*;
   use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent};
 
-  // 场景：滚轮映射为滚动增量，左键按下/拖动/松开用于滚动条拖拽与文本选区，
-  // 普通移动用于悬停高亮，其余按键的鼠标事件忽略。
   #[test]
   fn mouse_events_map_to_app_input() {
     let make = |kind| {

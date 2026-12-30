@@ -122,9 +122,6 @@ mod tests {
     .with_max_tokens(1024)
   }
 
-  /// 场景：插入提供方后可按 ID、模型 ID 与应用内全部模型查询。
-  ///
-  /// 预期：`contains` / `provider` / `model` / `find_model` 均能命中。
   #[test]
   fn indexes_provider_and_models() {
     let pid = provider_id("alpha");
@@ -148,9 +145,6 @@ mod tests {
     assert_eq!(catalog.providers(), vec![pid]);
   }
 
-  /// 场景：查询不存在的提供方或模型。
-  ///
-  /// 预期：`provider` / `model` / `find_model` 全部返回 `None`。
   #[test]
   fn returns_none_for_unknown_entities() {
     let catalog = CatalogIndex::default();
@@ -163,9 +157,6 @@ mod tests {
     assert!(catalog.find_model(&mid).is_none());
   }
 
-  /// 场景：目标模型只存在于第二个提供方。
-  ///
-  /// 预期：`find_model` 遍历首个提供方未命中后继续扫描并命中第二个。
   #[test]
   fn find_model_scans_all_providers() {
     let mut catalog = CatalogIndex::default();
@@ -186,9 +177,6 @@ mod tests {
     assert_eq!(found.id, ModelId::parse("beta-model").unwrap());
   }
 
-  /// 场景：两个提供方暴露同名模型。
-  ///
-  /// 预期：`find_model` 按注册顺序返回首个注册者，主候选选择稳定可预期。
   #[test]
   fn find_model_prefers_earlier_registration() {
     let mut catalog = CatalogIndex::default();
@@ -209,9 +197,6 @@ mod tests {
     assert_eq!(found.provider, provider_id("alpha"));
   }
 
-  /// 场景：测试桩的建流方法。
-  ///
-  /// 预期：返回 INVALID_REQUEST，便于覆盖测试桩自身的函数。
   #[tokio::test]
   async fn catalog_stub_stream_returns_error() {
     let stub = CatalogStub {

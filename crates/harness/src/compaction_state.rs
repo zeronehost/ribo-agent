@@ -280,8 +280,6 @@ mod tests {
     })
   }
 
-  // 场景：指纹对同一消息稳定、对不同消息不同（检查点定位基础）。
-  // 预期：同文本消息指纹相等，异文本不等，空指纹常量为 0。
   #[test]
   fn fingerprint_is_stable_and_discriminating() {
     assert_eq!(
@@ -309,12 +307,6 @@ mod tests {
     Message::Assistant(assistant)
   }
 
-  // 场景：序列化失败时的降级源（元数据指纹）必须稳定、区分不同消息、
-  // 且不含消息正文。
-  //
-  // 前提说明：serde_json 将 NaN / Infinity 写为 `null`，故 `Message` 的
-  // 派生序列化当前不会失败——fallback 分支是防御性保留（未来 Message
-  // 引入可能失败的自定义序列化时生效）。因此此处直接验证降级源本身。
   #[test]
   fn metadata_fingerprint_source_is_stable_and_discriminating() {
     let first = assistant_with_nan_cost("alpha");
@@ -335,7 +327,6 @@ mod tests {
     assert_ne!(fallback, fnv1a64(b""));
   }
 
-  // 场景：正常消息（可序列化）指纹路径不受降级逻辑影响 —— 回归护栏。
   #[test]
   fn fingerprint_of_serializable_message_unchanged() {
     let message = user("hello");
@@ -345,8 +336,6 @@ mod tests {
     assert_eq!(fingerprint_message(&message), expected);
   }
 
-  // 场景：检查点定位——同指纹多条时取最近，找不到返回 None。
-  // 预期：rposition 语义；缺失指纹触发全量回退。
   #[test]
   fn locate_checkpoint_prefers_latest_and_handles_missing() {
     let messages = vec![user("a"), user("b"), user("a")];
@@ -355,9 +344,6 @@ mod tests {
     assert_eq!(locate_checkpoint(&messages, 9_999), None);
   }
 
-  // 场景：from_cache 还原摘要 / JSON / 检查点到运行时状态，其余归零。
-  // 预期：last_summary / last_summary_json / checkpoint 还原，冷却 / 重建
-  // 计数 / overhead / age / tracked_files 全零。
   #[test]
   fn from_cache_resets_runtime_fields() {
     let cache = CompactionCache {
@@ -383,9 +369,6 @@ mod tests {
     assert!(state.tracked_files.is_empty());
   }
 
-  // 场景：to_cache 仅在有摘要时产出，且随缓存带出 summary_json。
-  // 预期：无摘要返回 None；有摘要时 model / ts / summary_json 原样带入，
-  // 不含运行时字段（tracked_files / seq 不落盘）。
   #[test]
   fn to_cache_emits_only_when_summary_present() {
     let mut state = CompactionState::default();
@@ -413,7 +396,6 @@ mod tests {
     );
   }
 
-  // 场景：快照只暴露 overhead。
   #[test]
   fn snapshot_exposes_only_overhead() {
     let state = CompactionState {

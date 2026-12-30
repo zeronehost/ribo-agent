@@ -157,7 +157,6 @@ pub type ModelRef = (ProviderId, ModelId);
 mod tests {
   use super::*;
 
-  /// 场景：合法 provider id 可通过多种访问方式读回原值。
   #[test]
   fn provider_id_roundtrips_through_accessors() {
     let id = ProviderId::parse("openai-1_x").expect("合法标识应通过");
@@ -167,7 +166,6 @@ mod tests {
     assert_eq!(id.as_ref(), "openai-1_x");
   }
 
-  /// 场景：空串与大写/空格/点等非法字符均被拒绝为 INVALID_REQUEST。
   #[test]
   fn provider_id_rejects_invalid_input() {
     for raw in ["", "OpenAI", "open ai", "open.ai"] {
@@ -176,7 +174,6 @@ mod tests {
     }
   }
 
-  /// 场景：模型名由提供方定义，允许点、斜杠、冒号等字符。
   #[test]
   fn model_id_accepts_provider_defined_charset() {
     let id = ModelId::parse("openai/gpt-4o:latest").expect("合法模型名应通过");
@@ -186,7 +183,6 @@ mod tests {
     assert_eq!(id.as_ref(), "openai/gpt-4o:latest");
   }
 
-  /// 场景：空串与纯空白模型名被拒绝。
   #[test]
   fn model_id_rejects_blank_input() {
     for raw in ["", "   ", "\t\n"] {
@@ -195,7 +191,6 @@ mod tests {
     }
   }
 
-  /// 场景：两个 newtype 的 serde 表示为原始字符串，可往返转换。
   #[test]
   fn ids_serialize_as_plain_strings() {
     let provider = ProviderId::parse("p1").expect("合法标识");
@@ -217,9 +212,6 @@ mod tests {
     assert_eq!(model.as_str(), "claude");
   }
 
-  /// 场景：反序列化时输入不是字符串。
-  ///
-  /// 预期：`String::deserialize` 返回错误并被 `?` 传播。
   #[test]
   fn ids_deserialize_reject_non_string() {
     assert!(serde_json::from_str::<ProviderId>("123").is_err());

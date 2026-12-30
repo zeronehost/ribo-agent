@@ -48,15 +48,7 @@ use crate::error::plugin_signature_invalid;
 /// 签名载荷的域分隔前缀：防止与其它协议的 Ed25519 签名互相重放。
 const DOMAIN_PREFIX: &[u8] = b"ribo-plugin-provenance-v1\0";
 
-/// `algo` 字段的唯一合法取值（JSON 信任清单格式约定）。
-///
-/// 验签实现固定为 Ed25519（ring）：写侧恒输出该值，读侧
-/// 仅校验 `algo` 出现时取值必须命中——缺省视为 `ed25519`（前向兼容），
-/// 其它取值在解析期拒绝，不进入验签路径。
-pub const KEY_ALGO_ED25519: &str = "ed25519";
-
 // hex 编解码（避免为 32/64 字节引入额外依赖）
-
 fn hex_encode(bytes: &[u8]) -> String {
   const DIGITS: &[u8; 16] = b"0123456789abcdef";
   let mut out = String::with_capacity(bytes.len() * 2);
@@ -391,7 +383,6 @@ mod tests {
     .into_bytes()
   }
 
-  /// 场景：签名正确 → 通过；开发策略下无签名亦通过。
   #[test]
   fn valid_signature_and_development_policy_pass() {
     let wasm = b"wasm-bytes";
@@ -410,7 +401,6 @@ mod tests {
     );
   }
 
-  /// 场景：wasm 被替换（签名仍指向旧摘要）→ 拒绝。
   #[test]
   fn tampered_wasm_is_rejected() {
     let manifest = manifest_json();
@@ -423,7 +413,6 @@ mod tests {
     assert!(err.message().contains("wasm digest mismatch"), "got: {err}");
   }
 
-  /// 场景：manifest 被替换（wasm 未变，签名仍指向旧 manifest）→ 拒绝。
   #[test]
   fn tampered_manifest_is_rejected() {
     let wasm = b"wasm-bytes";
@@ -438,7 +427,6 @@ mod tests {
     assert!(err.message().contains("ed25519"), "got: {err}");
   }
 
-  /// 场景：签名者不在白名单 / 白名单为空 → 拒绝。
   #[test]
   fn untrusted_signer_and_empty_keyring_are_rejected() {
     let wasm = b"wasm-bytes";
@@ -472,7 +460,6 @@ mod tests {
     );
   }
 
-  /// 场景：生产策略缺签名块 → 拒绝（`roots` 扫描项无清单即属此类）。
   #[test]
   fn production_requires_signature_block() {
     let manifest = manifest_json();
@@ -486,7 +473,6 @@ mod tests {
     );
   }
 
-  /// 场景：非法 hex / 错误长度 → 解析期拒绝。
   #[test]
   fn malformed_key_material_is_rejected() {
     assert!(

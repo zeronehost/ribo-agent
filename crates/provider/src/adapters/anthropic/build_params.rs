@@ -349,10 +349,6 @@ mod tests {
     assert_eq!(messages[0]["content"][0]["text"], "hello");
   }
 
-  /// 场景：thinking 预算注入（Anthropic extended thinking 专属字段）。
-  ///
-  /// 预期：取用户已配置的最高档作为 budget_tokens（medium 8192 胜过
-  /// minimal 1024）；`thinking_budgets` 为 None（默认）时不发 thinking 字段。
   #[test]
   fn build_thinking_budget_uses_highest_configured_tier() {
     init();
@@ -421,7 +417,6 @@ mod tests {
     assert_eq!(tc["type"], "any");
   }
 
-  /// 场景：显式声明响应 schema 时以软约束追加到 system；未声明时不写。
   #[test]
   fn build_appends_schema_soft_constraint_when_requested() {
     init();
@@ -487,11 +482,6 @@ mod tests {
     }
   }
 
-  /// 场景：compat.prompt_cache 开启（per-provider 缓存开关）。
-  ///
-  /// 预期：system 从字符串变为 content block 数组，`cache_control`
-  /// 落在 text block 内（消息顶层或字符串形态会被服务端静默忽略，
-  /// 所以断言必须走 JSON 路径，不能只看字段存在）。
   #[test]
   fn build_prompt_cache_marks_system_text_block() {
     init();
@@ -510,9 +500,6 @@ mod tests {
     assert!(body.get("cache_control").is_none());
   }
 
-  /// 场景：默认 compat（缓存关闭）。
-  ///
-  /// 预期：system 保持字符串形态，与未引入缓存特性前一致
   ///（零行为变化基线）。
   #[test]
   fn build_without_cache_keeps_string_system() {
@@ -526,9 +513,6 @@ mod tests {
     assert_eq!(body["system"], "plain system");
   }
 
-  /// 场景：缓存开关开启但没有 system prompt。
-  ///
-  /// 预期：不发 system 字段（空提示没有可缓存的段）。
   #[test]
   fn build_prompt_cache_without_system_omits_field() {
     init();
@@ -541,10 +525,6 @@ mod tests {
     assert!(body.get("system").is_none());
   }
 
-  /// 场景：请求级 `options.cache_control` 显式设置（compat 关闭）。
-  ///
-  /// 预期：请求级设置优先生效，system 进入 block 数组形态；
-  /// 请求级未设置时回退 compat 开关（见 prompt_cache 用例）。
   #[test]
   fn build_request_level_cache_control_takes_precedence() {
     init();

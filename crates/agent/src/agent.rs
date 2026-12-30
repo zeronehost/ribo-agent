@@ -14,7 +14,7 @@ use crate::{
   emit::{BroadcastEmitter, DualEmitter, SessionEventHub},
   error::session_not_found,
   events::AgentEvent,
-  session_meta::SessionKind,
+  session::SessionKind,
   traits::{Agent, AgentEmitter, SessionProvider, user_text_message},
   types::{CheckpointSink, LoopConfig, LoopDeps, RunAttribution},
   usage::{BudgetConfig, UsageSnapshot},
@@ -442,8 +442,6 @@ mod tests {
     (BaseAgent::new(deps, sessions.clone()), sessions)
   }
 
-  // 场景：prompt 正常完成。
-  // 预期：返回本次新增消息（用户输入 + 助手回复），会话运行状态复位。
   #[tokio::test]
   async fn prompt_returns_new_messages() {
     let (agent, sessions) = test_agent(
@@ -462,9 +460,6 @@ mod tests {
     assert!(!session.is_running());
   }
 
-  // 场景：subscribe 订阅生命周期事件。
-  // 预期：一次运行收到 agent_start..agent_end 全序列（过滤状态事件），
-  // 恰好一个终态事件。
   #[tokio::test]
   async fn subscribe_receives_lifecycle_events() {
     let (agent, _sessions) = test_agent(
@@ -507,8 +502,6 @@ mod tests {
     );
   }
 
-  // 场景：continue_run 会话不存在。
-  // 预期：返回 agent.session_not_found（Warning 级）。
   #[tokio::test]
   async fn continue_run_missing_session_is_not_found() {
     let (agent, _sessions) =
@@ -523,8 +516,6 @@ mod tests {
     assert_eq!(err.severity(), &Severity::Warning);
   }
 
-  // 场景：continue_run 空转录（会话已存在但无消息）。
-  // 预期：返回 agent.context_build_error，运行状态复位。
   #[tokio::test]
   async fn continue_run_empty_transcript_fails_context_build() {
     let (agent, sessions) =
@@ -540,8 +531,6 @@ mod tests {
     assert!(!session.is_running());
   }
 
-  // 场景：continue_run 转录尾条为助手消息（续跑前置不满足）。
-  // 预期：返回 agent.context_build_error，运行状态复位。
   #[tokio::test]
   async fn continue_run_ending_with_assistant_fails_context_build() {
     let (agent, sessions) =
@@ -558,8 +547,6 @@ mod tests {
     assert!(!session.is_running());
   }
 
-  // 场景：steer 会话不存在。
-  // 预期：返回 false（不排队）。
   #[tokio::test]
   async fn steer_missing_session_returns_false() {
     let (agent, _sessions) =
@@ -570,8 +557,6 @@ mod tests {
     assert!(!queued);
   }
 
-  // 场景：steer 会话存在但无活动运行。
-  // 预期：返回 false（空闲会话应走 follow-up 语义），队列保持为空。
   #[tokio::test]
   async fn steer_idle_session_returns_false() {
     let (agent, sessions) =
@@ -584,8 +569,6 @@ mod tests {
     assert!(!agent.has_queued_messages("s1").await);
   }
 
-  // 场景：stop 会话不存在或无活动运行。
-  // 预期：均返回 false，取消根不被触发。
   #[tokio::test]
   async fn stop_returns_false_without_active_run() {
     let (agent, sessions) =
@@ -598,8 +581,6 @@ mod tests {
     assert!(!session.cancel_is_aborted());
   }
 
-  // 场景：follow_up 会话不存在时创建并入队。
-  // 预期：has_queued_messages 观测到待处理消息。
   #[tokio::test]
   async fn follow_up_queues_message_and_creates_session() {
     let (agent, _sessions) =
@@ -610,8 +591,6 @@ mod tests {
     assert!(agent.has_queued_messages("s1").await);
   }
 
-  // 场景：continue_run 正常续跑（转录尾条非助手消息）。
-  // 预期：返回续跑产出的助手回复，运行状态复位。
   #[tokio::test]
   async fn continue_run_completes_from_existing_transcript() {
     let (agent, sessions) = test_agent(
@@ -635,8 +614,6 @@ mod tests {
     assert!(!agent.has_active_tasks("s1").await);
   }
 
-  // 场景：steer 向运行中会话插队。
-  // 预期：返回 true，消息进入 steering 队列（has_queued_messages 为真）。
   #[tokio::test]
   async fn steer_enqueues_for_running_session() {
     let (agent, sessions) =
@@ -651,8 +628,6 @@ mod tests {
     assert!(session.has_queued_messages());
   }
 
-  // 场景：Agent trait 的 stop / has_active_tasks 委托固有方法。
-  // 预期：经 trait 对象调用，无会话时 stop 返回 false、无活动任务。
   #[tokio::test]
   async fn agent_trait_stop_delegates_to_inherent_method() {
     let (agent, _sessions) =
@@ -663,9 +638,6 @@ mod tests {
     assert!(!trait_object.has_active_tasks("missing").await);
   }
 
-  // 场景：effective_deps 按会话 override 解析本回合模型。
-  // 预期：无 override 时 model 保持装配默认 mock-model；写入
-  // override 后 model 被替换为新值，gateway / tools 字段不变。
   #[test]
   fn effective_deps_resolves_session_model_override() {
     let (agent, _sessions) =
@@ -682,9 +654,6 @@ mod tests {
     assert_eq!(agent.effective_deps(&session).model.as_str(), "m2");
   }
 
-  // 场景：BaseAgent 级重入拒绝与 stop 取消（挂起工具 + 信号收敛）。
-  // 预期：工具挂起期间第二次 prompt 返回 agent.session_busy；stop 触发后
-  // 首次运行以 Ok（Aborted 收敛）返回，运行标志复位。
   #[tokio::test]
   async fn reentry_rejected_then_stop_aborts_first_run() {
     let (agent, _sessions) = test_agent(
@@ -734,10 +703,6 @@ mod tests {
     assert!(matches!(rx.try_recv(), Ok(AgentEvent::AgentStart)));
   }
 
-  // 场景：子会话强制关闭 planning / reflection / tool_notes，
-  // prompt_messages 与 continue_run 两条入口共用同一 LoopConfig 装配函数。
-  // 预期：子会话三个开关恒为 false，回合只产出最终答案（不被计划 /
-  // 反思文本覆盖）；用户会话仍保留装配层注入的三个开关。
   #[tokio::test]
   async fn subagent_disables_reasoning_flags_on_both_entries() {
     let sessions = Arc::new(SessionManager::new());
@@ -796,7 +761,7 @@ mod tests {
     assert_eq!(assistant_reply_text(&second), "second answer");
   }
 
-  /// 取最后一条有文本的助手消息正文（与 `extract_reply` 同口径）。
+  /// 取最后一条有文本的助手消息正文（与 `extract_reply` 同规则）。
   fn assistant_reply_text(messages: &[Message]) -> String {
     for message in messages.iter().rev() {
       if let Message::Assistant(assistant) = message {

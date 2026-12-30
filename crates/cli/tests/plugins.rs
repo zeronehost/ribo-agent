@@ -43,10 +43,6 @@ fn outcome_with(root: &Path, plugins: PluginsSchema) -> LoadOutcome {
   }
 }
 
-/// 场景：plugins 层缺省（`enabled = false`）时的装配契约。
-///
-/// 预期：装配成功、注册表为 `None`、无已加载插件——现有配置与
-/// TUI 测试零行为变化，且不触碰 wasmtime 初始化。
 #[test]
 fn plugins_disabled_by_default_touches_nothing() {
   let dir = tempfile::tempdir().expect("temp dir");
@@ -56,10 +52,6 @@ fn plugins_disabled_by_default_touches_nothing() {
   assert!(session.loaded_plugins.is_empty());
 }
 
-/// 场景：plugins 层 TOML 解析（entries 清单 + ACL + config）。
-///
-/// 预期：字段逐项落位；无 provider 仍为 mock 模式，但 plugins 层
-/// 照常解析（层间零交叉）。
 #[test]
 fn plugins_layer_parses_entries_and_acl_from_toml() {
   let dir = tempfile::tempdir().expect("temp dir");
@@ -104,9 +96,6 @@ greeting_prefix = "你好"
   );
 }
 
-/// 场景：`enabled = true` 但清单文件缺失 → 启动致命（禁止半装配）。
-///
-/// 预期：`assemble` 返回 `config.plugin_file_missing`。
 #[test]
 fn plugins_enabled_with_missing_file_is_fatal() {
   let dir = tempfile::tempdir().expect("temp dir");
@@ -132,8 +121,6 @@ fn plugins_enabled_with_missing_file_is_fatal() {
   assert_eq!(err.code(), "plugin_file_missing", "got: {}", err.code());
 }
 
-/// 场景：清单路径含 `..` 逃逸组件 → 启动致命（与 fs 沙箱纪律同源：
-/// 插件 wasm 恒位于 harness.root 之下）。
 #[test]
 fn plugins_reject_escaping_entry_path() {
   let dir = tempfile::tempdir().expect("temp dir");
@@ -200,12 +187,6 @@ fn sandbox_layout() -> (tempfile::TempDir, PathBuf, PathBuf) {
   (tmp, inside, outside)
 }
 
-/// 场景：扫描目录内的链接（符号链接 / 目录联接）指向 harness.root 之外
-/// → 启动致命。
-///
-/// 预期：`config.plugin_load_failed`——词法合法（相对路径、无 `..`）但
-/// 规范化后落在沙箱之外，属链接逃逸。扫描目录固定为 `.ribo/plugins`，
-/// 链接必须建在该固定路径上才会被扫描。
 #[test]
 fn plugins_reject_symlinked_escape_from_root_scan() {
   let (_tmp, inside, outside) = sandbox_layout();
@@ -229,10 +210,6 @@ fn plugins_reject_symlinked_escape_from_root_scan() {
   assert_eq!(err.code(), "plugin_load_failed", "got: {}", err.code());
 }
 
-/// 场景：显式清单项经链接指向沙箱外 → 启动致命。
-///
-/// 预期：`config.plugin_load_failed`——词法校验放行但规范化后越界，
-/// 与固定目录扫描走同一归属判定。
 #[test]
 fn plugins_reject_symlinked_escape_from_entries() {
   let (_tmp, inside, outside) = sandbox_layout();
@@ -261,11 +238,6 @@ fn plugins_reject_symlinked_escape_from_entries() {
   assert_eq!(err.code(), "plugin_load_failed", "got: {}", err.code());
 }
 
-/// 场景：harness.root 本身是绝对路径（`--root` 覆盖的常见形态）→
-/// 不误判为逃逸。
-///
-/// 预期：`.ribo/plugins` 下的合法子目录照常扫描，装配成功——归属判定以
-/// harness.root 为基准，不以「路径是否绝对」为准。
 #[test]
 fn plugins_accept_absolute_harness_root() {
   let (_tmp, inside, _outside) = sandbox_layout();
@@ -284,7 +256,6 @@ fn plugins_accept_absolute_harness_root() {
   assert!(session.loaded_plugins.is_empty());
 }
 
-/// 场景：`entries.manifest` 配置解析（权威清单字段）。
 #[test]
 fn plugins_manifest_field_parses_from_toml() {
   let dir = tempfile::tempdir().expect("temp dir");
@@ -306,7 +277,6 @@ manifest = "auth/demo.json"
   assert_eq!(entry.manifest.as_deref(), Some(Path::new("auth/demo.json")));
 }
 
-/// 场景：权威清单文件缺失 → 启动致命（信任链不完整不如明确失败）。
 #[test]
 fn plugins_missing_authority_manifest_is_fatal() {
   let dir = tempfile::tempdir().expect("temp dir");
@@ -336,10 +306,6 @@ fn plugins_missing_authority_manifest_is_fatal() {
   );
 }
 
-/// 场景：固定扫描目录 `.ribo/plugins` 不存在 → 软跳过（非致命）。
-///
-/// 预期：装配成功、无插件加载——固定路径缺失属正常（项目可只用
-/// `[[plugins.entries]]` 清单），不再视为配置错误。
 #[test]
 fn plugins_scan_missing_dir_is_soft_skipped() {
   let dir = tempfile::tempdir().expect("temp dir");
@@ -527,7 +493,6 @@ fn assemble_err(outcome: &LoadOutcome) -> ra_core::error::RiboError {
   }
 }
 
-/// 场景：TOML 中 `[plugins.verify]` 与 `provenance` 字段逐项落位。
 #[test]
 fn plugins_verify_fields_parse_from_toml() {
   let dir = tempfile::tempdir().expect("temp dir");
@@ -556,7 +521,6 @@ provenance = "provenance.json"
   );
 }
 
-/// 场景：生产策略启用但缺公钥清单 → 启动致命（禁止空信任列表静默放行）。
 #[test]
 fn plugins_require_signature_without_keys_is_fatal() {
   let dir = tempfile::tempdir().expect("temp dir");
@@ -578,7 +542,6 @@ fn plugins_require_signature_without_keys_is_fatal() {
   );
 }
 
-/// 场景：签名有效 + 摘要匹配 + 签名者授信 → 插件正常装配。
 #[test]
 fn plugins_signed_wasm_loads() {
   let dir = tempfile::tempdir().expect("temp dir");
@@ -589,7 +552,6 @@ fn plugins_signed_wasm_loads() {
   assert_eq!(session.loaded_plugins, vec!["demo".to_string()]);
 }
 
-/// 场景：wasm 被替换（签名仍指向旧摘要）→ 编译前拒绝。
 #[test]
 fn plugins_tampered_wasm_is_rejected() {
   let dir = tempfile::tempdir().expect("temp dir");
@@ -606,7 +568,6 @@ fn plugins_tampered_wasm_is_rejected() {
   assert!(err.message().contains("wasm digest mismatch"), "got: {err}");
 }
 
-/// 场景：签名者不在公钥白名单 → 拒绝（换钥签名的伪造来源）。
 #[test]
 fn plugins_untrusted_signer_is_rejected() {
   let dir = tempfile::tempdir().expect("temp dir");
@@ -624,7 +585,6 @@ fn plugins_untrusted_signer_is_rejected() {
   assert!(err.message().contains("untrusted signer"), "got: {err}");
 }
 
-/// 场景：生产策略下固定扫描目录项（无清单 / 无签名）→ 拒绝。
 #[test]
 fn plugins_unsigned_root_scan_is_rejected_in_production() {
   let dir = tempfile::tempdir().expect("temp dir");

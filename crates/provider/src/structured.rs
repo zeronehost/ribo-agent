@@ -373,9 +373,6 @@ mod tests {
     Arc::new(Mutex::new(0))
   }
 
-  /// 场景：响应文本是合法对象（含 ```json 围栏）。
-  ///
-  /// 预期：零重试，解析值可用。
   #[tokio::test]
   async fn valid_json_passes_without_repair() {
     let fenced = format!("```json\n{}\n```", r#"{"name":"x"}"#);
@@ -394,9 +391,6 @@ mod tests {
     assert_eq!(provider.record().len(), 1, "should not retry");
   }
 
-  /// 场景：未声明 schema。
-  ///
-  /// 预期：任意文本原样通过，value 为 None。
   #[tokio::test]
   async fn no_response_format_skips_validation() {
     let (gateway, _provider) =
@@ -413,9 +407,6 @@ mod tests {
     assert!(out.value.is_none());
   }
 
-  /// 场景：第一轮返回坏 JSON，第二轮返回合法对象。
-  ///
-  /// 预期：修复一次后成功；修复提示已追加到本次请求的上下文。
   #[tokio::test]
   async fn malformed_json_is_repaired() {
     let calls = counter();
@@ -451,9 +442,6 @@ mod tests {
     assert_eq!(provider.record().len(), 2, "one repair attempt");
   }
 
-  /// 场景：JSON 合法但缺 required 字段，第二轮补齐。
-  ///
-  /// 预期：修复一次后成功。
   #[tokio::test]
   async fn schema_violation_is_repaired() {
     let calls = counter();
@@ -480,10 +468,6 @@ mod tests {
     assert_eq!(provider.record().len(), 2);
   }
 
-  /// 场景：脚本始终返回坏 JSON。
-  ///
-  /// 预期：默认额度 2 次用尽后返回 `provider.invalid_response`，
-  /// 错误消息不含模型原文样本（"oops" 片段）。
   #[tokio::test]
   async fn repair_exhaustion_returns_invalid_response() {
     let (gateway, provider) =
@@ -505,9 +489,6 @@ mod tests {
     );
   }
 
-  /// 场景：修复额度为 0。
-  ///
-  /// 预期：脚本只被消费一次即失败。
   #[tokio::test]
   async fn zero_attempts_fail_immediately() {
     let (gateway, provider) =
@@ -530,9 +511,6 @@ mod tests {
     assert_eq!(provider.record().len(), 1, "no retry");
   }
 
-  /// 场景：第一轮坏 JSON 时顺手触发取消令牌。
-  ///
-  /// 预期：不再发起重试，返回 `provider.cancelled`。
   #[tokio::test]
   async fn cancel_stops_repair() {
     let cancel = CancelToken::new();
@@ -566,9 +544,6 @@ mod tests {
     assert_eq!(provider.record().len(), 1, "no retry after cancel");
   }
 
-  /// 场景：校验失败摘要不含模型原文值。
-  ///
-  /// 预期：缺 required 时摘要只含字段名；类型不符只含类型名。
   #[test]
   fn summaries_never_include_values() {
     let validator = jsonschema::validator_for(&schema()).expect("valid schema");
@@ -583,9 +558,6 @@ mod tests {
     );
   }
 
-  /// 场景：strip_code_fence 对 ```json 围栏、裸围栏与无围栏文本。
-  ///
-  /// 预期：围栏内容正确剥离，无围栏时 trim 原样返回。
   #[test]
   fn fence_stripping_variants() {
     assert_eq!(strip_code_fence("```json\n{\"a\":1}\n```"), r#"{"a":1}"#);

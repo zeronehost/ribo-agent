@@ -239,7 +239,6 @@ impl AgentTool for SubagentTool {
     args: serde_json::Value,
     ctx: &ToolContext,
   ) -> RiboResult<ToolExecutionResult> {
-    // ===== 前置检查阶段 =====
     let Some(runner) = self.runner.upgrade() else {
       return Err(subagent_error("subagent runtime released"));
     };
@@ -248,11 +247,9 @@ impl AgentTool for SubagentTool {
       return Err(subagent_error("field 'task' must not be empty"));
     }
 
-    // ===== key 构造阶段 =====
     let parent_key = ctx.session_key().unwrap_or("local");
     let child_key = self.child_key(parent_key, ctx.run_id(), tool_call_id);
 
-    // ===== 预算共享阶段 =====
     // ctx 来自运行中的父循环，父会话必然存在；取不到说明装配错乱，
     // 静默降级会掩盖问题，直接报错。
     let parent = self.sessions.get(parent_key).await.ok_or_else(|| {
@@ -267,14 +264,13 @@ impl AgentTool for SubagentTool {
       .get_or_create_with_usage(
         &child_key,
         usage,
-        crate::session_meta::SessionKind::Subagent,
+        crate::session::SessionKind::Subagent,
         Some(parent_key.to_string()),
       )
       .await
       .map_err(|err| subagent_error(err.message()))?;
     drop(parent);
 
-    // ===== 实时展示通知 =====
     // 子 key 一经确定即通知父会话频道：宿主可提前订阅子 key 事件流，
     // 无需等工具结束时 details 才拿到 key。无订阅者时静默丢弃。
     if let Some(hub) = &self.session_events {
@@ -288,7 +284,6 @@ impl AgentTool for SubagentTool {
       );
     }
 
-    // ===== 取消联动阶段 =====
     // 父令牌触发时直接 abort 子会话取消根（不走 Harness::stop——
     // 子运行尚未开始时 is_running 打不中）；工具返回后 abort 监听任务。
     let cancel_token = ctx.signal().clone();
@@ -298,7 +293,6 @@ impl AgentTool for SubagentTool {
       cancel_session.abort_cancel();
     });
 
-    // ===== 子回合执行阶段 =====
     let mut attribution = RunAttribution::new();
     attribution.session_key = Some(child_key.clone());
     attribution.actor = ctx.actor().map(str::to_string);
@@ -311,7 +305,6 @@ impl AgentTool for SubagentTool {
     })];
     let run_result = runner.run(&child_key, messages, attribution).await;
 
-    // ===== 结果折叠阶段 =====
     let new_messages = run_result.map_err(|err| {
       tracing::warn!(
         session_key = %child_key,
@@ -362,7 +355,8 @@ mod tests {
 
   use super::*;
   use crate::{
-    error::SUBAGENT_ERROR, session::SessionManager, session_meta::SessionKind,
+    error::SUBAGENT_ERROR,
+    session::{SessionKind, SessionManager},
     usage::UsageLedger,
   };
 
@@ -455,7 +449,6 @@ mod tests {
     serde_json::json!({ "task": task })
   }
 
-  // 场景：subagent 工具描述向模型表达「按任务复杂度自主决定是否委派」。
   #[test]
   fn schema_description_states_complexity_based_delegation() {
     let (tool, _sessions, _runner, _runtime) =
@@ -465,9 +458,6 @@ mod tests {
     assert!(description.contains("handled directly"));
   }
 
-  // 场景：child_key 三段构造与 norun 序号兜底。
-  // 预期：有 run_id 时按三段拼；无 run_id 用 norun-{seq} 且序号递增
-  // 不重复；同一 tool_call_id 跨「父会话」也不撞 key。
   #[test]
   fn child_key_builds_three_segments_and_norun_fallback() {
     let (tool, _sessions, _runner, _runtime) =
@@ -500,9 +490,6 @@ mod tests {
     })
   }
 
-  // 场景：文本提取——最后一条有文本、最后一条是工具调用但前面有文本、
-  // 全部无文本三种情况。
-  // 预期：向前找最近一条有文本的助手消息；全部无文本返回 None。
   #[test]
   fn extract_reply_finds_last_textual_assistant() {
     let messages = vec![text_assistant(StopReason::Stop, "final answer")];
@@ -520,8 +507,6 @@ mod tests {
     assert!(extract_reply(&messages).is_none());
   }
 
-  // 场景：outcome 取值——最后一条 assistant 的 stop_reason 三态。
-  // 预期：Error → failed；Aborted → aborted；其余（含 ToolUse）→ completed。
   #[test]
   fn outcome_follows_last_assistant_stop_reason() {
     assert_eq!(
@@ -544,10 +529,6 @@ mod tests {
     assert_eq!(outcome_of(&messages), "completed");
   }
 
-  // 场景：成功路径——预算共享、子会话标记、结果折叠与 details。
-  // 预期：子会话与父共享同一 UsageLedger、kind 为 Subagent、父键标记
-  // 正确；content 是文本回复；details 含子会话 key 与 outcome；runner
-  // 收到的 key 是子 key。
   #[tokio::test]
   async fn execute_shares_budget_and_folds_result() {
     let sessions = Arc::new(SessionManager::new());
@@ -608,8 +589,6 @@ mod tests {
     );
   }
 
-  // 场景：runner 返回 Err——结构性失败。
-  // 预期：execute 返回 agent.subagent_error（按常量断言，不硬编码字符串）。
   #[tokio::test]
   async fn execute_maps_runner_error_to_subagent_error() {
     let (tool, _sessions, _runner, _runtime) =
@@ -624,9 +603,6 @@ mod tests {
     assert_eq!(err.code(), SUBAGENT_ERROR);
   }
 
-  // 场景：父会话不存在——结构性失败。
-  // 预期：ctx 声明的会话键在会话表中不存在时返回 agent.subagent_error，
-  // 不静默新建父会话兜底。
   #[tokio::test]
   async fn execute_requires_existing_parent_session() {
     let (tool, _sessions, _runner, _runtime) =
@@ -642,9 +618,6 @@ mod tests {
     assert_eq!(err.code(), SUBAGENT_ERROR);
   }
 
-  // 场景：runner 强引用已释放——Weak 升级失败。
-  // 预期：SubagentRuntime drop 后工具返回 agent.subagent_error，
-  // 无 panic、无悬垂访问。
   #[tokio::test]
   async fn execute_fails_after_runtime_released() {
     let sessions = Arc::new(SessionManager::new());
@@ -665,8 +638,6 @@ mod tests {
     assert_eq!(err.code(), SUBAGENT_ERROR);
   }
 
-  // 场景：task 参数为空——结构性失败。
-  // 预期：空白 task 返回 agent.subagent_error，不派生子会话。
   #[tokio::test]
   async fn execute_rejects_empty_task() {
     let (tool, sessions, _runner, _runtime) =
@@ -685,9 +656,6 @@ mod tests {
     assert!(sessions.list().await.len() == 1, "只应有父会话");
   }
 
-  // 场景：父取消发生在子启动前——监听任务 abort 子会话取消根。
-  // 预期：ctx 信号触发后子会话取消根被 abort；子会话 kind 仍为
-  // Subagent（会话已创建）。
   #[tokio::test]
   async fn parent_cancel_aborts_child_cancel_root() {
     let (tool, sessions, _runner, _runtime) =
@@ -709,8 +677,6 @@ mod tests {
     }
   }
 
-  // 场景：run_id 缺失时两个无标识父会话连续派生不撞 key。
-  // 预期：两次派生的子会话 key 第四段（norun 序号）不同。
   #[tokio::test]
   async fn norun_seq_keeps_keys_distinct_across_parents() {
     let sessions = Arc::new(SessionManager::new());
@@ -749,8 +715,6 @@ mod tests {
     );
   }
 
-  // 场景：注入共享事件中心后，子 key 确定即向父会话频道发通知。
-  // 预期：通知含 kind、完整子 key 与 tool_call_id；订阅方无需等工具结束。
   #[tokio::test]
   async fn execute_notifies_parent_when_child_key_is_ready() {
     let sessions = Arc::new(SessionManager::new());

@@ -1021,9 +1021,6 @@ mod tests {
     })
   }
 
-  // 场景：完整事件序列 → AppState 快照。
-  // 预期：气泡 [User, Assistant(流式聚合), ToolResult]、工具条目 Done、
-  // usage 累计、AgentEnd 复位 Idle。
   #[test]
   fn events_build_app_state() {
     let (mut app, _dir) = test_app();
@@ -1104,8 +1101,6 @@ mod tests {
     assert!(!app.state.status.in_flight);
   }
 
-  // 场景：状态快照事件映射到 AppState。
-  // 预期：phase / progress 更新，TurnStart 重置进度，AgentEnd 清空阶段。
   #[test]
   fn turn_state_events_drive_status_line() {
     let (mut app, _dir) = test_app();
@@ -1139,8 +1134,6 @@ mod tests {
     assert!(!app.state.status.in_flight);
   }
 
-  // 场景：多事件同轮批处理 → 至多一次 draw。
-  // 预期：手动应用一批事件后单次 draw 计数 +1（无逐事件重绘）。
   #[test]
   fn batch_applies_then_draws_once() {
     let (mut app, _dir) = test_app();
@@ -1158,7 +1151,6 @@ mod tests {
     assert_eq!(app.draws, draws_after_events + 1, "一轮至多一次 draw");
   }
 
-  // 场景：Lagged 丢弃本地基线（清流式指针 + 缓存）。
   #[test]
   fn lagged_drops_streaming_baseline() {
     let (mut app, _dir) = test_app();
@@ -1178,8 +1170,6 @@ mod tests {
     );
   }
 
-  // 场景：中文 / Emoji 经编辑器输入保持 char boundary 安全。
-  // 预期：多字节字符逐个插入不 panic、文本完整、光标可继续输入。
   #[test]
   fn editor_handles_cjk_and_emoji() {
     let (app, _dir) = test_app();
@@ -1213,7 +1203,6 @@ mod tests {
     assert_eq!(input_view::editor_text(&app.state), "你好🌍!");
   }
 
-  // 场景：在途回合拒绝第二次提交（对齐 CLI 串行回合）。
   #[tokio::test]
   async fn submit_rejected_while_turn_running() {
     let (mut app, _dir) = test_app();
@@ -1234,8 +1223,6 @@ mod tests {
     assert_eq!(input_view::editor_text(&app.state), "second");
   }
 
-  // 场景：冷启动回放后 provider 已按当前转录写入估算三态
-  // → 首次对话前侧栏即有数值；刷新时读回并同步窗口分母。
   #[tokio::test]
   async fn refresh_context_stats_reads_session_stats() {
     let (mut app, _dir) = test_app();
@@ -1254,13 +1241,10 @@ mod tests {
     assert_eq!(stats.total_tokens, 0);
     assert_eq!(stats.compressed_tokens, 0);
     assert_eq!(stats.current_tokens, 0);
-    // 窗口分母同步自装配期真值
+    // 窗口分母同步自装配期实际值
     assert_eq!(app.state.status.context_window, 8192);
   }
 
-  // 场景：请求结束后统计已写入会话，TUI 下一批事件处理时读回最新值。
-  // 预期：真实 mock 回合结束后 current_tokens 为请求视图估算（>0），
-  // 一次批处理 + 刷新即与 harness 读数一致，冷启动零值不再残留。
   #[tokio::test]
   async fn stats_update_visible_in_next_event_batch() {
     let (mut app, _dir) = test_app_with_steps(vec![usage_step(120, 30)]);
@@ -1298,9 +1282,6 @@ mod tests {
     assert_eq!(app.state.status.compaction, Some(truth));
   }
 
-  // 场景：一个事件批次包含回合全程多类事件。
-  // 预期：一次批处理全部应用（气泡齐全、AgentEnd 复位 Idle），统计只
-  // 读回一次且为最新请求视图，无事件遗漏。
   #[tokio::test]
   async fn event_batch_applies_all_and_refreshes_stats_once() {
     let (mut app, _dir) = test_app_with_steps(vec![usage_step(120, 30)]);
@@ -1415,7 +1396,7 @@ mod tests {
   async fn load_session_history_rebuilds_bubbles() {
     let (mut app, dir) = test_app();
     // 在会话目录预写一条历史（test key），模拟磁盘回放；
-    // 路径经 store 的 hash 布局函数生成，与生产读取口径一致
+    // 路径经 store 的 hash 布局函数生成，与生产读取规则一致
     let sessions = dir.path().join(".ribo/sessions");
     let path = ra_harness::JsonlSessionStore::new(&sessions)
       .session_file_path("test")
@@ -1439,7 +1420,6 @@ mod tests {
     );
   }
 
-  // 场景：装配警告浮层文本构建。
   #[test]
   fn warnings_overlay_text_builds_list_or_none() {
     assert_eq!(event_reducer::warnings_overlay_text(&[]), None);
@@ -1453,7 +1433,6 @@ mod tests {
     assert!(text.contains("Esc 关闭"));
   }
 
-  // 场景：有警告时首帧自动弹出警告浮层（不覆盖已有浮层）。
   #[test]
   fn startup_auto_shows_warnings_overlay() {
     let (mut app, _dir) = test_app();
@@ -1481,7 +1460,6 @@ mod tests {
     assert!(text.contains("auth.toml should be 0600"));
   }
 
-  // 场景：ChatState::clear 清空气泡、流式指针与失效缓存。
   #[test]
   fn chat_clear_resets_streaming_and_invalidated() {
     let mut state = AppState::new(
@@ -1740,8 +1718,6 @@ mod tests {
     assert_eq!((input, output), (0, 0));
   }
 
-  // ===== 审批浮层 =====
-
   use ra_tools::approval::{ApprovalChannel, ApprovalOutcome, GrantSpecKind};
 
   /// 构造待审批请求样本。
@@ -1813,7 +1789,6 @@ mod tests {
     handle
   }
 
-  // 场景：挂起请求登记后浮层接管按键，y 送出批准决策。
   #[tokio::test]
   async fn approve_key_sends_decision_to_bridge() {
     let (mut app, _dir, channel) = test_app_with_approval();
@@ -1842,7 +1817,6 @@ mod tests {
     );
   }
 
-  // 场景：s 键送出会话级即席授权批准（工具名取挂起请求）。
   #[tokio::test]
   async fn approve_session_key_grants_session_spec() {
     let (mut app, _dir, channel) = test_app_with_approval();
@@ -1863,8 +1837,6 @@ mod tests {
     );
   }
 
-  // 场景：n 键拒绝；e 进改参编辑态（Esc 收起回浮层）；坏 JSON 保持
-  // 挂起、好 JSON 送出 Edit 决策。
   #[tokio::test]
   async fn deny_key_and_edit_flow_send_outcomes() {
     let (mut app, _dir, channel) = test_app_with_approval();
@@ -1929,7 +1901,6 @@ mod tests {
     );
   }
 
-  // 场景：无挂起时审批命令提示（对齐 CLI），不触碰桥。
   #[tokio::test]
   async fn approve_commands_without_pending_show_hint() {
     let (mut app, _dir, _channel) = test_app_with_approval();
@@ -1947,7 +1918,6 @@ mod tests {
     );
   }
 
-  // 场景：回合已收尾时到达的审批请求被丢弃（与 CLI 竞态语义一致）。
   #[tokio::test]
   async fn late_request_after_turn_end_is_dropped() {
     let (mut app, _dir) = test_app();
@@ -1964,7 +1934,6 @@ mod tests {
     );
   }
 
-  // 场景：AgentEnd 收敛清挂起态（取消 / 超时路径浮层关闭）。
   #[tokio::test]
   async fn agent_end_clears_pending() {
     let (mut app, _dir) = test_app();
@@ -1979,8 +1948,6 @@ mod tests {
     assert!(!app.state.approval_editing);
   }
 
-  // 场景：审批浮层渲染卡片（工具名、request_id、键位提示）；改参
-  // 编辑态浮层收起。
   #[tokio::test]
   async fn approval_overlay_renders_card() {
     let (mut app, _dir) = test_app();
@@ -2073,7 +2040,6 @@ mod tests {
     );
   }
 
-  // 场景：审批浮层翻页键生效、新请求重置偏移。
   #[tokio::test]
   async fn approval_overlay_page_keys_and_reset() {
     let (mut app, _dir) = test_app();
@@ -2097,7 +2063,6 @@ mod tests {
     assert_eq!(app.state.overlay_scroll, 0, "新审批请求应重置滚动偏移");
   }
 
-  // 场景：鼠标滚轮上/下滚动对话区；粘底态首次上滚从真实底部起算。
   #[test]
   fn mouse_scroll_moves_dialog_viewport() {
     let (mut app, _dir) = test_app();
@@ -2120,7 +2085,6 @@ mod tests {
     assert_eq!(app.state.scroll.offset, max_offset);
   }
 
-  // 场景：审批浮层挂起时滚轮作用于审批卡片，不动对话区。
   #[tokio::test]
   async fn mouse_scroll_in_approval_overlay_scrolls_card() {
     let (mut app, _dir) = test_app();
@@ -2136,7 +2100,6 @@ mod tests {
     assert_eq!(app.state.scroll.offset, dialog_offset);
   }
 
-  // 场景：点击/拖动滚动条定位对话区；松手后拖拽态清除且不再响应拖动。
   #[test]
   fn mouse_drag_scrollbar_seeks_dialog_viewport() {
     let (mut app, _dir) = test_app();
@@ -2171,7 +2134,6 @@ mod tests {
     assert_eq!(app.state.scroll.offset, 0);
   }
 
-  // 场景：点击非轨道区域与审批浮层挂起期间不启动滚动条拖拽。
   #[tokio::test]
   async fn mouse_drag_scrollbar_ignores_outside_and_approval() {
     let (mut app, _dir) = test_app();
@@ -2191,7 +2153,6 @@ mod tests {
     assert!(app.state.scroll.follow_end);
   }
 
-  // 场景：鼠标悬停在滑块 / 轨道 / 外部时切换高亮档位，重复位置不触发重绘。
   #[test]
   fn mouse_hover_tracks_scrollbar_and_skips_redundant_draws() {
     let (mut app, _dir) = test_app();
@@ -2217,7 +2178,6 @@ mod tests {
     assert_eq!(app.state.scrollbar_hover, None);
   }
 
-  // 场景：对话区鼠标拖选产生高亮文本，滚动后选区自动失效。
   #[test]
   fn mouse_drag_selects_dialog_text_and_invalidates_on_scroll() {
     let (mut app, _dir) = test_app();
@@ -2245,7 +2205,6 @@ mod tests {
     assert!(sel.range(width, sel.total, scrolled_offset).is_none());
   }
 
-  // 场景：输入框鼠标拖选映射到 TextArea 选区。
   #[test]
   fn mouse_drag_selects_editor_text() {
     let (mut app, _dir) = test_app();
@@ -2268,16 +2227,12 @@ mod tests {
     );
   }
 
-  // 场景：OSC 52 剪贴板序列对 UTF-8 正确做 base64 编码。
   #[test]
   fn osc52_encodes_utf8_payload() {
     assert_eq!(crate::mouse::base64_encode(b"Hi!"), "SGkh");
     assert_eq!(crate::mouse::osc52_sequence("Hi!"), "\x1b]52;c;SGkh\x07");
   }
 
-  // 场景：subagent 工具事件 → Collapse 折叠面板（task / outcome / session_key）。
-  // 预期：默认折叠仅显示一行摘要；点击标题展开正文与轨迹入口，再点收起；
-  // 标题点击不启动文本拖选。
   #[test]
   fn subagent_events_drive_collapse_toggle() {
     let (mut app, _dir) = test_app();
@@ -2364,7 +2319,6 @@ mod tests {
     assert!(!join_lines(&app.state).contains("子代理最终回复"));
   }
 
-  // 场景：普通工具调用默认折叠，标题仅显示工具名与状态；点击标题展开调用结果。
   #[test]
   fn ordinary_tool_result_collapses_by_default() {
     let (mut app, _dir) = test_app();
@@ -2405,7 +2359,6 @@ mod tests {
     assert!(join_lines(&app.state).contains("result › 普通结果"));
   }
 
-  // 场景：历史转录回放恢复 subagent 折叠元数据（含从 ToolCall 关联的 task）。
   #[tokio::test]
   async fn subagent_history_replay_restores_collapse_meta() {
     let (mut app, dir) = test_app();
@@ -2516,8 +2469,6 @@ mod tests {
       .join("")
   }
 
-  // 场景：点击面板标题展开并自动只读加载 → 轨迹直接内联展示 → 点击面板标题整体收起 → 再展开直接复用缓存。
-  // 预期：轨迹不再单独折叠；行数缓存与真实渲染严格一致；顺序为 标题 → 轨迹 → result → outcome。
   #[tokio::test]
   async fn subagent_session_transcript_inlines_in_collapse_panel() {
     let key = "test/sub/run_1/c1";
@@ -2610,8 +2561,6 @@ mod tests {
     );
   }
 
-  // 场景：session_key 无对应转录文件；重复展开去重；切会话清空缓存。
-  // 预期：面板内显示读取失败行，不弹浮层；Loading 态不重复触发；历史重载清空缓存。
   #[tokio::test]
   async fn subagent_session_error_dedup_and_history_clear() {
     let key = "test/sub/run_1/missing";
@@ -2663,9 +2612,6 @@ mod tests {
     assert!(app.state.expanded_collapses.is_empty());
   }
 
-  // 场景：窄屏折行 + 非粘底视口下的折叠展开。
-  // 预期：行数缓存、渲染与两个命中区间严格同源；展开后视口行偏移随增量补偿，
-  // 原视口顶部的标题行保持在原位，不会跳动。
   #[tokio::test]
   async fn collapse_inline_narrow_screen_and_scroll_compensation() {
     let key = "test/sub/run_1/narrow";
@@ -2765,8 +2711,6 @@ mod tests {
     }
   }
 
-  // 场景：通知到达 → 主动展开与粘底跟随 → 实时增量/流式替换 → AgentEnd 自动折叠。
-  // 预期：轨迹随事件增长、MessageUpdate 替换末块、结束后面板折叠但缓存保留终态。
   #[tokio::test]
   async fn subagent_live_stream_auto_expands_follows_and_collapses_on_end() {
     let (mut app, _dir) = live_app();
@@ -2852,8 +2796,6 @@ mod tests {
     );
   }
 
-  // 场景：通知早于父 ToolExecutionStart 到达（跨通道乱序）。
-  // 预期：通知仍启动 listener 并暂存，ToolExecutionStart 插入气泡后立即激活实时展示。
   #[tokio::test]
   async fn subagent_live_notification_before_tool_start_activates_on_start() {
     let (mut app, _dir) = live_app();
@@ -2872,8 +2814,6 @@ mod tests {
     assert!(app.state.expanded_collapses.contains(&id));
   }
 
-  // 场景：广播滞后回落只读全量重同步，切换会话清空全部实时态。
-  // 预期：Lagged 返回待同步 key，resync 写入磁盘终态；切会话后无残留订阅/缓存。
   #[tokio::test]
   async fn subagent_live_lagged_resync_and_session_switch_clear() {
     let (mut app, dir) = live_app();
@@ -2911,8 +2851,6 @@ mod tests {
     assert!(app.state.subagent_transcripts.is_empty());
   }
 
-  // 场景：真实 mock 装配下父模型派生 subagent，事件泵消费通知与子会话事件流。
-  // 预期：子代理启动即自动展开并实时出现轨迹，子 AgentEnd 后自动折叠且终态缓存保留。
   #[tokio::test]
   async fn subagent_live_end_to_end_auto_expands_and_collapses() {
     let parent_step = MockStep::Complete(Arc::new(|_| {
@@ -3022,8 +2960,6 @@ mod tests {
     );
   }
 
-  // 场景：子事件流完全漏订阅，父 ToolExecutionEnd 带子会话 key 到达。
-  // 预期：异步只读校准终态并自动折叠，不依赖子事件流。
   #[tokio::test]
   async fn subagent_live_parent_tool_end_finalizes_without_child_events() {
     let (mut app, dir) = live_app();

@@ -61,15 +61,6 @@ impl ApprovalBridge {
       .expect("pending lock poisoned")
       .remove(request_id)
   }
-
-  /// 是否有未决审批（界面渲染提示用）。
-  pub fn has_pending(&self) -> bool {
-    !self
-      .pending
-      .lock()
-      .expect("pending lock poisoned")
-      .is_empty()
-  }
 }
 
 #[async_trait::async_trait]
@@ -152,8 +143,6 @@ mod tests {
 
   use super::*;
 
-  // 场景：approve / deny / approve-edit 三种应答解析。
-  // 预期：分别得到对应回执；备注与 JSON 参数正确携带。
   #[test]
   fn parse_reply_matches_commands() {
     assert!(matches!(
@@ -176,8 +165,6 @@ mod tests {
     }
   }
 
-  // 场景：非审批命令与非法 JSON。
-  // 预期：普通命令返回 None；缺参 / 坏 JSON 返回 Err（保持挂起）。
   #[test]
   fn parse_reply_rejects_non_commands_and_bad_json() {
     assert!(parse_reply("/status").is_none());
@@ -186,8 +173,6 @@ mod tests {
     assert!(matches!(parse_reply("/approve-edit {bad"), Some(Err(_))));
   }
 
-  // 场景：桥的请求转发与应答回传。
-  // 预期：request() 阻塞直到主循环侧 take + send；request_id 对上。
   #[tokio::test]
   async fn bridge_delivers_request_and_reply() {
     let (bridge, mut rx) = ApprovalBridge::new();
@@ -223,8 +208,6 @@ mod tests {
     ));
   }
 
-  // 场景：主循环关闭（drop 接收端）后 request() 返回 None。
-  // 预期：通道故障语义，manager 侧 fail-closed，不悬挂。
   #[tokio::test]
   async fn bridge_returns_none_after_main_loop_drop() {
     let (bridge, rx) = ApprovalBridge::new();

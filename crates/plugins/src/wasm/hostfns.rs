@@ -343,9 +343,6 @@ mod tests {
   use super::*;
   use crate::config::PluginRuntimeConfig;
 
-  /// 场景：限流器窗口语义——burst 内全放行；burst 后按 rate 采样；
-  /// **窗口滚动后 count 必须重置、burst 重新可用**（防回归：
-  /// 旧版只滚动 window_start 不重置 count，第二窗口起限流永久失效）。
   #[test]
   fn rate_limiter_resets_count_on_window_roll() {
     let cfg = PluginRuntimeConfig {
@@ -383,7 +380,6 @@ mod tests {
     let _ = limiter; // 原 limiter 仅验证 burst 基线
   }
 
-  /// 场景：`now_ms()` 单调递增（限流窗口基准不回拨）。
   #[test]
   fn now_ms_is_monotonic() {
     let t1 = now_ms();

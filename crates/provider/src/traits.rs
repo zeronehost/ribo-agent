@@ -151,9 +151,6 @@ mod tests {
     }
   }
 
-  /// 场景：默认 `supports` 按 `models` 列表线性查找。
-  ///
-  /// 预期：已注册模型返回 `true`，未注册模型返回 `false`。
   #[test]
   fn default_supports_matches_registered_models() {
     let provider_id = ProviderId::parse("p1").expect("测试提供方 ID 合法");
@@ -173,7 +170,6 @@ mod tests {
     assert!(!provider.supports(&missing));
   }
 
-  /// 场景：默认 `is_retrying_provider` 返回 `false`。
   #[test]
   fn default_is_retrying_provider_is_false() {
     let provider = DefaultsProvider {
@@ -184,9 +180,6 @@ mod tests {
     assert!(!provider.is_retrying_provider());
   }
 
-  /// 场景：最小实现的必填方法（`id` 与 `stream`）。
-  ///
-  /// 预期：`id` 返回注册标识；`stream` 未实现时返回 INVALID_REQUEST。
   #[tokio::test]
   async fn required_provider_methods_are_exercised() {
     let provider = DefaultsProvider {

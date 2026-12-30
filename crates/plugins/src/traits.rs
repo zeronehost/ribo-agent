@@ -1,7 +1,7 @@
 //! 插件声明层：语言无关的 [`Plugin`] trait 与 [`ToolManifest`]。
 //!
 //! `Plugin` 描述「一个插件提供哪些工具、如何执行」，不绑定任何运行时：
-//! native Rust 插件与 WASM guest 共用同一声明边界，经
+//! native Rust 插件与 WASM guest 共用声明边界，经
 //! [`PluginToolAdapter`](crate::adapter::PluginToolAdapter) 桥接为
 //! `Arc<dyn AgentTool>` 注入 `ToolManager`（主循环零改动）。
 //!

@@ -209,10 +209,6 @@ mod tests {
 
   use super::*;
 
-  /// 场景：连续失败达到阈值后打开熔断，冷却期内一律拒绝。
-  ///
-  /// 预期：两次失败后状态为 Open；`admit()` 返回 Reject；
-  /// 冷却期满后 `state()` 惰性迁移为 HalfOpen。
   #[tokio::test(start_paused = true)]
   async fn opens_after_threshold_and_rejects_during_cooldown() {
     let breaker = CircuitBreaker::new(2, Duration::from_secs(30));
@@ -229,9 +225,6 @@ mod tests {
     assert_eq!(breaker.state(), CircuitState::HalfOpen);
   }
 
-  /// 场景：半开状态同时只允许一个探测请求。
-  ///
-  /// 预期：首个 `admit()` 拿到 AllowProbe，第二个在探测回报前被拒绝。
   #[tokio::test(start_paused = true)]
   async fn half_open_allows_only_one_probe() {
     let breaker = CircuitBreaker::new(1, Duration::from_secs(30));
@@ -242,9 +235,6 @@ mod tests {
     assert_eq!(breaker.admit(), Admission::Reject, "探测资格已被抢占");
   }
 
-  /// 场景：半开探测成功 → 熔断闭合且失败计数清零。
-  ///
-  /// 预期：`record_success()` 后恢复 Closed，随后重新按阈值累计失败。
   #[tokio::test(start_paused = true)]
   async fn probe_success_closes_and_resets_failures() {
     let breaker = CircuitBreaker::new(2, Duration::from_secs(30));
@@ -261,9 +251,6 @@ mod tests {
     assert_eq!(breaker.state(), CircuitState::Closed);
   }
 
-  /// 场景：半开探测失败 → 立即重新打开并重设冷却。
-  ///
-  /// 预期：探测失败后状态为 Open，冷却期内 `admit()` 返回 Reject。
   #[tokio::test(start_paused = true)]
   async fn probe_failure_reopens_breaker() {
     let breaker = CircuitBreaker::new(5, Duration::from_secs(30));
@@ -280,10 +267,6 @@ mod tests {
     assert_eq!(breaker.admit(), Admission::Reject);
   }
 
-  /// 场景：熔断打开后迟到的失败不应延长冷却。
-  ///
-  /// 预期：t0 打开（冷却 30s），t10 的迟到失败不改变截止点，
-  /// t31 时应已进入 HalfOpen。
   #[tokio::test(start_paused = true)]
   async fn late_failure_does_not_extend_cooldown() {
     let breaker = CircuitBreaker::new(1, Duration::from_secs(30));

@@ -415,9 +415,6 @@ mod tests {
     })
   }
 
-  /// 场景：Fail 步骤走建流阶段错误通道（契约层阶段门）。
-  ///
-  /// 预期：`stream` 返回 Err，错误码保持脚本原样。
   #[tokio::test]
   async fn fail_step_returns_pre_stream_error() {
     let (provider, model) =
@@ -438,10 +435,6 @@ mod tests {
     assert_eq!(err.code(), SERVER_ERROR);
   }
 
-  /// 场景：脚本耗尽时建流仍成功，随后以 INVALID_REQUEST 错误终结。
-  ///
-  /// 预期：首个事件是自动补发的 Start，第二个事件是
-  /// `Error(StopReason::Error, Some(INVALID_REQUEST))`。
   #[tokio::test]
   async fn exhausted_script_yields_start_then_invalid_request() {
     let (provider, model) = mock_provider(Vec::new());
@@ -469,9 +462,6 @@ mod tests {
     }
   }
 
-  /// 场景：Complete 步骤同步推完 Start + Done，不经过后台任务。
-  ///
-  /// 预期：result() 返回脚本生成的消息，且归属与时间戳被改写为 mock。
   #[tokio::test]
   async fn complete_step_pushes_start_and_done_synchronously() {
     // 闭包刻意返回错误归属（x/y），验证适配器会改写为 mock 的真实归属
@@ -503,10 +493,6 @@ mod tests {
     assert!(message.timestamp > 0, "时间戳应被改写为当前时间");
   }
 
-  /// 场景：Events 步骤回放事件并以 Done(Stop) 收敛。
-  ///
-  /// 预期：Start 自动补发；1 个 TextStart + 2 个 TextDelta 按序到达；
-  /// 最终消息取最后一个内容事件的 partial（"hello"），stop_reason 为 Stop。
   #[tokio::test]
   async fn events_step_replays_and_converges_to_done() {
     let events = vec![
@@ -560,10 +546,6 @@ mod tests {
     );
   }
 
-  /// 场景：StreamFail 步骤先回放事件再以脚本化错误终结。
-  ///
-  /// 预期：内容事件先回放；Error 事件携带脚本指定的 SERVER_ERROR。
-  /// （错误码经事件路径断言——result() 只回终态消息，不区分成败。）
   #[tokio::test]
   async fn stream_fail_step_terminates_with_scripted_error() {
     let events = vec![ProviderEvent::TextStart {
@@ -606,9 +588,6 @@ mod tests {
     }
   }
 
-  /// 场景：Silent 步骤在静默期满后以 Done(Stop) 收敛空消息。
-  ///
-  /// 预期：start_paused 虚拟时钟下确定性到期；最终消息无内容。
   #[tokio::test(start_paused = true)]
   async fn silent_step_yields_done_after_duration() {
     let (provider, model) = mock_provider(vec![MockStep::Silent {
@@ -632,10 +611,6 @@ mod tests {
     assert!(message.content.is_empty(), "静默期满应收敛空消息");
   }
 
-  /// 场景：静默期间取消令牌触发。
-  ///
-  /// 预期：以 Aborted + CANCELLED 终结（取消不计入上游故障）。
-  /// （错误码经事件路径断言——result() 只回终态消息，不区分成败。）
   #[tokio::test]
   async fn silent_step_aborts_on_cancel() {
     let (provider, model) = mock_provider(vec![MockStep::Silent {
@@ -667,11 +642,6 @@ mod tests {
     }
   }
 
-  /// 场景：限速回放期间取消立即生效。
-  ///
-  /// 预期：Start 到达后取消，回放任务在事件间隔处中止，
-  /// 后续事件被 `Error(Aborted, CANCELLED)` 终结取代。
-  /// 间隔取 1 小时保证取消必然先于首个 tick 到期（确定性）。
   #[tokio::test]
   async fn event_interval_replay_aborts_on_cancel() {
     let events = vec![
@@ -714,10 +684,6 @@ mod tests {
     }
   }
 
-  /// 场景：多次调用生成递增序号的记录，并快照请求标签。
-  ///
-  /// 预期：record() 按调用顺序返回；sequence 从 0 单调递增；
-  /// model 与 labels 原样快照（即使脚本已耗尽，记录依然完整）。
   #[tokio::test]
   async fn record_tracks_model_sequence_and_labels() {
     let (provider, model) =
@@ -754,10 +720,6 @@ mod tests {
     );
   }
 
-  /// 场景：消费端在建流后立即丢弃。
-  ///
-  /// 预期：回放任务在 push 返回 false 时静默退出——既不终结、
-  /// 不 panic、也不挂起。
   #[tokio::test]
   async fn consumer_drop_stops_replay_silently() {
     let events = vec![ProviderEvent::TextDelta {
@@ -783,9 +745,6 @@ mod tests {
     tokio::task::yield_now().await;
   }
 
-  /// 场景：为回放设置事件间隔并读取身份信息。
-  ///
-  /// 预期：每个事件之间按间隔推进虚拟时钟；`id` / `models` 透传目录。
   #[tokio::test(start_paused = true)]
   async fn event_interval_delays_each_event() {
     let events = vec![
@@ -829,9 +788,6 @@ mod tests {
     assert_eq!(message.content.len(), 1);
   }
 
-  /// 场景：Events 步骤为空且未指定终结。
-  ///
-  /// 预期：以 Done(Stop) 收敛空消息（走空快照兜底分支）。
   #[tokio::test]
   async fn empty_events_step_converges_with_empty_message() {
     let (provider, model) = mock_provider(vec![MockStep::Events(Vec::new())]);

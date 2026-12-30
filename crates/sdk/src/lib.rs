@@ -175,7 +175,7 @@ impl NativePluginRegistry {
   /// 登记一个工具。
   ///
   /// 工具身份取 `tool.schema().name`（工具名即身份，与工具管理器
-  /// 既有检索口径一致）；同名工具重复登记返回错误，不做覆盖。
+  /// 既有检索规则一致）；同名工具重复登记返回错误，不做覆盖。
   ///
   /// # Errors
   ///
@@ -418,8 +418,6 @@ mod tests {
     }
   }
 
-  // 场景：登记一个工具与一个钩子后查询数量。
-  // 预期：len 为 2；空注册表 len 为 0 且 is_empty 为真。
   #[test]
   fn len_counts_tools_and_hooks() {
     let mut registry = NativePluginRegistry::default();
@@ -438,8 +436,6 @@ mod tests {
     assert!(!registry.is_empty());
   }
 
-  // 场景：同名工具重复登记。
-  // 预期：返回错误，错误文本含工具名与 sdk 领域错误码。
   #[test]
   fn duplicate_tool_name_is_rejected() {
     let mut registry = NativePluginRegistry::default();
@@ -454,8 +450,6 @@ mod tests {
     assert!(err.message().contains("dup"));
   }
 
-  // 场景：不同名工具连续登记。
-  // 预期：全部成功，不误伤。
   #[test]
   fn distinct_tool_names_all_accepted() {
     let mut registry = NativePluginRegistry::default();
@@ -464,8 +458,6 @@ mod tests {
     assert_eq!(registry.len(), 2);
   }
 
-  // 场景：into_parts 后的顺序与登记顺序一致。
-  // 预期：工具按 a、b、c 顺序返回，钩子为空。
   #[test]
   fn into_parts_preserves_registration_order() {
     let mut registry = NativePluginRegistry::default();
@@ -480,8 +472,6 @@ mod tests {
     assert!(hooks.is_empty());
   }
 
-  // 场景：钩子不去重，同一实例登记两次。
-  // 预期：登记成功且 into_parts 返回两个钩子；按序调用时记录两次。
   #[tokio::test]
   async fn duplicate_hook_instances_are_kept_in_order() {
     let calls = Arc::new(Mutex::new(Vec::new()));
@@ -509,8 +499,6 @@ mod tests {
     assert_eq!(*calls.lock().expect("lock poisoned"), vec!["same", "same"]);
   }
 
-  // 场景：上下文四种 Some/None 组合。
-  // 预期：getter 原样返回对应 Option<&Arc<...>>，且共享同一 Arc 实例。
   #[test]
   fn context_getters_reflect_all_capability_combinations() {
     let empty = NativePluginContext::new(None, None);

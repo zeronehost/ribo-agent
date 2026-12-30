@@ -387,14 +387,12 @@ async fn run_headless(args: &CliArgs, mode: HeadlessMode) -> ExitCode {
 mod tests {
   use super::*;
 
-  /// 场景：无子命令 → command=None（进 REPL，零破坏）。
   #[test]
   fn no_subcommand_keeps_repl_default() {
     let args = CliArgs::try_parse_from(["ribo"]).expect("parse");
     assert!(args.command.is_none());
   }
 
-  /// 场景：各子命令可解析（clap 防漂移）。
   #[test]
   fn all_subcommands_parse() {
     let cases = [

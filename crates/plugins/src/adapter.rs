@@ -233,9 +233,6 @@ mod tests {
     }
   }
 
-  /// 场景：`validate_ident` 边界——非法命名（空串 / 大写 / 数字开头 /
-  /// 特殊字符 / 超长）全部拒绝，合法边界（1 字符、恰 32 / 64 字节、
-  /// 下划线数字混合）通过。
   #[test]
   fn validate_ident_boundaries() {
     // 非法：空串 / 首字符下划线 / 数字开头 / 大写 / 连字符 / 点 / 空格 / 超长
@@ -264,8 +261,6 @@ mod tests {
     assert!(validate_tool_name("echo_2").is_ok());
   }
 
-  /// 场景：适配器产出的 `AgentTool` 契约——schema 名带前缀、label
-  /// 非空、幂等工具为 Parallel、execute 派发短名并返回 content + details。
   #[tokio::test]
   async fn adapter_tool_contract_with_prefix() {
     let plugin: Arc<dyn Plugin> = Arc::new(MockPlugin {
@@ -298,7 +293,6 @@ mod tests {
     assert_eq!(result.details, Some(json!({ "x": 1 })));
   }
 
-  /// 场景：非幂等工具强制 Sequential 执行模式。
   #[tokio::test]
   async fn non_idempotent_tool_is_sequential() {
     struct SideEffectPlugin;
@@ -335,10 +329,6 @@ mod tests {
     assert_eq!(tool.execution_mode(), ToolExecutionMode::Sequential);
   }
 
-  /// 场景：`Arc<dyn Plugin>` 可跨 `tokio::spawn` 调用（Future: Send）。
-  ///
-  /// 任一 `impl Plugin` 漏标 `#[async_trait]`（Future 非 Send）时
-  /// 本测试编译失败——这是 `Plugin` trait 的编译期契约测试。
   #[tokio::test]
   async fn plugin_trait_object_is_send() {
     let plugin: Arc<dyn Plugin> = Arc::new(MockPlugin {

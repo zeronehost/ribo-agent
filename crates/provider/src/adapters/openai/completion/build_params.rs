@@ -257,10 +257,6 @@ mod tests {
     })
   }
 
-  /// 场景：完整的系统提示、历史消息、工具声明与全部可选参数。
-  ///
-  /// 预期：消息按 system → user → assistant → tool 排序，采样参数与
-  /// 工具声明按线格式写入。
   #[test]
   fn build_serializes_messages_and_optional_params() {
     let model = test_model();
@@ -382,10 +378,6 @@ mod tests {
     );
   }
 
-  /// 场景：未提供可选参数、空系统提示、块状用户消息、仅含工具调用的助手消息。
-  ///
-  /// 预期：可选键缺省；空 system 不写入；块状内容只拼接文本；
-  /// 仅有工具调用时 `content` 为 `null`。
   #[test]
   fn build_omits_optional_fields_and_normalizes_blocks() {
     let model = test_model();
@@ -441,9 +433,6 @@ mod tests {
     assert_eq!(messages[1]["tool_calls"][0]["function"]["name"], "lookup");
   }
 
-  /// 场景：助手消息只有文本、没有工具调用。
-  ///
-  /// 预期：不写入 `tool_calls` 字段（覆盖条件为假的分支）。
   #[test]
   fn build_skips_tool_calls_for_text_only_assistant() {
     let model = test_model();
@@ -467,7 +456,6 @@ mod tests {
     assert!(messages[0].get("tool_calls").is_none());
   }
 
-  /// 场景：显式声明响应 schema 时下发 `response_format`；未声明时不写。
   #[test]
   fn build_writes_response_format_only_when_requested() {
     let model = test_model();
@@ -502,7 +490,6 @@ mod tests {
     assert!(body.get("response_format").is_none());
   }
 
-  /// 场景：三种简写工具选择策略的线格式映射。
   #[test]
   fn build_maps_simple_tool_choices() {
     let model = test_model();
@@ -546,8 +533,6 @@ mod tests {
     }
   }
 
-  /// 场景：`supports_usage_in_streaming = false` → 请求体无
-  /// `stream_options`（内网网关不认该字段直接 400 的痛点）。
   #[test]
   fn stream_options_omitted_when_usage_disabled() {
     let model = test_model();
@@ -562,8 +547,6 @@ mod tests {
     assert_eq!(body["stream"], true);
   }
 
-  /// 场景：输出上限字段名覆盖（显式 `max_completion_tokens`）与
-  /// `none`（不下发）。
   #[test]
   fn max_tokens_field_overrides() {
     let model = test_model();
@@ -601,7 +584,6 @@ mod tests {
     assert_eq!(body["max_output_tokens"], 128);
   }
 
-  /// 场景：`supports_strict_mode = false` → `response_format` 仍下发
   ///（schema 约束保留），但 strict 键省略。
   #[test]
   fn strict_omitted_when_disabled() {
@@ -629,8 +611,6 @@ mod tests {
     assert_eq!(json_schema["schema"], serde_json::json!({"type": "object"}));
   }
 
-  /// 场景：缺省 compat（`CompatConfig::default()`）的请求体与引入
-  /// 兼容开关前逐字段一致——防漂移核心断言。
   #[test]
   fn compat_defaults_preserve_behavior() {
     let model = test_model();

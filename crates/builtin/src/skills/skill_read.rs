@@ -92,7 +92,7 @@ impl AgentTool for SkillReadTool {
       .get(name)
       .ok_or_else(|| skill_not_found(name, &self.index.names()))?;
 
-    // 空正文照常返回，附一行提示（与其他工具空内容口径一致）
+    // 空正文照常返回，附一行提示（与其他工具空内容规则一致）
     let mut text = entry.content.clone();
     if text.trim().is_empty() {
       text.push_str("\n\n(This skill has an empty body.)");
@@ -138,9 +138,6 @@ mod tests {
     ]))
   }
 
-  /// 场景：按 name 取正文成功。
-  ///
-  /// 预期：输出正文原样返回。
   #[tokio::test]
   async fn returns_content_by_name() {
     let tool = create_skill_read_tool(sample_index());
@@ -151,9 +148,6 @@ mod tests {
     assert_eq!(first_text(&result), "Run shell commands");
   }
 
-  /// 场景：未知名。
-  ///
-  /// 预期：`tool.skill_not_found`，错误信息含可用技能名提示。
   #[tokio::test]
   async fn unknown_name_rejected() {
     let tool = create_skill_read_tool(sample_index());
@@ -165,9 +159,6 @@ mod tests {
     assert!(err.to_string().contains("bash"), "错误提示应列出可用技能名");
   }
 
-  /// 场景：name 缺失或非字符串。
-  ///
-  /// 预期：`tool.invalid_arguments`。
   #[tokio::test]
   async fn rejects_missing_or_non_string_name() {
     let tool = create_skill_read_tool(sample_index());
@@ -180,7 +171,6 @@ mod tests {
     }
   }
 
-  /// 场景：空正文技能返回附提示的空串，不报错。
   #[tokio::test]
   async fn empty_body_returns_with_hint() {
     let tool = create_skill_read_tool(sample_index());
@@ -191,7 +181,6 @@ mod tests {
     assert!(first_text(&result).contains("empty body"));
   }
 
-  /// 场景：执行模式为 Sequential。
   #[test]
   fn execution_mode_is_sequential() {
     let tool = create_skill_read_tool(sample_index());

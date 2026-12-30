@@ -97,9 +97,6 @@ impl SkillIndex {
 mod tests {
   use super::*;
 
-  /// 场景：从条目构造索引并按名读取。
-  ///
-  /// 预期：条目原样可取，names 按 name 升序返回。
   #[test]
   fn from_entries_indexes_by_name_in_order() {
     let index = SkillIndex::from_entries([
@@ -116,9 +113,6 @@ mod tests {
     assert_eq!(index.get("missing"), None);
   }
 
-  /// 场景：同名条目后写覆盖前写。
-  ///
-  /// 预期：索引长度保持 1，正文取最后一次插入值。
   #[test]
   fn duplicate_name_overwrites_previous_entry() {
     let mut index = SkillIndex::new();

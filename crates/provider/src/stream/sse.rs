@@ -63,7 +63,6 @@ impl SseParser {
     }
     self.buf.extend_from_slice(bytes);
 
-    // ===== 第一步：增量扫描行界，逐行消费 =====
     let mut frames = Vec::new();
     // 以 '\n' 为行界反复取行；'\r\n' 的 '\r' 在行处理时剥离。
     // 游标从上次停驻位置继续，长流下总扫描量为 O(n) 而非 O(n²)
@@ -81,7 +80,6 @@ impl SseParser {
       }
     }
 
-    // ===== 第二步：空间回收与行长度上限 =====
     // 已消费超过一半时一次性前移压缩，均摊成本 O(n)
     if self.scan * 2 > self.buf.len() {
       self.buf.drain(..self.scan);
@@ -198,9 +196,6 @@ impl SseParser {
 mod tests {
   use super::*;
 
-  /// 场景：标准帧 + 多行 data + 注释行 + 无空行末帧。
-  ///
-  /// 预期：注释被忽略，多行 data 以换行连接，EOF 冲刷出末帧。
   #[test]
   fn parser_handles_multiline_comments_and_final_frame() {
     let mut parser = SseParser::default();
@@ -219,9 +214,6 @@ mod tests {
     assert_eq!(tail[0].data, "{}");
   }
 
-  /// 场景：纯 event 无 data 的心跳帧。
-  ///
-  /// 预期：不成帧，避免被当作空载荷误判。
   #[test]
   fn parser_drops_event_without_data() {
     let mut parser = SseParser::default();
@@ -229,10 +221,6 @@ mod tests {
     assert!(parser.finish().is_empty());
   }
 
-  /// 场景：恶意提供方持续发送无换行超长行。
-  ///
-  /// 预期：行缓冲超过 [`MAX_LINE_BYTES`] 即置溢出标志、清空缓冲，
-  /// 后续 feed / finish 不再产出任何帧。
   #[test]
   fn oversized_line_triggers_overflow() {
     let mut parser = SseParser::default();
@@ -249,10 +237,6 @@ mod tests {
     assert!(parser.buf.is_empty());
   }
 
-  /// 场景：多行 data 累积超过单帧上限。
-  ///
-  /// 预期：data 载荷超过 [`MAX_FRAME_DATA_BYTES`] 即置溢出标志；
-  /// 行本身未超上限时该场景由帧上限兜底。
   #[test]
   fn oversized_frame_data_triggers_overflow() {
     let mut parser = SseParser::default();

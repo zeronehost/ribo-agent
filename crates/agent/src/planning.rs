@@ -375,8 +375,6 @@ mod tests {
     })
   }
 
-  // 场景：模型按需调用 plan 工具并给出合法 goal + steps。
-  // 预期：输出单文本块 Markdown（目标 + 编号步骤），无附加细节。
   #[tokio::test]
   async fn plan_tool_renders_markdown() {
     let tool = PlanTool::new();
@@ -395,8 +393,6 @@ mod tests {
     assert!(result.details.is_none());
   }
 
-  // 场景：模型提交带状态的 JSON 对象步骤，随后更新状态。
-  // 预期：每步渲染对应状态标记，旧字符串数组兼容为 pending。
   #[tokio::test]
   async fn plan_tool_renders_statused_steps() {
     let tool = PlanTool::new();
@@ -429,8 +425,6 @@ mod tests {
     );
   }
 
-  // 场景：工具声明的 schema 约束 goal 与对象/字符串步骤。
-  // 预期：必填字段、非空步骤、状态枚举、附加字段禁止均在 schema 中锁定。
   #[test]
   fn plan_tool_schema_binds_goal_and_steps() {
     let schema = PlanTool::new().schema;
@@ -457,8 +451,6 @@ mod tests {
     );
   }
 
-  // 场景：ToolManager 用 schema 编译器校验 plan 入参。
-  // 预期：对象与字符串步骤均通过；未知状态、空标题与多余字段被拒绝。
   #[test]
   fn plan_tool_schema_validator_accepts_both_step_forms() {
     let schema = PlanTool::new().schema;
@@ -493,8 +485,6 @@ mod tests {
     })));
   }
 
-  // 场景：绕过 ToolManager 直接传非法入参。
-  // 预期：返回 tool.invalid_arguments（防御路径，不计熔断）。
   #[tokio::test]
   async fn plan_tool_rejects_invalid_arguments() {
     let tool = PlanTool::new();
@@ -516,9 +506,6 @@ mod tests {
     }
   }
 
-  // 场景：进度注入与反思共用 plan_markdown_text 识别计划。
-  // 预期：成功的 plan 工具结果与历史纯文本助手计划均可识别；
-  // 其他工具输出、失败工具结果、普通助手回复不识别。
   #[test]
   fn plan_markdown_text_recognizes_tool_result_and_assistant() {
     let plan = "## 目标\n\n整理目录\n\n## 步骤\n\n1. 列出文件\n";

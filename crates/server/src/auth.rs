@@ -65,8 +65,6 @@ mod tests {
     headers
   }
 
-  // 场景：命中摘要表。
-  // 预期：返回对应用户标识。
   #[test]
   fn valid_token_returns_actor() {
     let config = config_with_tokens(&[("secret", "alice")]);
@@ -75,8 +73,6 @@ mod tests {
     assert_eq!(actor, "alice");
   }
 
-  // 场景：未命中（错 token / 非 Bearer / 缺头）。
-  // 预期：统一 401 与 auth.invalid，不区分失败原因给客户端可辨差异。
   #[test]
   fn invalid_auth_variants_reject() {
     let config = config_with_tokens(&[("secret", "alice")]);
@@ -96,8 +92,6 @@ mod tests {
     assert!(authenticate(&HeaderMap::new(), &config).is_err());
   }
 
-  // 场景：token 带首尾空白。
-  // 预期：trim 后正常命中。
   #[test]
   fn token_is_trimmed() {
     let config = config_with_tokens(&[("secret", "alice")]);
@@ -106,8 +100,6 @@ mod tests {
     assert_eq!(actor, "alice");
   }
 
-  // 场景：大 token 表下查表仍然正确（摘要唯一性）。
-  // 预期：多 token 各自命中对应用户。
   #[test]
   fn large_token_table_lookup() {
     let tokens: Vec<(String, String)> = (0..200)

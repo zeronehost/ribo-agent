@@ -1,19 +1,19 @@
-//! 渲染辅助：气泡折行（自折行真值）/ 行数缓存刷新 / Markdown 栅栏处理。
+//! 渲染辅助：气泡折行（自折行实际值）/ 行数缓存刷新 / Markdown 栅栏处理。
 
 use crate::collapse::{
   CollapseSessionState, collapse_panel_for_bubble, collapse_session_state,
 };
 use crate::state::{AppState, ChatBubble, ChatBubbleBody};
 
-/// 渲染区默认宽度兜底（首次 draw 前的估算口径）。
+/// 渲染区默认宽度兜底（首次 draw 前的估算规则）。
 pub const FALLBACK_WIDTH: u16 = 80;
 
 /// 按显示宽度把单行文本折成视觉行（字符级贪心，CJK 宽字符友好）。
 ///
-/// **渲染与行数估算共用的唯一折行真值**——`DialogView` 渲染时用它把
+/// **渲染与行数估算共用的唯一折行实际值**——`DialogView` 渲染时用它把
 /// 逻辑行折成视觉行（Paragraph 不再启用 WordWrapper），行数缓存、滚动
 /// 偏移与实际渲染因此严格一致，根治「内容多时尾部渲染不出来」的
-/// 口径漂移（此前渲染走 ratatui WordWrapper 按词折、估算走 div_ceil
+/// 规则漂移（此前渲染走 ratatui WordWrapper 按词折、估算走 div_ceil
 /// 按字符硬折，两套逻辑永远存在漂移）。
 pub fn hard_wrap(text: &str, width: usize) -> Vec<String> {
   let width = width.max(4);
@@ -45,7 +45,7 @@ pub fn hard_wrap(text: &str, width: usize) -> Vec<String> {
 ///
 /// 浮层滚动渲染与此前的高度估算共用本函数——行数、裁切、偏移全部
 /// 基于同一份折行结果，杜绝「估算是一套折行、渲染是另一套」导致
-/// 尾部内容被裁掉的问题（对话区 `hard_wrap` 同款口径）。
+/// 尾部内容被裁掉的问题（对话区 `hard_wrap` 同款规则）。
 pub fn wrapped_text_rows(text: &str, width: usize) -> Vec<String> {
   if text.is_empty() {
     return vec![String::new()];
@@ -61,7 +61,7 @@ fn logical_wrapped_rows(text: &str, width: usize) -> usize {
   wrapped_text_rows(text, width).len()
 }
 
-/// Assistant 正文段折行后的视觉行数（Markdown 栅栏拆分口径，与
+/// Assistant 正文段折行后的视觉行数（Markdown 栅栏拆分规则，与
 /// `DialogView` 的 `markdown_lines` 渲染一一对应）。
 ///
 /// 代码段 = ```lang 行 + 代码体逐行 + ``` 行；非代码段去掉栅栏分隔
@@ -97,7 +97,7 @@ pub fn is_empty_assistant(bubble: &ChatBubble) -> bool {
 }
 
 /// 与 `DialogView` 的 `bubble_lines`（自折行渲染）**共用 `hard_wrap`**，
-/// 行数与实际渲染严格一致——这是滚动偏移与粘底的唯一真值。
+/// 行数与实际渲染严格一致——滚动偏移与粘底据此计算。
 pub fn bubble_line_count(
   bubble: &ChatBubble,
   width: u16,
@@ -111,7 +111,7 @@ pub fn bubble_line_count(
   let width = usize::from(width_u16);
   let mut count = 0usize;
   // Collapse 折叠面板（Thinking / ToolResult）与 DialogView::bubble_lines
-  // 共用同一份视觉行真值
+  // 共用份视觉行数
   if let Some(panel) = collapse_panel_for_bubble(bubble, expanded, session) {
     return panel.lines(width_u16).len() + 1;
   }
@@ -132,7 +132,7 @@ pub fn bubble_line_count(
       unreachable!("collapse panels handled above")
     }
     ChatBubbleBody::Compaction { failed } => {
-      // 前缀与文案常量与渲染端 bubble_lines 共用（口径一致）
+      // 前缀与文案常量与渲染端 bubble_lines 共用（规则一致）
       count += hard_wrap(ChatBubbleBody::COMPACTION_PREFIX, width).len();
       let text = if *failed {
         ChatBubbleBody::COMPACTION_FAILED_TEXT
@@ -180,7 +180,7 @@ pub fn format_compact_tokens(tokens: usize) -> String {
   }
 }
 
-/// 文本块聚合：Text 块按序拼接（与 CLI render 口径一致的最小实现）。
+/// 文本块聚合：Text 块按序拼接（与 CLI render 规则一致的最小实现）。
 pub fn join_text(content: &[ra_core::message::Content]) -> String {
   content
     .iter()
@@ -298,8 +298,6 @@ mod tests {
     ChatBubble { id: 0, body }
   }
 
-  // 场景：token 大数紧凑显示。
-  // 预期：<1000 原样；K/M 一位小数；999_999 进位为 1.0M。
   #[test]
   fn format_compact_tokens_uses_k_and_m() {
     assert_eq!(format_compact_tokens(0), "0");
@@ -315,8 +313,6 @@ mod tests {
     assert_eq!(format_compact_tokens(13_885_000), "13.9M");
   }
 
-  // 场景：ASCII 短文本按前缀 + 正文 + 分隔空行计行。
-  // 预期：前缀 1 + 正文 1 + 分隔 1 = 3 行。
   #[test]
   fn ascii_short_text_counts_two_lines() {
     let b = bubble(ChatBubbleBody::User("ok".to_string()));
@@ -326,9 +322,6 @@ mod tests {
     );
   }
 
-  // 场景：CJK 宽字符按显示宽度折行（宽度 2/字符）。
-  // 预期：40 汉字 = 80 列 → 正文 1 行，总行 = 前缀 1 + 正文 1 + 分隔 1 = 3；
-  // 81 汉字 = 162 列 → 正文 3 行，总行 = 1 + 3 + 1 = 5。
   #[test]
   fn cjk_counts_by_display_width() {
     let b = bubble(ChatBubbleBody::User("汉".repeat(40)));
@@ -343,7 +336,6 @@ mod tests {
     );
   }
 
-  // 场景：空正文占 1 行 + 前缀 + 分隔 = 3 行。
   #[test]
   fn empty_body_counts_one_line() {
     let b = bubble(ChatBubbleBody::User(String::new()));
@@ -353,7 +345,6 @@ mod tests {
     );
   }
 
-  // 场景：ensure_closed_fence 补闭合不影响原文。
   #[test]
   fn ensure_closed_fence_only_for_render() {
     let (fixed, closed) = ensure_closed_fence("a\n```rust\ncode");
@@ -364,7 +355,6 @@ mod tests {
     assert_eq!(same, "no fence");
   }
 
-  // 场景：栅栏切分（语言标记 + 栅栏外文本，含 is_code 标志）。
   #[test]
   fn split_markdown_fences_splits_segments() {
     let segments = split_markdown_fences("pre\n```rust\ncode\n```\npost");
@@ -374,7 +364,6 @@ mod tests {
     assert_eq!(segments[2], ("", "\npost", false));
   }
 
-  // 场景：无栅栏文本单段且非代码。
   #[test]
   fn split_markdown_fences_plain_text() {
     let segments = split_markdown_fences("just text");
@@ -382,7 +371,6 @@ mod tests {
     assert_eq!(segments[0], ("", "just text", false));
   }
 
-  // 场景：refresh_line_cache 宽度变化才重算（缓存命中）。
   #[test]
   fn refresh_line_cache_respects_width() {
     let mut state = AppState::new(

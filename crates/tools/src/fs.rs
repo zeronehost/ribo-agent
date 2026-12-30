@@ -482,9 +482,6 @@ mod tests {
     (tmp, root)
   }
 
-  /// 场景：resolve 接受根内相对路径（含 `.` 与段内 `..` 中和）。
-  ///
-  /// 预期："."、"sub"、"sub/deeper"、"a/../b" 均解析成功且仍在根内。
   #[test]
   fn resolve_allows_paths_inside_root() {
     let (_tmp, root) = fs_root("resolve-ok");
@@ -499,10 +496,6 @@ mod tests {
     }
   }
 
-  /// 场景：resolve 拒绝越界路径。
-  ///
-  /// 预期："../x"、"a/../../x" 与指向根外的绝对路径均返回
-  /// `tool.invalid_arguments`。
   #[test]
   fn resolve_rejects_paths_escaping_root() {
     let (_tmp, root) = fs_root("resolve-escape");
@@ -519,10 +512,6 @@ mod tests {
     assert_eq!(err.code(), INVALID_ARGUMENTS);
   }
 
-  /// 场景：越界绝对路径与词法 `..` 逃逸的错误原因可区分。
-  ///
-  /// 预期：两者都保留稳定主句，并各自附带越界原因，便于区分
-  /// 上游参数污染导致的截断绝对路径与真实路径遍历尝试。
   #[test]
   fn resolve_distinguishes_escape_reasons() {
     let (_tmp, root) = fs_root("escape-reasons");
@@ -552,9 +541,6 @@ mod tests {
     assert!(err.to_string().contains(ESCAPE_TRAVERSAL), "got: {err}");
   }
 
-  /// 场景：主沙箱内 `.ribo/` 内部子树（trusted_keys.json、
-  /// sessions/ 等）读写均被拒——黑名单，签名公钥 / 会话 / 插件
-  /// 对模型不可见。
   #[test]
   fn ribo_internal_subtree_is_forbidden() {
     let (_tmp, root) = fs_root("ribo-forbidden");
@@ -598,9 +584,6 @@ mod tests {
     }
   }
 
-  /// 场景：新建文件（目标不存在）路径解析。
-  ///
-  /// 预期：最近存在祖先为沙箱根，尾部拼回后仍在根内，解析成功。
   #[test]
   fn resolve_allows_new_file_under_existing_parent() {
     let (_tmp, root) = fs_root("new-file");
@@ -610,9 +593,6 @@ mod tests {
     assert_eq!(resolved, root.root().join("not-yet-created.txt"));
   }
 
-  /// 场景：沙箱内的符号链接指向沙箱外目录（物理逃逸）。
-  ///
-  /// 预期：词法合法但 canonicalize 后逃出根 → `tool.invalid_arguments`。
   #[test]
   fn resolve_rejects_symlink_escape() {
     let tmp = TempRoot::new("symlink-escape");
@@ -644,10 +624,6 @@ mod tests {
     let _ = std::fs::remove_dir_all(&outside);
   }
 
-  /// 场景：`dataset://` 前缀经具名域根解析，域间不渗透。
-  ///
-  /// 预期：正常相对路径解析到具名域内；未知 scheme 与域间交叉引用
-  /// （在 dataset 域用 `company://`）均被拒绝。
   #[test]
   fn named_root_scheme_resolves_within_domain() {
     let main_tmp = TempRoot::new("named-main");
@@ -688,7 +664,6 @@ mod tests {
     );
   }
 
-  /// 场景：具名域内 `..` / 绝对路径词法拒绝（每域一遍）。
   #[test]
   fn named_root_rejects_escaping_domain_paths() {
     let main_tmp = TempRoot::new("named-escape-main");
@@ -709,7 +684,6 @@ mod tests {
     }
   }
 
-  /// 场景：只读域写入被拒（`plugin.plugin_forbidden`），可写域放行。
   #[test]
   fn named_root_read_only_rejects_writes() {
     let main_tmp = TempRoot::new("named-ro-main");
@@ -734,7 +708,6 @@ mod tests {
     assert!(root.resolve_for_write("local.txt", "write").is_ok());
   }
 
-  /// 场景：具名域内符号链接指向域外 → 物理归属校验拒绝。
   #[test]
   fn named_root_rejects_symlink_escape() {
     let main_tmp = TempRoot::new("named-link-main");
@@ -765,9 +738,6 @@ mod tests {
     let _ = std::fs::remove_dir_all(&outside);
   }
 
-  /// 场景：detect_image_mime 按魔数识别 PNG/JPEG/GIF/WebP。
-  ///
-  /// 预期：四种魔数分别命中对应 MIME；RIFF 非 WEBP 与普通文本返回 None。
   #[test]
   fn detect_image_mime_recognizes_supported_magics() {
     assert_eq!(detect_image_mime(b"\x89PNG\r\n\x1a\n"), Some("image/png"));
@@ -787,9 +757,6 @@ mod tests {
     assert_eq!(detect_image_mime(b"plain text file"), None);
   }
 
-  /// 场景：check_cancel 对已取消上下文返回取消错误。
-  ///
-  /// 预期：取消态 ctx → `tool.cancelled`；未取消 ctx → Ok(())。
   #[test]
   fn check_cancel_maps_cancelled_signal_to_error() {
     let token = CancellationToken::new();

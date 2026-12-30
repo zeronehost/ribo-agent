@@ -297,10 +297,6 @@ mod tests {
     }
   }
 
-  /// 场景：目录递归搜索命中行。
-  ///
-  /// 预期：输出为 "code.txt:1: hello rust"（path:line: text 格式，
-  /// 相对路径 + 1 起始行号 + trim 后的行文本）。
   #[tokio::test]
   async fn grep_reports_path_line_text() {
     let (tmp, tool) = grep_tool("grep-hit");
@@ -318,9 +314,6 @@ mod tests {
     assert_eq!(first_text(&result), "code.txt:1: hello rust");
   }
 
-  /// 场景：非法正则。
-  ///
-  /// 预期：未闭合分组 "(" → `tool.invalid_arguments`。
   #[tokio::test]
   async fn invalid_regex_maps_to_invalid_arguments() {
     let (_tmp, tool) = grep_tool("grep-bad");
@@ -335,9 +328,6 @@ mod tests {
     assert_eq!(err.code(), INVALID_ARGUMENTS);
   }
 
-  /// 场景：无命中。
-  ///
-  /// 预期：输出 "(no matches)"，不视为错误。
   #[tokio::test]
   async fn no_match_yields_placeholder() {
     let (tmp, tool) = grep_tool("grep-empty");

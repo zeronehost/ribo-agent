@@ -1,7 +1,7 @@
 //! 分支拓扑辅助：祖先链回溯与最近公共祖先（LCA）。
 //!
 //! harness 内私有模块：[`rollback`](crate::Harness::rollback) 与
-//! `prompt_messages_from` 的叶切换共用同一套祖先链逻辑，避免两处
+//! `prompt_messages_from` 的叶切换共用套祖先链逻辑，避免两处
 //! 各写一套遍历。节点图直接来自 `list_nodes` 的文件序快照。
 
 use std::collections::{HashMap, HashSet};
@@ -10,7 +10,7 @@ use crate::session_store::MessageNode;
 
 /// 从 `leaf_id` 沿 `parent_id` 回溯祖先链（根 → 叶顺序）。
 ///
-/// 叶不存在返回 `None`；环以 visited 集合防死循环（与回放口径一致：
+/// 叶不存在返回 `None`；环以 visited 集合防死循环（与回放规则一致：
 /// 回放侧以文件序防环，此处以 id 集合兜底）。
 pub(crate) fn ancestor_path<'a>(
   nodes: &'a [MessageNode],

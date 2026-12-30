@@ -385,7 +385,6 @@ mod tests {
 
   // 规则匹配语义
 
-  /// 场景：规则按声明顺序匹配——精确规则在前不被通配覆盖。
   #[test]
   fn rules_match_in_declaration_order() {
     let mut route = RouteMap::default();
@@ -424,7 +423,6 @@ mod tests {
     assert_eq!(out.reason, None);
   }
 
-  /// 场景：通配规则在前 → 后序精确规则 shadowed，实际命中通配。
   #[test]
   fn wildcard_first_shadows_later_precise_rule() {
     let mut route = RouteMap::default();
@@ -462,7 +460,6 @@ mod tests {
     assert_eq!(ids(&out), vec!["other/m1"]);
   }
 
-  /// 场景：targets 多元素按序尝试产出有序候选；混合两形态。
   #[test]
   fn targets_produce_ordered_candidates_mixed_forms() {
     let mut route = RouteMap::default();
@@ -493,7 +490,6 @@ mod tests {
     assert_eq!(out.reason, None);
   }
 
-  /// 场景：`{ provider }` 形态两级解析——同名直命中。
   #[test]
   fn provider_target_resolves_same_name_first() {
     let mut route = RouteMap::default();
@@ -513,7 +509,6 @@ mod tests {
     assert_eq!(ids(&out), vec!["p2/m1"]);
   }
 
-  /// 场景：`model` 含 `/`（OpenRouter 场景）的结构化匹配无歧义。
   #[test]
   fn model_id_with_slash_matches_structurally() {
     let mut route = RouteMap::default();
@@ -540,7 +535,6 @@ mod tests {
     assert_eq!(ids(&out), vec!["backup/glm-4.5-flash"]);
   }
 
-  /// 场景：规则全落空（无命中规则）→ 零候选 + no_candidates_configured。
   #[test]
   fn no_matching_rule_yields_no_candidates_reason() {
     let route = RouteMap::default();
@@ -551,7 +545,6 @@ mod tests {
     assert_eq!(out.reason, Some(DegradeReason::NoCandidatesConfigured));
   }
 
-  /// 场景：不可降级错误 → 空结果且 reason 为 None（调用方 gate）。
   #[test]
   fn not_degradable_error_returns_empty_without_reason() {
     let route = RouteMap::default();
@@ -568,7 +561,6 @@ mod tests {
 
   // 隐式链
 
-  /// 场景：隐式同 provider 链按声明序产出（先于 fallback 规则候选）。
   #[test]
   fn implicit_same_provider_chain_first() {
     let mut route = RouteMap::default();
@@ -598,8 +590,6 @@ mod tests {
     assert_eq!(ids(&out), vec!["p1/m2", "p1/m3", "p2/m9"]);
   }
 
-  /// 场景：AUTH_FAILED 跳过隐式同 provider 链与 `{ provider }` 形态，
-  /// 但 `{ provider, model }` 显式形态仍尝试。
   #[test]
   fn auth_failed_skips_implicit_and_provider_targets() {
     let mut route = RouteMap::default();
@@ -654,7 +644,6 @@ mod tests {
 
   // 窗口过滤
 
-  /// 场景：窗口过滤边界——`window == min` 通过，`window < min` 滤除。
   #[test]
   fn window_filter_boundary() {
     let mut route = RouteMap::default();
@@ -684,7 +673,6 @@ mod tests {
     assert_eq!(out.reason, None);
   }
 
-  /// 场景：候选全被窗口过滤 → `candidates_window_too_small`。
   #[test]
   fn all_candidates_window_filtered_yields_reason() {
     let mut route = RouteMap::default();
@@ -706,7 +694,6 @@ mod tests {
     assert_eq!(out.reason, Some(DegradeReason::CandidatesWindowTooSmall));
   }
 
-  /// 场景：`min_context_window = 0` 不过滤（默认行为不变）。
   #[test]
   fn zero_min_context_window_disables_filter() {
     let mut route = RouteMap::default();
@@ -728,7 +715,6 @@ mod tests {
 
   // 去重与防御
 
-  /// 场景：去重防环（A → B → A 不产出自我映射）。
   #[test]
   fn dedup_and_no_self_mapping() {
     let mut route = RouteMap::default();
@@ -758,7 +744,6 @@ mod tests {
     assert_eq!(ids(&out), vec!["p2/m1"]);
   }
 
-  /// 场景：目标 provider models 为空 → 该 target 产出零候选（防御分支）。
   #[test]
   fn empty_target_provider_models_yields_nothing() {
     let mut route = RouteMap::default();
@@ -787,7 +772,6 @@ mod tests {
 
   // shadowing 判定伪码
 
-  /// 场景：shadows 判定——通配覆盖精确、精确不覆盖通配、完全重复覆盖。
   #[test]
   fn shadows_matrix() {
     let wildcard = FallbackMatch {

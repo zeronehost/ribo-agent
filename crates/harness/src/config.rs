@@ -55,7 +55,7 @@ impl HarnessConfig {
 /// 上下文装配配置。
 #[derive(Debug, Clone, PartialEq)]
 pub struct ContextConfig {
-  /// 压缩配置（装配时以本字段为运行期真值）。
+  /// 压缩配置（装配时以本字段为运行期实际值）。
   pub compaction: CompactionConfig,
   /// 是否在系统提示中注入环境段（工作目录 / 平台）。
   pub include_environment: bool,

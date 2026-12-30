@@ -79,7 +79,7 @@ pub struct WebhookPayload {
   pub event: &'static str,
   /// 会话键。
   pub session_key: String,
-  /// 事件时间戳（毫秒，与转录消息时间戳同源 i64 口径）。
+  /// 事件时间戳（毫秒，与转录消息时间戳同源 i64 规则）。
   pub timestamp: i64,
   /// 结束原因（`LoopOutcome` 的 snake_case 序列化层拼写）。
   pub status: &'static str,
@@ -118,7 +118,7 @@ fn stats_from_messages(messages: &[ra_core::message::Message]) -> WebhookStats {
 /// 私网 / 回环 / 链路本地地址判定（v4 与 v6 覆盖同一语义）。
 ///
 /// 手写 octets 判定而非依赖 `is_global` 等不稳定 API；公开给装配层
-/// 复用（装配期校验与投递前复验共用同一判定，避免两套口径）。
+/// 复用（装配期校验与投递前复验共用判定，避免两套规则）。
 pub fn is_restricted_addr(ip: IpAddr) -> bool {
   match ip {
     IpAddr::V4(v4) => {
@@ -495,9 +495,6 @@ mod tests {
     }
   }
 
-  // 场景：payload 白名单字段恰为五个，stats 只含纯统计。
-  // 预期：无消息正文 / 工具参数 / 模型名 / URL 字段；status 为
-  // snake_case；消息与工具计数正确。
   #[test]
   fn payload_is_pure_stats_whitelist() {
     let stats = WebhookStats {
@@ -538,8 +535,6 @@ mod tests {
     assert!(stat_keys.contains(&"duration_ms"));
   }
 
-  // 场景：status 取自 outcome 的序列化层拼写。
-  // 预期：completed / aborted / failed 三种映射。
   #[test]
   fn payload_status_maps_outcome_snake_case() {
     for (outcome, expected) in [
@@ -561,9 +556,6 @@ mod tests {
     }
   }
 
-  // 场景：stats_from_messages 按消息种类计数。
-  // 预期：user + assistant + tool_result 三条 → message_count 3、
-  // tool_call_count 1。
   #[test]
   fn stats_from_messages_counts_tool_results() {
     let tool_result = ra_core::message::ToolResultMessage {
@@ -587,10 +579,6 @@ mod tests {
     assert_eq!(stats.tool_call_count, 1);
   }
 
-  // 场景：私网 / 回环 / 链路本地地址判定及 IPv4-mapped IPv6 归一化。
-  // 预期：V4 覆盖 127/8、10/8、172.16/12、192.168/16、169.254/16、
-  // 100.64/10 与 0.0.0.0（不覆盖 0.0.0.1）；V6 的 ::1 / :: 与 mapped
-  // 受限地址全部命中；公网样例不命中。
   #[test]
   fn restricted_addr_detection() {
     let restricted = [
@@ -702,8 +690,6 @@ mod tests {
     );
   }
 
-  // 场景：AgentEnd 触发一次投递且 payload 完整。
-  // 预期：服务端收到恰一个请求，body 含白名单字段与 session_key。
   #[tokio::test]
   async fn agent_end_triggers_single_delivery() {
     let server = MockServer::start(vec!["HTTP/1.1 200 OK"], None);
@@ -716,8 +702,6 @@ mod tests {
     assert_eq!(server.count(), 1, "AgentEnd 恰好触发一次投递");
   }
 
-  // 场景：非终态事件不触发投递。
-  // 预期：AgentStart / TurnStart 等事件零请求。
   #[tokio::test]
   async fn non_terminal_events_do_not_deliver() {
     let server = MockServer::start(vec!["HTTP/1.1 200 OK"], None);
@@ -731,8 +715,6 @@ mod tests {
     assert_eq!(server.count(), 0, "非终态事件不应投递");
   }
 
-  // 场景：500 先失败一次再成功。
-  // 预期：max_retries 2 → 请求 2 次（500 重试后 200），不再继续请求。
   #[tokio::test]
   async fn server_error_retries_then_succeeds() {
     let server = MockServer::start(
@@ -750,8 +732,6 @@ mod tests {
     assert_eq!(server.count(), 2, "成功后不应再重试");
   }
 
-  // 场景：端点恒 500，重试耗尽后放弃。
-  // 预期：max_retries 2 → 请求恰 3 次（1 首投 + 2 重试），主流程不报错。
   #[tokio::test]
   async fn server_error_exhausts_retries() {
     let server =
@@ -766,8 +746,6 @@ mod tests {
     assert_eq!(server.count(), 3, "重试次数应恰为 max_retries + 1");
   }
 
-  // 场景：4xx 不重试。
-  // 预期：端点恒 400 → 请求恰 1 次。
   #[tokio::test]
   async fn client_error_does_not_retry() {
     let server = MockServer::start(vec!["HTTP/1.1 400 Bad Request"], None);
@@ -781,9 +759,6 @@ mod tests {
     assert_eq!(server.count(), 1, "4xx 不应重试");
   }
 
-  // 场景：端点不可达（连接拒绝）按配置次数重试后放弃。
-  // 预期：请求尝试次数 = max_retries + 1（连接失败可观测为重试耗尽
-  // 日志；这里断言不 panic、不向上传播）。用无人监听的端口。
   #[tokio::test]
   async fn unreachable_endpoint_retries_then_gives_up() {
     // 占住一个端口再释放，得到一个必然连接拒绝的端点
@@ -799,10 +774,6 @@ mod tests {
     tokio::time::sleep(Duration::from_millis(200)).await;
   }
 
-  // 场景：DNS 复验——装配期放行（allow_private_hosts）、但 host 解析到
-  // 回环地址时投递被丢弃。
-  // 预期：allow_private_hosts=false + host=localhost（解析到 127.0.0.1）
-  // → 不发起 HTTP 请求。
   #[tokio::test]
   async fn dns_recheck_drops_restricted_resolution() {
     let server = MockServer::start(vec!["HTTP/1.1 200 OK"], None);
@@ -821,8 +792,6 @@ mod tests {
     );
   }
 
-  // 场景：两个 session 的事件各自投递，payload 的 session_key 不串。
-  // 预期：两个端点各收一个对应 session 的 payload。
   #[tokio::test]
   async fn sessions_do_not_cross_talk() {
     let server_a = MockServer::start(vec!["HTTP/1.1 200 OK"], None);
@@ -842,8 +811,6 @@ mod tests {
     wait_for(&server_b.requests, 1).await;
   }
 
-  // 场景：队列满载丢最旧。
-  // 预期：端点挂起时连续投递超过容量，最终处理的是最新事件
   //（首个 payload 被丢弃）；事件分发（observe）始终不阻塞。
   #[tokio::test]
   async fn queue_full_drops_oldest_without_blocking() {
@@ -873,10 +840,6 @@ mod tests {
     wait_for(&server.requests, 1).await;
   }
 
-  // 场景：网络错误日志不得携带完整 URL 与 query 鉴权值。
-  // 预期：真实 reqwest 连接错误经 safe_network_error 剥离后，写入日志的
-  // 文本不含 "://" 与 query token。直接捕获 tracing 事件在并行测试中
-  // 会因 callsite interest 缓存竞态漏采，因此固定纯函数输出。
   #[tokio::test]
   async fn network_error_log_does_not_leak_url_or_query_token() {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
@@ -898,9 +861,6 @@ mod tests {
     assert!(!safe.contains("secret-xyz"), "{safe}");
   }
 
-  // 场景：allow_private_hosts = true 时投递前复验跳过。
-  // 预期：host=localhost（解析到回环）仍构造成功且 mock server 收到
-  // 一次投递，与 false 时的 dns_recheck_drops_restricted_resolution 对照。
   #[tokio::test]
   async fn allow_private_hosts_skips_dns_recheck() {
     let server = MockServer::start(vec!["HTTP/1.1 200 OK"], None);

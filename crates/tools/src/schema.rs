@@ -81,9 +81,6 @@ mod tests {
     compile_validator(&schema).expect("strict object schema should compile")
   }
 
-  /// 场景：合法参数通过校验。
-  ///
-  /// 预期：满足必填与类型的入参返回 Ok(())。
   #[test]
   fn valid_arguments_pass() {
     let validator = strict_object_validator();
@@ -91,9 +88,6 @@ mod tests {
       .expect("valid arguments should pass");
   }
 
-  /// 场景：类型错误 / 缺必填 / 多余字段均被拒绝。
-  ///
-  /// 预期：三种违规入参都返回 `tool.invalid_arguments`。
   #[test]
   fn invalid_arguments_are_rejected() {
     let validator = strict_object_validator();
@@ -123,9 +117,6 @@ mod tests {
     assert_eq!(err.code(), INVALID_ARGUMENTS);
   }
 
-  /// 场景：Schema 本身非法 → 编译失败。
-  ///
-  /// 预期：`compile_validator` 返回 `tool.invalid_arguments`。
   #[test]
   fn invalid_schema_fails_to_compile() {
     // "type" 关键字取值非字符串，不符合 JSON Schema 规范
@@ -134,10 +125,6 @@ mod tests {
     assert_eq!(err.code(), INVALID_ARGUMENTS);
   }
 
-  /// 场景：校验错误聚合最多展示前 5 条。
-  ///
-  /// 预期：6 个字段全部类型错误时，错误消息按 "; " 拆分恰好 5 段
-  /// （`iter_errors` 的 `take(5)` 截断，避免错误信息无限膨胀）。
   #[test]
   fn validation_errors_capped_at_five_entries() {
     // 6 个字段全部声明为 integer，入参全部传字符串 → 产生 6 条类型错误

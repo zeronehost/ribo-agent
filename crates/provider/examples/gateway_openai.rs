@@ -331,8 +331,6 @@ async fn run_offline() {
   tracing::info!("offline demo mode: using local stubs");
   let ctx = Context::default();
 
-  // 场景 1：正常 SSE 流
-  // 服务桩返回两段文本增量 + [DONE]；网关建流成功后由消费端逐事件读取。
   println!("\n===== 场景 1：网关建流成功（SSE 增量）=====");
   let addr = serve_once(sse_success_body()).await;
   tracing::info!(
@@ -355,9 +353,6 @@ async fn run_offline() {
     .expect("网关应建流成功");
   consume(stream).await;
 
-  // 场景 2：建流错误（HTTP 429 → RATE_LIMITED）
-  // 服务桩返回 429；适配器映射为 RATE_LIMITED（可降级），网关无降级
-  // 路由可用，重试耗尽后上抛最后一次错误并附降级链摘要。
   println!("\n===== 场景 2：建流错误（HTTP 429）=====");
   let err_body =
     r#"{"error":{"message":"insufficient quota","type":"insufficient_quota"}}"#;

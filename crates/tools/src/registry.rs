@@ -190,10 +190,6 @@ mod tests {
     }
   }
 
-  /// 场景：注册后按名命中，schemas() 按名称字典序稳定排序。
-  ///
-  /// 预期：get 命中已注册工具、未注册名称返回 None；schemas 名称
-  /// 序列与插入顺序无关，恒为字典序。
   #[test]
   fn register_then_get_hit_and_schemas_sorted() {
     let registry = ToolRegistry::new();
@@ -221,10 +217,6 @@ mod tests {
     assert_eq!(names, vec!["alpha", "beta", "gamma"]);
   }
 
-  /// 场景：重复注册同名工具被拒绝且原实例未被覆盖。
-  ///
-  /// 预期：第二次注册返回 `tool.already_registered`；get 仍返回
-  /// 第一个实例（Arc 指针相等）。
   #[test]
   fn duplicate_registration_keeps_first_instance() {
     let registry = ToolRegistry::new();
@@ -245,10 +237,6 @@ mod tests {
     );
   }
 
-  /// 场景：注销已注册工具与注销不存在的工具。
-  ///
-  /// 预期：注销后 get 为 None 且注册表为空；再次注销返回
-  /// `tool.not_found`。
   #[test]
   fn unregister_removes_tool_and_reports_missing() {
     let registry = ToolRegistry::new();

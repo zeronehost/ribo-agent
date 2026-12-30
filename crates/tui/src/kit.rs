@@ -9,7 +9,7 @@
 //!   `use_future` 常驻任务订阅 `AgentEvent` / 审批 / spinner，
 //!   `use_event_handler` 接管键盘事件并写入 `State` 唤醒重绘；
 //! - `RootView` 手写 `Component` 桥：按既有 `RootLayout` 几何切分区域，
-//!   复用折行真值与各 `View::render`，保证行为零回归。
+//!   复用折行实际值与各 `View::render`，保证行为零回归。
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -443,7 +443,7 @@ async fn exit_flow(
   lifecycle::finish_exit(0);
 }
 
-/// 视图根组件：手写 `Component` 桥，复用 `RootLayout` 几何与折行真值。
+/// 视图根组件：手写 `Component` 桥，复用 `RootLayout` 几何与折行实际值。
 ///
 /// 每帧绘制前用 `drawer.area.width` 同步 `dialog_width` 并刷新行数缓存
 ///（与旧 `App::draw` 同一宽度等式，保证尾部渲染与 CJK 光标不错位）。
@@ -500,7 +500,7 @@ impl Component for RootView {
 #[cfg(test)]
 mod kit_tests {
   //! 离屏渲染契约测试：`test-util::render_frame` 驱动 `RootView`，
-  //! 断言布局等式、折行尾部可见性与浮层叠加——P3 验收口径。
+  //! 断言布局等式、折行尾部可见性与浮层叠加——P3 验收规则。
 
   use super::*;
   use crate::state::ChatBubbleBody;
@@ -583,7 +583,7 @@ mod kit_tests {
   }
 
   /// 布局等式：`RootLayout::dialog_width` 必须等于 DialogView 实际文本宽
-  ///（area.width - Block 边框 2）——折行真值与滚动口径的锚点。
+  ///（area.width - Block 边框 2）——折行实际值与滚动规则的锚点。
   #[test]
   fn dialog_width_matches_dialog_view_inner_width() {
     for w in [60u16, 80, 100, 120, 200] {

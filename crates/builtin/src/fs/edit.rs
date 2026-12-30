@@ -155,9 +155,6 @@ mod tests {
     }
   }
 
-  /// 场景：唯一匹配替换成功。
-  ///
-  /// 预期：文件内容被替换，消息为 "Replaced 1 occurrence(s) in f.txt"。
   #[tokio::test]
   async fn replaces_unique_occurrence() {
     let (tmp, tool) = edit_tool("edit-unique");
@@ -178,10 +175,6 @@ mod tests {
     assert_eq!(updated, "hello rust");
   }
 
-  /// 场景：多次出现未开 replace_all → 失败；开 replace_all → 全部替换。
-  ///
-  /// 预期：默认替换返回 `tool.exec_failed`（唯一性保护）；开启后
-  /// 返回 "Replaced 2 occurrence(s)" 且内容全部更新。
   #[tokio::test]
   async fn multiple_occurrences_require_replace_all() {
     let (tmp, tool) = edit_tool("edit-multi");
@@ -214,9 +207,6 @@ mod tests {
     assert_eq!(updated, "cd cd");
   }
 
-  /// 场景：old 与 new 相同属入参错误。
-  ///
-  /// 预期：执行前置校验拦截，返回 `tool.invalid_arguments`。
   #[tokio::test]
   async fn identical_old_and_new_is_invalid() {
     let (_tmp, tool) = edit_tool("edit-same");
@@ -231,9 +221,6 @@ mod tests {
     assert_eq!(err.code(), INVALID_ARGUMENTS);
   }
 
-  /// 场景：old 文本在文件中不存在。
-  ///
-  /// 预期：返回 `tool.exec_failed`，文件内容保持不变。
   #[tokio::test]
   async fn missing_old_text_fails_without_change() {
     let (tmp, tool) = edit_tool("edit-nomatch");

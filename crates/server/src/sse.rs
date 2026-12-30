@@ -206,7 +206,6 @@ pub fn event_stream(
     },
     |mut state: EventStreamState| async move {
       loop {
-        // ===== 终态收尾阶段 =====
         // 终态事件已出 → 排空通知缓冲后关闭（审批通知可能紧随终态
         // 事件发出，不能直接丢弃）
         if state.done {
@@ -219,7 +218,6 @@ pub fn event_stream(
           }
           return None;
         }
-        // ===== 单次运行收尾排空阶段 =====
         // run 已结束 → 先排空通知缓冲再排空事件缓冲，最后关闭流
         //（审批通知可能与 AgentEnd 几乎同时发出，先出通知帧再判终态）
         if state
@@ -266,7 +264,6 @@ pub fn event_stream(
             }
           }
         }
-        // ===== 双源等待阶段 =====
         // 审批通知优先（biased）——挂起提示应即时可见；run 收尾分支
         // 保证运行任务先于事件结束也能唤醒等待环（run 收尾不唤醒
         // broadcast 等待）。通知通道关闭（进程退出）时摘除，回落
@@ -341,9 +338,6 @@ mod tests {
   use super::*;
   use futures::StreamExt;
 
-  // 场景：审批通知帧合并进事件流（会话级持续订阅形态）。
-  // 预期：通知先于事件产出，SSE event 标签为 approval_request；
-  // 事件流随后正常产出事件帧。（Event 无 getter，经 Debug 渲染断言）
   #[tokio::test]
   async fn approval_notification_frames_merge_into_stream() {
     let (tx, rx) = broadcast::channel(16);
@@ -372,8 +366,6 @@ mod tests {
     assert!(rendered.contains("agent_start"), "次帧: {rendered}");
   }
 
-  // 场景：单次运行流（run 已结束）先排空通知缓冲再关闭。
-  // 预期：审批通知帧仍能产出，随后流关闭（不悬挂）。
   #[tokio::test]
   async fn run_stream_drains_notifications_before_close() {
     let (_tx, rx) = broadcast::channel::<AgentEvent>(16);
@@ -394,9 +386,6 @@ mod tests {
     );
   }
 
-  // 场景：单次运行以回合错误结束且未发过终态事件。
-  // 预期：流在关闭前补发一条 run_error 帧（event 标签与错误码可辨），
-  // 失败路径不再静默关流。
   #[tokio::test]
   async fn run_failure_emits_run_error_frame() {
     let (_tx, rx) = broadcast::channel::<AgentEvent>(16);
@@ -422,8 +411,6 @@ mod tests {
     );
   }
 
-  // 场景：单次运行任务自身 panic。
-  // 预期：补发 run_error 帧且错误码为 server.internal，流随后关闭。
   #[tokio::test]
   async fn run_panic_emits_internal_error_frame() {
     let (_tx, rx) = broadcast::channel::<AgentEvent>(16);
@@ -443,8 +430,6 @@ mod tests {
     );
   }
 
-  // 场景：run 正常结束（无通知通道）。
-  // 预期：不补发 run_error，直接关流。
   #[tokio::test]
   async fn run_success_without_terminal_event_closes_silently() {
     let (_tx, rx) = broadcast::channel::<AgentEvent>(16);
@@ -455,8 +440,6 @@ mod tests {
     assert!(frames.is_empty(), "正常结束不产出帧: {frames:?}");
   }
 
-  // 场景：断开取消守卫随流丢弃触发令牌。
-  // 预期：流被 drop 后令牌处于取消态（客户端断开的传导路径）。
   #[tokio::test]
   async fn disconnect_guard_cancels_token_on_drop() {
     let token = CancellationToken::new();

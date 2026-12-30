@@ -242,8 +242,6 @@ mod tests {
     (manager, registry)
   }
 
-  /// 场景：注册成功路径——工具以 `{plugin_id}__` 前缀进入 ToolManager，
-  /// 且 `tools()` 在注册期仅被调用一次（缓存语义）。
   #[tokio::test]
   async fn register_success_prefixes_tools_and_calls_tools_once() {
     let (manager, registry) = setup();
@@ -265,7 +263,6 @@ mod tests {
     assert_eq!(counted.tools_calls.load(Ordering::SeqCst), 1);
   }
 
-  /// 场景：重复 ID 拒绝且不覆盖既有插件。
   #[tokio::test]
   async fn duplicate_plugin_id_is_rejected() {
     let (_manager, registry) = setup();
@@ -280,7 +277,6 @@ mod tests {
     assert!(registry.get("dup").is_some());
   }
 
-  /// 场景：插件 ID 非法命名被拒。
   #[tokio::test]
   async fn invalid_plugin_id_is_rejected() {
     let (_manager, registry) = setup();
@@ -290,7 +286,6 @@ mod tests {
     assert_eq!(err.code(), PLUGIN_INVALID_NAME);
   }
 
-  /// 场景：工具名非法 / Schema 非法在注册期被拒，且零写入。
   #[tokio::test]
   async fn invalid_tool_name_or_schema_rejected_atomically() {
     let (manager, registry) = setup();
@@ -310,7 +305,6 @@ mod tests {
     assert!(manager.list().is_empty(), "zero tools written on failure");
   }
 
-  /// 场景：两个插件提供同名工具，经前缀共存且都能执行。
   #[tokio::test]
   async fn same_tool_name_across_plugins_coexists() {
     let (manager, registry) = setup();
@@ -349,7 +343,6 @@ mod tests {
     }
   }
 
-  /// 场景：`list` 返回全部已注册插件。
   #[tokio::test]
   async fn list_returns_all_registered_plugins() {
     let (_manager, registry) = setup();
@@ -368,9 +361,6 @@ mod tests {
     ids.sort();
     assert_eq!(ids, vec!["a", "b"]);
   }
-  /// 场景：装配期白名单——连续插件超时 /
-  /// 越权**不打开**工具面熔断（默认配置下第 5 次连续失败即熔断，
-  /// 全部请求将被 `tool.rate_limited` 拒绝）。
   #[tokio::test]
   async fn plugin_timeout_and_forbidden_do_not_open_circuit() {
     let cfg = plugin_aware_tool_manager_config();

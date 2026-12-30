@@ -134,25 +134,6 @@ impl AuthConfig {
     tracing::info!(provider_id = %id, "auth api key updated");
   }
 
-  /// 设置 OAuth 凭证字段（只动目标 provider 与给定字段）。
-  pub fn set_oauth(
-    &mut self,
-    id: &str,
-    access_token: &str,
-    refresh_token: Option<&str>,
-    expires_at: Option<&str>,
-  ) {
-    let table = self.ensure_provider(id);
-    insert_string(table, "oauth_access_token", access_token);
-    if let Some(rt) = refresh_token {
-      insert_string(table, "oauth_refresh_token", rt);
-    }
-    if let Some(exp) = expires_at {
-      insert_raw(table, "expires_at", exp);
-    }
-    tracing::info!(provider_id = %id, "auth oauth credentials updated");
-  }
-
   /// 移除单个 provider（整段删除；用于 `ribo auth logout`）。
   pub fn remove_provider(&mut self, id: &str) -> bool {
     let removed = self
@@ -367,8 +348,6 @@ mod tests {
     }
   }
 
-  /// 场景：首次创建 auth.toml。
-  /// 预期：文件生成、权限 0600（Unix）、api_key 可读回。
   #[test]
   fn auth_config_creates_file_with_0600() {
     let dir = TempDir::new("create");
@@ -392,8 +371,6 @@ mod tests {
     );
   }
 
-  /// 场景：重复写入只更新目标 provider，保留其他 provider 与手写注释。
-  /// 预期：openai key 更新，anthropic 不变，注释仍在。
   #[test]
   fn auth_config_preserves_other_providers_and_comments() {
     let dir = TempDir::new("preserve");
@@ -424,8 +401,6 @@ mod tests {
     );
   }
 
-  /// 场景：读取用户手写的 auth.toml（含原生 datetime）。
-  /// 预期：字段正确读取，expires_at 为字符串形式的 TOML 日期。
   #[test]
   fn auth_config_reads_handwritten_datetime() {
     let dir = TempDir::new("datetime");
@@ -449,8 +424,6 @@ scopes = ["read", "write"]
     assert_eq!(cred.scopes, vec!["read", "write"]);
   }
 
-  /// 场景：写入 null 值（TOML 不支持）。
-  /// 预期：解析失败并给出清晰错误（delete the key instead）。
   #[test]
   fn auth_config_rejects_null_with_clear_error() {
     let dir = TempDir::new("null");
@@ -465,8 +438,6 @@ scopes = ["read", "write"]
     );
   }
 
-  /// 场景：移除 provider。
-  /// 预期：remove_provider 返回 true，读取后该 provider 消失。
   #[test]
   fn auth_config_removes_provider() {
     let dir = TempDir::new("remove");

@@ -69,7 +69,6 @@ pub fn handle_key_sync(
   session: &CliSession,
   key: KeyEvent,
 ) -> Option<command_dispatch::PendingCommand> {
-  // ===== 审批浮层态：模态接管 =====
   if approval::handle_approval_key(state, session, &key) {
     return None;
   }
@@ -81,7 +80,6 @@ pub fn handle_key_sync(
     crate::mouse::copy_selection(state);
     return None;
   }
-  // ===== 改参编辑态：Esc 收起编辑回浮层，其余照常 =====
   if state.approval_editing
     && key.kind == crossterm::event::KeyEventKind::Press
     && keybindings::map_key(&key) == Some(Action::Cancel)

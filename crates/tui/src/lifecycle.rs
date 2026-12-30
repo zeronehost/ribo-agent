@@ -71,7 +71,6 @@ pub fn parse_ctrl_c_timeout(config_text: Option<&str>) -> Duration {
 mod tests {
   use super::*;
 
-  // 场景：缺失 / 损坏 / 非法配置保守回退默认 2s。
   #[test]
   fn ctrl_c_timeout_falls_back_to_default() {
     assert_eq!(parse_ctrl_c_timeout(None), DEFAULT_CTRL_C_TIMEOUT);

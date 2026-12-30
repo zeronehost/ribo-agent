@@ -1,13 +1,13 @@
 //! 敏感内容脱敏纯函数：结构化键名判定与纯文本窄值级凭据替换。
 //!
 //! - [`redact_sensitive`] 按键名判定，值替换为 `<redacted>`：审计摘要
-//!   （`ra-cli`）与输入侧脱敏（`ra-harness`）共用同一份敏感键判定，避免
-//!   两套口径漂移。判定规则：键名归一（小写、连字符归一为下划线）后
+//!   （`ra-cli`）与输入侧脱敏（`ra-harness`）共用份敏感键判定，避免
+//!   两套规则漂移。判定规则：键名归一（小写、连字符归一为下划线）后
 //!   包含 `password` / `token` / `secret` / `api_key` / `credential`
 //!   任一敏感词即命中。
 //! - [`redact_text`] 按 R1 / R2 / R3 窄值级规则替换纯文本中的高置信度
 //!   凭据值为 `[REDACTED]`：输入侧防护、工具失败经验、反思诊断与修订
-//!   步骤共用同一口径，避免模型输出与错误文本把凭据带回上下文。
+//!   步骤共用规则，避免模型输出与错误文本把凭据带回上下文。
 //!
 //! 已知边界：键名判定只匹配键名，值里裸写的敏感内容（没有敏感键名
 //! 包裹）不会被替换；纯文本脱敏只匹配三类高置信度凭据形态，不覆盖
@@ -161,9 +161,6 @@ mod tests {
 
   use super::*;
 
-  // 场景：顶层敏感键脱敏，非敏感值原样保留。
-  // 预期：api_key / user_password / x-token → <redacted>；path /
-  // 数字 / 布尔 / 数组结构不变。
   #[test]
   fn redacts_sensitive_keys_and_keeps_shape() {
     let mut value = json!({
@@ -185,8 +182,6 @@ mod tests {
     assert_eq!(value["items"], json!([1, 2]));
   }
 
-  // 场景：嵌套对象与数组内对象递归脱敏，深层结构保留。
-  // 预期：嵌套敏感键 <redacted>；deep.more 数字原样。
   #[test]
   fn redacts_nested_and_array_items_recursively() {
     let mut value = json!({
@@ -201,8 +196,6 @@ mod tests {
     assert_eq!(value["rows"][1]["name"], "n");
   }
 
-  // 场景：键名归一——大小写与连字符变体均命中；子串语义与
-  // 审计侧一致（如 tokenize 含 token 也命中，误报代价仅是值脱敏）。
   #[test]
   fn key_normalization_matches_variants() {
     assert!(is_sensitive_key("PASSWORD"));
@@ -212,7 +205,6 @@ mod tests {
     assert!(!is_sensitive_key("path"));
   }
 
-  // 场景：非对象标量原样保留（无键名可判定）。
   #[test]
   fn scalars_are_untouched() {
     let mut value = json!("plain string");
@@ -220,8 +212,6 @@ mod tests {
     assert_eq!(value, json!("plain string"));
   }
 
-  // 场景：纯文本含三类高置信度凭据值。
-  // 预期：R1/R2/R3 只替换值不替换键，返回 true。
   #[test]
   fn redact_text_replaces_credential_values() {
     let mut text = concat!(
@@ -243,9 +233,6 @@ mod tests {
     assert!(!redact_text(&mut text));
   }
 
-  // 场景：阈值、前置边界与已接受误判的边界固定。
-  // 预期：短串与带前缀键不替换；长示例值按规则打码；
-  // "Bearer <token>" 因尖括号不在字符集内不匹配。
   #[test]
   fn redact_text_thresholds_and_boundaries() {
     let mut text = concat!(
@@ -269,8 +256,6 @@ mod tests {
     );
   }
 
-  // 场景：超长文本块跳过扫描（性能边界，不写成全量覆盖）。
-  // 预期：正文原样保留、返回 false。
   #[test]
   fn redact_text_oversized_block_skips() {
     let mut text =

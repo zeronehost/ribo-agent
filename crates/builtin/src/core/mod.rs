@@ -60,9 +60,6 @@ mod tests {
 
   use super::*;
 
-  /// 场景：从空上下文构造 core 插件并登记工具。
-  ///
-  /// 预期：id 为 `builtin.core`；工具集按构建配置包含或不含 `echo`。
   #[test]
   fn registers_exact_core_toolset() {
     let ctx = NativePluginContext::new(None, None);

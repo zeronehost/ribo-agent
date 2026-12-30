@@ -7,14 +7,18 @@
 
 ### 新增（Added）
 
-- **系统提示按场景注入规划与委派指引（按需使用 `plan` / `subagent`）**：`ra-harness` 新增 `PLANNING_INSTRUCTION` 与 `SUBAGENT_INSTRUCTION` 两个静态指引段及 `SystemPromptBuilder::with_planning(bool)` / `with_subagent_guidance()`。主会话在 `[session] planning = true` 时注入 `<planning-guidance>`（按任务复杂度自主决定调用 `plan`：复杂、多步骤任务先提交目标与有序步骤并随进展更新状态，简单请求直接完成）；主会话恒注入 `<subagent-guidance>`（按任务复杂度自主决定是否委派：边界清晰、自包含、需要较多独立探索或多步骤执行的子任务适合委派并给出完整背景、目标与产出要求，简单或强依赖当前对话上下文的任务直接完成；子代理看不到当前对话也不能再派生），无需新增配置项。两段均为固定常量，保证同一会话内每轮 system prompt 逐字节稳定、不破坏 prompt caching；`SubagentTool` 的 schema description 同步写明按复杂度委派。子代理不注入这两段、不暴露 `plan`；`[session] planning = false` 时主会话不注入规划指引且不注册 `plan`。同步更新 `docs/src/subagent.md`。
-- **TUI Collapse 折叠面板覆盖全部工具调用、推理与子代理轨迹**：所有 `ToolResult` 与 `Thinking` 气泡统一接入默认折叠的 Collapse 面板，折叠态仅显示工具名与状态（`✓ 已完成` / `✗ 失败` / `… 运行中`），展开态显示调用结果；`read` / `write` / `edit` 展开后仅展示行数摘要（「读取 N 行」「写入 N 行」「修改 N 行（M 处）」）与路径，不显示文件内容，失败时仍展示错误描述。`Thinking` 开始时展开跟随、完成时自动折叠。`subagent` 卡片主动实时展示子会话增量轨迹、结束自动折叠，展开顺序为 `task ›` → 子agent会话内容 → `result ›` → `outcome`，不展示 session 行、轨迹不二次折叠；轨迹内写入 / 替换类工具参数与文件工具结果同步做路径 / 行数脱敏，避免文件正文重复进入对话区。渲染、行数缓存与滚动 / 点击命中共用同一份视觉行真值。新增单测覆盖行数摘要、实时与历史两路提取、空白推理过滤与面板展开 / 折叠契约。
+- 主会话按场景注入两段静态系统提示指引：`[session] planning = true` 时注入 `<planning-guidance>` 并注册 `plan`，主会话恒注入 `<subagent-guidance>`，由模型按任务复杂度自行决定是否规划或委派；`SubagentTool` 描述同步。子代理不注入这两段，也不暴露 `plan`。
+- TUI 的全部工具调用、推理和子代理轨迹接入默认折叠的 Collapse 面板：折叠态显示工具名与状态，展开态显示结果；`read` / `write` / `edit` 只显示行数与路径，不显示文件内容。`Thinking` 开始时展开、完成时折叠；子代理卡片实时显示增量轨迹、结束自动折叠，轨迹内文件参数与结果做路径和行数脱敏。
+
+### 变更（Changed）
+
+- 每个 Rust 源码文件的非测试部分限制在 500 行内，超限文件按功能命名拆分子模块；移除全仓零引用的公开死项及不可达的会话移除回调链。
 
 ### 修复（Fixed）
 
-- **累计快照下不再重复插入 think 面板，空白 assistant 不再显示空卡片**：provider `MessageUpdate` 携带累计快照，此前推理完成即清空 `streaming_thinking_id`，导致同一轮助手响应的后续快照反复为同一段推理插入 `think › 已完成` 折叠面板。现将该 id 绑定到当前助手消息全生命周期，推理完成只标记 `running = false` 并自动折叠，解绑仅发生在 `MessageStart` / `MessageEnd` / `on_lagged` / `chat.clear()`，后续累计快照回写同一气泡；历史回放保留 `assistant.error_message` 以维持错误可见性。同时新增 `is_empty_assistant` 判定，对空白正文且无错误的助手消息返回 0 行，不再渲染空 `assistant › ` 卡片，渲染与行数缓存 / 滚动条 / 点击命中共用同一判定。新增多轮累计快照回归测试与历史回放空消息测试。
-- **子代理轨迹内重复推理去重与空白 assistant 过滤**：`format_transcript_message` 仅输出非空白 `Text`（带 `error_message` 时保留 `error ›`）；新增按 `think ›` 段全文（含多行续行）为键的去重与空白推理占位跳过，放在 `truncate_transcript_lines` 中，使实时增量块、广播滞后重同步、历史回放与终态校准共用同一口径，字节截断也基于过滤后的文本计算。新增 `duplicate_thinking_and_blank_assistant_are_skipped_in_transcript` 与 `live_incremental_blocks_dedupe_thinking_like_full_transcript` 测试，断言实时增量与全量转录输出一致。
-- **修复 musl / wasm32 发布与 CI 构建缺 std（工具链口径统一为 stable）**：`rust-toolchain.toml` 已使用 `channel = "stable"`，但 `ci.yml` / `plugin-demo.yml` / `release.yml` / `security-audit.yml` 仍安装 `1.100.0`。`dtolnay/rust-toolchain` 只设置默认工具链、不设置 `RUSTUP_TOOLCHAIN`，仓库内 `cargo` 会按 `rust-toolchain.toml` 改选 `stable`，导致装在 `1.100.0` 上的 `x86_64-unknown-linux-musl` / `aarch64-unknown-linux-musl` / `wasm32-unknown-unknown` target 在构建时找不到 std（`error[E0463]: can't find crate for 'core'` / `'std'`）。现将全部工作流 `toolchain` 统一为 `"stable"`，与 `rust-toolchain.toml` 一致，并同步更新 `AGENTS.md`、`README.md`、`README.en.md` 与 `docs/src/development.md` 的工具链口径。
+- 累计 `MessageUpdate` 快照不再重复插入 think 面板：`streaming_thinking_id` 绑定到当前助手消息全生命周期，推理完成只折叠不解绑。空白正文且无错误的助手消息不再渲染空卡片，历史回放保留 `assistant.error_message`。
+- 子代理轨迹按 `think ›` 段全文去重，跳过空白推理与空白 assistant；实时增量、重同步、历史回放和终态校准使用同一过滤与截断逻辑。
+- CI 与发布工作流全部改用 `stable` 工具链，与 `rust-toolchain.toml` 一致，修复 musl / wasm32 目标缺 std 的 `E0463` 构建失败。
 
 ## \[0.0.17] — 2026-12-25
 

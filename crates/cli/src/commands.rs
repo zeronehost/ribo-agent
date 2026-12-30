@@ -276,10 +276,6 @@ pub fn parse_line(line: &str) -> Result<Command, ParseError> {
 mod tests {
   use super::*;
 
-  /// 场景：全部命令解析（CMD-01）。
-  ///
-  /// 预期：13 命令含参数形态、非命令行直通 Chat、未知命令报错、
-  /// /history 缺省与非法参数分支、/snapshot 与 /rollback 缺参分支。
   #[test]
   fn parse_line_parses_all_commands() {
     // 非命令行 → Chat（trim）
@@ -346,10 +342,6 @@ mod tests {
     );
   }
 
-  /// 场景：元数据表声明的命令名与别名均可解析（CMD-02，防漂移）。
-  ///
-  /// 预期：遍历 `COMMANDS` 的 `name` 与 `aliases`，`parse_line` 均不返回
-  /// `UnknownCommand`；`/help` 的 `/?` 别名明确映射到 `Help`。
   #[test]
   fn all_declared_commands_and_aliases_are_parsable() {
     for meta in COMMANDS {

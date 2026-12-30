@@ -69,23 +69,6 @@ impl ToolContext {
     Self::new(CancellationToken::new(), Arc::new(|_| {}))
   }
 
-  /// 注入多用户标识（builder 风格，返回自身）。
-  ///
-  /// 服务模式装配时填充四字段；单用户模式不调用，字段保持 `None`。
-  pub fn with_identity(
-    mut self,
-    session_key: impl Into<String>,
-    actor: impl Into<String>,
-    run_id: impl Into<String>,
-    request_id: impl Into<String>,
-  ) -> Self {
-    self.session_key = Some(session_key.into());
-    self.actor = Some(actor.into());
-    self.run_id = Some(run_id.into());
-    self.request_id = Some(request_id.into());
-    self
-  }
-
   /// 注入可缺省的多用户标识（builder 风格，返回自身）。
   ///
   /// `agent_loop` 构造上下文时使用：`run_id` 恒有值，其余按调用链
@@ -131,11 +114,6 @@ impl ToolContext {
   /// 置位批量终止标志（由 manager 的 after 钩子链调用）。
   pub fn halt_batch(&self) {
     self.halt_batch.store(true, Ordering::Relaxed);
-  }
-
-  /// 读取批量终止标志快照（调度器发射前检查）。
-  pub fn is_batch_halted(&self) -> bool {
-    self.halt_batch.load(Ordering::Relaxed)
   }
 
   /// 会话键（服务模式填充）。

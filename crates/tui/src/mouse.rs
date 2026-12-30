@@ -377,7 +377,6 @@ fn seek_scrollbar(
 mod tests {
   use super::*;
 
-  // 场景：OSC 52 剪贴板序列对 UTF-8 正确做 base64 编码。
   #[test]
   fn osc52_encodes_utf8_payload() {
     assert_eq!(base64_encode(b"Hi!"), "SGkh");

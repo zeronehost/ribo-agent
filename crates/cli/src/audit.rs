@@ -132,7 +132,7 @@ impl AuditRecord {
 }
 
 /// 敏感键判定：下沉到 `ra-core::redact` 的统一实现（键名归一后含
-/// 敏感词即命中），审计摘要与输入侧脱敏共用同一口径。
+/// 敏感词即命中），审计摘要与输入侧脱敏共用规则。
 use ra_core::redact::is_sensitive_key;
 
 /// 非敏感字符串值的哈希标签：sha256 前 8 位十六进制。
@@ -150,7 +150,7 @@ fn value_tag(value: &serde_json::Value) -> serde_json::Value {
     serde_json::Value::Bool(_) => serde_json::Value::String("<bool>".into()),
     serde_json::Value::Null => serde_json::Value::String("<null>".into()),
     serde_json::Value::Array(_) => serde_json::Value::String("<obj>".into()),
-    // 嵌套对象递归一层（与钩子 arg_keys_digest 口径一致）
+    // 嵌套对象递归一层（与钩子 arg_keys_digest 规则一致）
     serde_json::Value::Object(map) => serde_json::Value::Object(
       map
         .iter()
@@ -442,9 +442,6 @@ mod tests {
     }
   }
 
-  // 场景：敏感键脱敏与哈希标签可区分。
-  // 预期：api_key / password / x-token → <redacted>；普通字符串 →
-  // <hash:8位>；数字 / 布尔 / 数组 → 类型标签。
   #[test]
   fn audit_digest_redacts_sensitive_keys() {
     let args = json!({
@@ -468,8 +465,6 @@ mod tests {
     assert_eq!(map["items"], "<obj>");
   }
 
-  // 场景：嵌套对象一层递归脱敏。
-  // 预期：嵌套敏感键 <redacted>，深层对象折叠为 <obj>。
   #[test]
   fn audit_digest_recurses_one_level() {
     let args = json!({
@@ -481,7 +476,6 @@ mod tests {
     assert_eq!(opts["deep"], "<obj>");
   }
 
-  // 场景：同一非敏感值两次调用哈希一致（同参比对能力）。
   #[test]
   fn audit_digest_hash_is_deterministic() {
     assert_eq!(
@@ -490,9 +484,6 @@ mod tests {
     );
   }
 
-  // 场景：脱敏判定下沉 `ra-core::redact` 后行为一致。
-  // 预期：args_digest 的敏感键集合（含大小写 / 连字符变体）与
-  // redact_sensitive 替换的键集合完全相同，无口径漂移。
   #[test]
   fn digest_agrees_with_core_redact_on_sensitive_keys() {
     let args = json!({
@@ -531,8 +522,6 @@ mod tests {
     assert_eq!(redacted["nested"]["note"], "plain");
   }
 
-  // 场景：超长参数 → 单行 ≤ 4 KB，键名保留、超长值被替换，
-  // 固定字段完整。
   #[test]
   fn audit_line_over_4kb_truncated() {
     let mut record = AuditRecord::now(AuditKind::ToolCall, "fs.write", "start");
@@ -550,7 +539,6 @@ mod tests {
     assert_eq!(parsed["args_digest"]["content"], "<truncated>");
   }
 
-  // 场景：正常记录不受截断影响。
   #[test]
   fn audit_line_normal_untouched() {
     let record = AuditRecord::now(AuditKind::TrustChange, "/proj", "add");
@@ -562,9 +550,6 @@ mod tests {
     assert_eq!(parsed["args_digest"], serde_json::Value::Null);
   }
 
-  // 场景：验收红线——审计写入不经 tracing，日志配置关不掉。
-  // 测试进程无任何 tracing 订阅者（等效最低日志级别），审计记录
-  // 仍完整落盘；且文件按天命名、逐行 JSON 可解析。
   #[test]
   fn audit_survives_log_config_off() {
     let dir = TempDir::new("survive");
@@ -603,12 +588,6 @@ mod tests {
     assert_eq!(lines[1]["reason"], "manual");
   }
 
-  // 场景：写失败不阻塞主流程，失败计数累计。
-  // 构造：audit 目录下预占同名审计文件为普通文件（含非换行内容），
-  // append 打开成功但写入…注意该构造在多数平台 write 仍成功，
-  // 故改用「目录路径被文件占用」使 open 失败：把 audit 目录路径
-  // 替换为普通文件，open(create_dir_all) 失败 → disabled 降级，
-  // 记录被丢弃、计数为 0（主流程不受影响的可观测路径）。
   #[test]
   fn audit_write_failure_does_not_break_run() {
     let dir = TempDir::new("fail");
@@ -623,7 +602,6 @@ mod tests {
     assert_eq!(logger.write_failures(), 0);
   }
 
-  // 场景：禁用态日志不落盘不报错。
   #[test]
   fn disabled_logger_drops_records() {
     let logger = AuditLogger::disabled();

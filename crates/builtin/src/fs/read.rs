@@ -190,10 +190,6 @@ mod tests {
     }
   }
 
-  /// 场景：读取已写入的多行文件。
-  ///
-  /// 预期：内容为全部三行（各带换行），details 整体等于
-  /// `{ total_lines: 3, showing_lines: [1, 3] }`。
   #[tokio::test]
   async fn reads_written_lines_with_total() {
     let (tmp, tool) = read_tool("read-ok");
@@ -216,9 +212,6 @@ mod tests {
     );
   }
 
-  /// 场景：offset 超出文件总行数。
-  ///
-  /// 预期：3 行文件请求 offset=10 → 返回 `tool.exec_failed`。
   #[tokio::test]
   async fn offset_beyond_total_lines_fails() {
     let (tmp, tool) = read_tool("read-offset");
@@ -236,9 +229,6 @@ mod tests {
     assert_eq!(err.code(), EXEC_FAILED);
   }
 
-  /// 场景：读取不存在的文件。
-  ///
-  /// 预期：返回 `tool.exec_failed`。
   #[tokio::test]
   async fn missing_file_maps_to_exec_failed() {
     let (_tmp, tool) = read_tool("read-missing");
@@ -253,9 +243,6 @@ mod tests {
     assert_eq!(err.code(), EXEC_FAILED);
   }
 
-  /// 场景：文件超过单次字节上限。
-  ///
-  /// 预期：按 MAX_BYTES 截断并附续读提示，提示的 offset 指向下一段起始行。
   #[tokio::test]
   async fn byte_limit_truncates_with_continuation_hint() {
     let (tmp, tool) = read_tool("read-bytes");
@@ -289,9 +276,6 @@ mod tests {
     );
   }
 
-  /// 场景：文件超过单次行数上限（每行很短，字节未超限）。
-  ///
-  /// 预期：按 MAX_LINES 截断，details 与续读提示一致。
   #[tokio::test]
   async fn line_limit_truncates_with_continuation_hint() {
     let (tmp, tool) = read_tool("read-lines");

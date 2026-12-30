@@ -242,7 +242,6 @@ mod tests {
     }
   }
 
-  /// 场景：交互单步停在工具调用边界——停点序列与边界数一致。
   #[test]
   fn replay_stops_at_tool_boundary() {
     let events = vec![

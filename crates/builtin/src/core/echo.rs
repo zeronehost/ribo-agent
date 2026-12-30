@@ -98,9 +98,6 @@ mod tests {
     }
   }
 
-  /// 场景：echo 原样回显输入文本。
-  ///
-  /// 预期：输出文本与入参 text 完全一致（含非 ASCII 字符）。
   #[tokio::test]
   async fn echoes_text_back_verbatim() {
     let tool = create_echo_tool();
@@ -115,9 +112,6 @@ mod tests {
     assert_eq!(first_text(&result), "hello 世界");
   }
 
-  /// 场景：text 缺失或非字符串。
-  ///
-  /// 预期：两种入参都返回 `tool.invalid_arguments`，不 panic。
   #[tokio::test]
   async fn rejects_missing_or_non_string_text() {
     let tool = create_echo_tool();

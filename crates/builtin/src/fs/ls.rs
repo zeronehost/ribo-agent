@@ -210,10 +210,6 @@ mod tests {
     }
   }
 
-  /// 场景：列目录条目，目录带 `/` 后缀且目录优先。
-  ///
-  /// 预期：根下含子目录 sub 与文件 file.txt 时输出恰为
-  /// "sub/\nfile.txt"，details 整体等于 `{ total_entries: 2, truncated: false }`。
   #[tokio::test]
   async fn lists_entries_with_dir_suffix_first() {
     let (tmp, tool) = ls_tool("ls-basic");
@@ -231,9 +227,6 @@ mod tests {
     );
   }
 
-  /// 场景：depth=2 递归下钻一层。
-  ///
-  /// 预期：子目录内容带相对前缀输出；深度耗尽后不再继续下钻。
   #[tokio::test]
   async fn recursive_depth_lists_nested_entries() {
     let (tmp, tool) = ls_tool("ls-depth");
@@ -253,9 +246,6 @@ mod tests {
     assert_eq!(first_text(&result), "outer/\nouter/inner/");
   }
 
-  /// 场景：对文件路径执行 ls。
-  ///
-  /// 预期：返回 `tool.exec_failed`（not a directory）。
   #[tokio::test]
   async fn listing_a_file_fails() {
     let (tmp, tool) = ls_tool("ls-file");

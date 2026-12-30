@@ -1,7 +1,7 @@
 //! 视图层：`View` trait（即时模式、无状态渲染）与五区根布局。
 //!
 //! 审批弹框已改由组件树的 `Modal` 基础弹层绘制（见 `crate::component::ApprovalModal`），
-//! 本模块仅提供其卡片正文与几何/滚动窗口口径。
+//! 本模块仅提供其卡片正文与几何/滚动窗口规则。
 //!
 
 pub mod dialog;
@@ -80,12 +80,12 @@ impl RootLayout {
     terminal_width >= 60
   }
 
-  /// 对话区屏幕区域（渲染与鼠标命中检测共用同一布局）。
+  /// 对话区屏幕区域（渲染与鼠标命中检测共用布局）。
   pub fn dialog_area(&self, area: Rect, state: &AppState) -> Rect {
     self.split_layout(area, state).1
   }
 
-  /// 输入区屏幕区域（渲染与鼠标命中检测共用同一布局）。
+  /// 输入区屏幕区域（渲染与鼠标命中检测共用布局）。
   pub fn input_area(&self, area: Rect, state: &AppState) -> Rect {
     self.split_layout(area, state).3
   }
@@ -93,7 +93,7 @@ impl RootLayout {
   /// 动态布局切分：返回 (侧栏, 对话区, loading, 输入区)，侧栏隐藏时为 None。
   ///
   /// 输入区高度按**折行后的视觉行数**动态（封顶 MAX_INPUT_ROWS）：
-  /// 与 InputView 渲染共用 wrapped_lines 口径。宽度取输入区实际内宽
+  /// 与 InputView 渲染共用 wrapped_lines 规则。宽度取输入区实际内宽
   /// （列宽 - 侧栏 - 边框左右各 1），保证行数估算与折行渲染不漂移。
   fn split_layout(
     &self,
@@ -165,7 +165,7 @@ impl RootLayout {
     if let Some(text) = &state.overlay_text {
       render_text_overlay(frame, area, "提示", text, state.overlay_scroll);
     }
-    // 审批 / 提问弹框置顶绘制：与通用浮层同一行窗口口径，模态接管期间
+    // 审批 / 提问弹框置顶绘制：与通用浮层同一行窗口规则，模态接管期间
     // 按键由 `approval::handle_approval_key` 独占。
     if let Some(req) = &state.pending_approval
       && (req.question.is_some() || !state.approval_editing)
@@ -274,7 +274,7 @@ pub(crate) fn interaction_card(
 /// 交互弹窗几何与可见正文窗口，供 `Modal` 基础弹层与测试共用。
 ///
 /// 弹窗宽度封顶 72 列，高度 = 预折行内容行数 + 上下边框并封顶终端高度；
-/// 按 `scroll` 取可视窗口，与 `App::on_key` / `on_mouse_scroll` 的偏移口径一致。
+/// 按 `scroll` 取可视窗口，与 `App::on_key` / `on_mouse_scroll` 的偏移规则一致。
 pub(crate) fn interaction_card_layout(
   req: &ra_tools::approval::ApprovalRequest,
   terminal_width: u16,
@@ -327,7 +327,7 @@ impl Default for RootLayout {
 /// 文本先按浮层内宽**预折行**（与高度估算共用 `wrapped_text_rows`），
 /// 再按 `scroll` 偏移取可视窗口——不再启用 Paragraph 的 `Wrap`：
 /// 长内容（如参数 JSON 或改参建议）超出终端高度时可上下滚动查看，
-/// 行数与偏移口径严格一致，不会裁掉尾部。
+/// 行数与偏移规则严格一致，不会裁掉尾部。
 pub fn render_text_overlay(
   frame: &mut Frame,
   area: Rect,

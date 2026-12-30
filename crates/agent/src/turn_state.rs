@@ -278,7 +278,7 @@ impl TurnTracker {
   /// 累计 token 用量。
   ///
   /// 总量取 `total_tokens`，为 0 时回退 `input + output`（与
-  /// `Usage::context_tokens` 的降级口径一致）。
+  /// `Usage::context_tokens` 的降级规则一致）。
   pub fn note_usage(&mut self, usage: &Usage) {
     let total = if usage.total_tokens > 0 {
       usage.total_tokens
@@ -494,8 +494,6 @@ mod tests {
     ));
   }
 
-  // 场景：转换历史按发生顺序累积。
-  // 预期：每次合法转换追加一条记录，from / to 与转换序一致。
   #[test]
   fn history_records_transitions_in_order() {
     let mut tracker = TurnTracker::new(0);
@@ -513,9 +511,6 @@ mod tests {
     assert_eq!(history[3].to, TurnPhase::FinalizingTurn, "收尾转换也应入史");
   }
 
-  // 场景：指标由转换历史派生（纯函数离线测试）。
-  // 预期：StreamingResponse / ExecutingTools 的停留时长分别计入
-  // llm / tool 指标；其余阶段与最后未转出的阶段不计入。
   #[test]
   fn metrics_derive_from_history() {
     let at = Instant::now();
@@ -567,10 +562,6 @@ mod tests {
     assert_eq!(metrics.tokens_processed, 42);
   }
 
-  // 场景：运行级总计跨轮累积（归零前并入 + 收尾并入）。
-  // 预期：totals 为各轮之和，progress 仍只反映最后一轮。
-  // 跨轮必须经合法边 CheckingCancellation -> BuildingRequest；
-  // 同 phase 重复 enter 是 no-op，不会并入 totals。
   #[test]
   fn totals_accumulate_across_turns() {
     let mut tracker = TurnTracker::new(0);
@@ -605,8 +596,6 @@ mod tests {
     assert_eq!(finish.progress.tool_calls_total, 1, "轮级进度仍是最后一轮");
   }
 
-  // 场景：token 用量累计。
-  // 预期：total_tokens 优先；为 0 时回退 input + output。
   #[test]
   fn note_usage_accumulates_tokens() {
     let mut tracker = TurnTracker::new(0);

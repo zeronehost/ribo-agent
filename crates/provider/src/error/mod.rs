@@ -295,9 +295,6 @@ mod tests {
   use super::*;
   use crate::traits::ProviderErrorExt;
 
-  /// 场景：HTTP 状态码映射表覆盖常见请求错误类别。
-  ///
-  /// 预期：每个状态码落到文档约定的错误码，并写入 `http_status` 上下文。
   #[test]
   fn http_status_maps_to_documented_codes() {
     let cases = [
@@ -323,7 +320,6 @@ mod tests {
     }
   }
 
-  /// 场景：严重程度按错误码映射。
   #[test]
   fn severity_follows_documented_mapping() {
     assert_eq!(from_http(400, "").severity(), &Severity::Warning);
@@ -335,7 +331,6 @@ mod tests {
     );
   }
 
-  /// 场景：响应体超过 512 字节时截断，并保证不切开多字节字符。
   #[test]
   fn long_body_is_truncated_safely() {
     let ascii = "a".repeat(600);
@@ -348,14 +343,12 @@ mod tests {
     assert!(err.message().ends_with("...(truncated)"));
   }
 
-  /// 场景：`pre_stream` 把流式专属 code 纠正为建流阶段语义。
   #[test]
   fn pre_stream_coerces_stream_only_codes() {
     assert_eq!(pre_stream(STREAM_INTERRUPTED, "x").code(), TRANSPORT);
     assert_eq!(pre_stream(CONTENT_FILTERED, "x").code(), INVALID_REQUEST);
   }
 
-  /// 场景：`in_stream` 把网关专属 code 纠正为流中断。
   #[test]
   fn in_stream_coerces_gateway_codes() {
     assert_eq!(
@@ -365,7 +358,6 @@ mod tests {
     assert_eq!(in_stream(TIMEOUT, "x").code(), TIMEOUT);
   }
 
-  /// 场景：流终结事件未携带 code 时回落为 STREAM_INTERRUPTED。
   #[test]
   fn from_stream_terminal_defaults_to_interrupted() {
     let err = from_stream_terminal(None, "closed");
@@ -374,9 +366,6 @@ mod tests {
     assert_eq!(err.stage(), ErrorStage::InStream);
   }
 
-  /// 场景：InStream 阶段短路降级判定。
-  ///
-  /// 预期：即使是可降级的 code，流内也不可重试/降级，但仍可触发熔断。
   #[test]
   fn in_stream_predicates_are_short_circuited() {
     let err = in_stream(SERVER_ERROR, "mid-stream");
@@ -387,7 +376,6 @@ mod tests {
     assert!(err.is_circuit_trigger());
   }
 
-  /// 场景：`from_reqwest` 将连接失败映射为 TRANSPORT。
   #[tokio::test]
   async fn from_reqwest_maps_connect_error_to_transport() {
     // no_proxy：带 HTTP 代理的环境会把 127.0.0.1 的连接失败顶替为代理
@@ -406,7 +394,6 @@ mod tests {
     assert_eq!(from_reqwest(err).code(), TRANSPORT);
   }
 
-  /// 场景：`from_reqwest` 对无法归类的错误回退为 TRANSPORT。
   #[tokio::test]
   async fn from_reqwest_falls_back_to_transport() {
     let err = reqwest::Client::new()
@@ -425,9 +412,6 @@ mod tests {
     assert_eq!(from_reqwest(err).code(), TRANSPORT);
   }
 
-  /// 场景：`reqwest` 四类判定结果到错误码的映射。
-  ///
-  /// 预期：timeout / connect / decode / body / 其余分支各自落到约定错误码。
   #[test]
   fn reqwest_code_maps_each_condition() {
     assert_eq!(reqwest_code(true, true, true, true), TIMEOUT);
@@ -437,9 +421,6 @@ mod tests {
     assert_eq!(reqwest_code(false, false, false, false), TRANSPORT);
   }
 
-  /// 场景：服务端接受连接但迟迟不返回响应。
-  ///
-  /// 预期：客户端超时被映射为 TIMEOUT。
   #[tokio::test]
   async fn from_reqwest_maps_timeout_to_timeout() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")

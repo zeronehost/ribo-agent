@@ -274,8 +274,6 @@ mod tests {
 
   use super::*;
 
-  // 场景：BroadcastEmitter 广播到全部订阅端。
-  // 预期：emit 与 try_emit 的事件均可在每个订阅端按序接收。
   #[tokio::test]
   async fn broadcast_reaches_all_subscribers() {
     let (emitter, mut first) = BroadcastEmitter::new(16);
@@ -290,8 +288,6 @@ mod tests {
     assert!(matches!(second.try_recv(), Ok(AgentEvent::TurnStart)));
   }
 
-  // 场景：无订阅者（订阅端已丢弃）时发射。
-  // 预期：静默丢弃不 panic；重新订阅后仍可接收后续事件。
   #[tokio::test]
   async fn broadcast_without_subscribers_does_not_panic() {
     let (emitter, rx) = BroadcastEmitter::new(16);
@@ -310,8 +306,6 @@ mod tests {
     assert!(matches!(late.try_recv(), Ok(AgentEvent::TurnStart)));
   }
 
-  // 场景：BroadcastEmitter 克隆共享同一通道（BaseAgent 每次运行克隆出口）。
-  // 预期：克隆体发射的事件在原订阅端可见。
   #[tokio::test]
   async fn cloned_broadcast_emitter_shares_channel() {
     let (emitter, mut rx) = BroadcastEmitter::new(16);
@@ -321,8 +315,6 @@ mod tests {
     assert!(matches!(rx.try_recv(), Ok(AgentEvent::AgentStart)));
   }
 
-  // 场景：缓冲区满载时最旧事件被覆盖。
-  // 预期：容量 2 内连续发射 4 个事件后，订阅端 try_recv 先返回 Lagged。
   #[tokio::test]
   async fn broadcast_lags_when_buffer_overflows() {
     let (emitter, mut rx) = BroadcastEmitter::new(2);
@@ -336,8 +328,6 @@ mod tests {
     ));
   }
 
-  // 场景：CollectorEmitter 的收集、快照、标签与清空。
-  // 预期：emit/try_emit 均入集；tags 输出类型标签序列；clear 后为空。
   #[tokio::test]
   async fn collector_records_snapshots_tags_and_clears() {
     let collector = Arc::new(CollectorEmitter::new());
@@ -353,8 +343,6 @@ mod tests {
     assert!(collector.tags().is_empty());
   }
 
-  // 场景：CollectorEmitter::default 与 new 等价。
-  // 预期：初始为空（无预置事件）。
   #[test]
   fn collector_default_is_empty() {
     let collector = CollectorEmitter::default();
@@ -363,8 +351,6 @@ mod tests {
     assert!(collector.tags().is_empty());
   }
 
-  // 场景：两个用户订阅各自的会话事件流。
-  // 预期：向 alice 投递的事件只进 alice 的接收端，bob 的流收不到。
   #[test]
   fn session_events_are_isolated_per_key() {
     let hub = SessionEventHub::new(16);
@@ -380,8 +366,6 @@ mod tests {
     ));
   }
 
-  // 场景：DualEmitter 同时投递全局与会话通道。
-  // 预期：两个订阅端各自收到一份事件，会话端只收本会话。
   #[tokio::test]
   async fn dual_emitter_reaches_both_channels() {
     let (global, mut global_rx) = BroadcastEmitter::new(16);
@@ -395,8 +379,6 @@ mod tests {
     assert!(matches!(session_rx.try_recv(), Ok(AgentEvent::TurnStart)));
   }
 
-  // 场景：投影帧按会话隔离投递，且与事件流互不干扰。
-  // 预期：alice 的投影帧只进 alice 的通知订阅端；事件订阅端不受影响。
   #[test]
   fn notifications_are_isolated_per_key() {
     let hub = SessionEventHub::new(16);
@@ -424,8 +406,6 @@ mod tests {
     ));
   }
 
-  // 场景：无订阅者时投递投影帧。
-  // 预期：静默丢弃不 panic；重新订阅后可接收后续帧（无补发）。
   #[test]
   fn notifications_without_subscribers_do_not_panic() {
     let hub = SessionEventHub::new(16);

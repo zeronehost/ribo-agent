@@ -93,7 +93,6 @@ impl Default for CompatConfig {
 mod tests {
   use super::*;
 
-  /// 场景：默认值等于现行为（防漂移的核心断言）。
   #[test]
   fn defaults_preserve_current_behavior() {
     let compat = CompatConfig::default();
@@ -103,7 +102,6 @@ mod tests {
     assert!(!compat.prompt_cache, "缓存开关默认关闭（零行为变化基线）");
   }
 
-  /// 场景：配置字符串解析（含空串等价 auto 与大小写不敏感）。
   #[test]
   fn parse_covers_all_names_and_rejects_unknown() {
     for (raw, expected) in [

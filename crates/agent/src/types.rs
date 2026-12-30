@@ -67,7 +67,7 @@ static RUN_SEQ: AtomicU64 = AtomicU64::new(0);
 /// 生成回合唯一标识：`r{时间戳十六进制}-{进程内序号}`。
 ///
 /// 由 [`RunAttribution::new`] 调用；调用方（Harness 门面）在回合入口
-/// 生成后透传给循环，与 JSONL 记录、Err 出口 tracing 共用同一 ID。
+/// 生成后透传给循环，与 JSONL 记录、Err 出口 tracing 共用 ID。
 pub fn generate_run_id() -> String {
   let seq = RUN_SEQ.fetch_add(1, Ordering::Relaxed);
   format!("r{:x}-{seq}", now_ms())
@@ -424,8 +424,6 @@ mod tests {
   use super::*;
   use crate::{session::Session, test_support::*};
 
-  // 场景：AgentContext 默认值。
-  // 预期：系统提示与转录均为空（Clone/Default 派生语义正确）。
   #[test]
   fn agent_context_default_is_empty() {
     let context = AgentContext::default();
@@ -436,9 +434,6 @@ mod tests {
     assert!(!context.compaction_failed);
   }
 
-  // 场景：LoopConfig::for_session 复用会话内聚的队列与取消根。
-  // 预期：默认 150 轮；steering 队列与会话共享（会话入队后 config 侧可观测）；
-  // abort 会话取消根后 config 信号同步触发。
   #[test]
   fn for_session_shares_queues_and_signal() {
     let session = Session::new("s1");
@@ -457,8 +452,6 @@ mod tests {
     assert!(config.signal.is_cancelled());
   }
 
-  // 场景：with_max_iterations builder 覆盖默认轮数。
-  // 预期：消费并返回自身，新值生效且不影响其他字段。
   #[test]
   fn with_max_iterations_overrides_limit() {
     let session = Session::new("s1");
@@ -467,9 +460,6 @@ mod tests {
     assert_eq!(config.max_iterations, 1);
   }
 
-  // 场景：with_attribution 覆盖默认归因。
-  // 预期：run_id 与归集器替换为调用方实例；for_session 默认生成的
-  // run_id 非空且进程内唯一。
   #[test]
   fn with_attribution_overrides_default() {
     let session = Session::new("s1");
@@ -493,8 +483,6 @@ mod tests {
     );
   }
 
-  // 场景：RunAttribution::new 进程内 run_id 唯一。
-  // 预期：连续生成的 run_id 互不相同。
   #[test]
   fn run_attribution_generates_unique_run_ids() {
     let a = RunAttribution::new();
@@ -503,9 +491,6 @@ mod tests {
     assert!(a.run_id.starts_with('r'));
   }
 
-  // 场景：CheckpointPolicy 默认值与 LoopConfig 默认关闭。
-  // 预期：默认字节触发关闭（0）、每轮落盘（1）；for_session 无 checkpoint；
-  // with_checkpoint 后启用。
   #[test]
   fn checkpoint_policy_defaults_and_loop_config_wiring() {
     let policy = CheckpointPolicy::default();
@@ -522,8 +507,6 @@ mod tests {
     );
   }
 
-  // 场景：LoopOutcome 三变体的相等性。
-  // 预期：同变体相等、异变体不等（收敛判定依赖 PartialEq）。
   #[test]
   fn loop_outcome_variants_compare() {
     assert_eq!(LoopOutcome::Completed, LoopOutcome::Completed);
@@ -534,8 +517,6 @@ mod tests {
     assert_ne!(LoopOutcome::Completed, LoopOutcome::Failed);
   }
 
-  // 场景：LoopDeps 手工 Debug 输出（trait 对象字段不可打印）。
-  // 预期：输出含结构名与模型标识，不含 trait 对象内部状态。
   #[test]
   fn loop_deps_debug_contains_model_id() {
     let deps = make_deps(
@@ -551,8 +532,6 @@ mod tests {
     );
   }
 
-  // 场景：LoopReport 构造与 Clone（AgentEnd 载荷复用）。
-  // 预期：字段原样携带，克隆体与原件相等。
   #[test]
   fn loop_report_clones_with_messages() {
     let report = LoopReport {

@@ -183,7 +183,6 @@ mod tests {
     }
   }
 
-  /// 场景：除 `Start` 外的非终结事件都属于内容事件，且携带半成品快照。
   #[test]
   fn content_events_carry_partial_snapshot() {
     let events = vec![
@@ -238,7 +237,6 @@ mod tests {
     }
   }
 
-  /// 场景：`Start` 携带快照但不算内容事件（TTFT 统计必须跳过它）。
   #[test]
   fn start_is_not_content_but_carries_partial() {
     let event = ProviderEvent::Start { partial: partial() };
@@ -248,7 +246,6 @@ mod tests {
     assert!(event.partial().is_some());
   }
 
-  /// 场景：终结事件不可再当内容消费，且不带半成品快照。
   #[test]
   fn terminal_events_have_no_partial() {
     let done = ProviderEvent::Done {

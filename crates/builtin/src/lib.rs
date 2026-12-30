@@ -2,7 +2,7 @@
 //!
 //! 三个插件都由 `ra-cli` 装配层用 [`ra_sdk::NativePluginContext`] 构造，
 //! 经 [`ra_sdk::NativePluginRegistry`] 登记工具后接进 `ToolManager`；
-//! 与外置原生插件共用同一注册链，不持有 `ToolManager` / `Harness` 等运行时对象。
+//! 与外置原生插件共用注册链，不持有 `ToolManager` / `Harness` 等运行时对象。
 
 pub mod core;
 pub mod fs;

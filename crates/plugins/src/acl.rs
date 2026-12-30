@@ -142,7 +142,7 @@ impl UrlPolicy {
 }
 
 /// 保留段统一判定入口（IPv4 + IPv6）：供 DNS 解析结果防线（SSRF
-/// 第 3 层）复用——URL 层（[`UrlPolicy`]）与 IP 层共用同一份
+/// 第 3 层）复用——URL 层（[`UrlPolicy`]）与 IP 层共用份
 /// 保留段清单，避免两套判定漂移。
 pub(crate) fn is_blocked_ip(ip: core::net::IpAddr) -> bool {
   match ip {
@@ -209,7 +209,6 @@ pub struct PluginAcl {
 mod tests {
   use super::*;
 
-  /// 场景：白名单内域名放行、白名单外拒绝（大小写不敏感）。
   #[test]
   fn whitelist_domain_matching_is_case_insensitive() {
     let policy = UrlPolicy::new(["API.Example.com"]);
@@ -227,7 +226,6 @@ mod tests {
     assert!(matches!(err, UrlPolicyError::HostNotAllowed(_)));
   }
 
-  /// 场景：仅允许 http/https，其余 scheme 拒绝。
   #[test]
   fn non_http_schemes_are_rejected() {
     let policy = UrlPolicy::new(["api.example.com"]);
@@ -237,7 +235,6 @@ mod tests {
     }
   }
 
-  /// 场景：私网 / 回环 / 元数据段字面 IP 一律拦截（白名单不可放行）。
   #[test]
   fn private_and_reserved_ips_are_blocked() {
     // 白名单里显式写了私网 IP 也必须拦——保留段检查先于白名单
@@ -258,7 +255,6 @@ mod tests {
     }
   }
 
-  /// 场景：IPv6 回环 / ULA / 链路本地拦截；非保留段公网 IP 白名单命中可放行。
   #[test]
   fn ipv6_reserved_segments_are_blocked() {
     let policy = UrlPolicy::new(["2606:4700::1111"]);
@@ -276,9 +272,6 @@ mod tests {
     assert!(policy.check_url(&ok).is_ok());
   }
 
-  /// 场景：IPv4-mapped IPv6（::ffff:0:0/96）必须归一化为 IPv4 复检——
-  /// mapped 形式的回环 / RFC1918 / 元数据端点不得绕过保留段清单；
-  /// URL 字面 host 与 DNS 解析复检（is_blocked_ip）两条路径都要拦。
   #[test]
   fn ipv4_mapped_ipv6_addrs_are_blocked() {
     let policy = UrlPolicy::new(["2606:4700::1111"]);
@@ -306,9 +299,6 @@ mod tests {
     assert!(!is_blocked_ip(public));
   }
 
-  /// 场景：`allowing_loopback` 仅豁免 loopback——127.0.0.1
-  /// 在白名单内放行；RFC1918 / 链路本地 / 元数据端点仍拒绝；默认
-  /// `new` 构造不放行 loopback。
   #[test]
   fn allowing_loopback_exempts_only_loopback() {
     let policy = crate::acl::UrlPolicy::allowing_loopback(["127.0.0.1"]);
@@ -340,7 +330,6 @@ mod tests {
     ));
   }
 
-  /// 场景：`PluginAcl` 默认最小权限（全部能力关闭、无配额覆写）。
   #[test]
   fn plugin_acl_default_is_least_privilege() {
     let acl = PluginAcl::default();

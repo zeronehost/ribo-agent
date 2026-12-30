@@ -119,7 +119,7 @@ fn kill_and_reap(helper: Helper) {
   );
 }
 
-/// 会话文件绝对路径（helper 与父进程用同一 hash 路径口径）。
+/// 会话文件绝对路径（helper 与父进程用同一 hash 路径规则）。
 fn session_file(root: &std::path::Path, key: &str) -> std::path::PathBuf {
   JsonlSessionStore::new(root)
     .session_file_path(key)
@@ -224,9 +224,6 @@ async fn continue_run(
     .expect("continue run after kill");
 }
 
-// ---------------------------------------------------------------------------
-// 场景 1：运行中 SIGKILL（有完整 message 记录）→ 恢复到最后完整回合。
-// ---------------------------------------------------------------------------
 #[tokio::test]
 async fn chaos_kill_after_message_recovers_full_turn() {
   let dir = test_dir("chaos_kill_after_message");
@@ -276,9 +273,6 @@ async fn chaos_kill_after_message_recovers_full_turn() {
   assert_eq!(assistant_text(last), Some("a3"), "续跑回合的助手回复落盘");
 }
 
-// ---------------------------------------------------------------------------
-// 场景 2：运行中 SIGKILL（仅 partial 已落盘）→ 从 partial 恢复，丢失边界可解释。
-// ---------------------------------------------------------------------------
 #[tokio::test]
 async fn chaos_kill_after_partial_recovers_with_loss_boundary() {
   let dir = test_dir("chaos_kill_after_partial");
@@ -315,9 +309,6 @@ async fn chaos_kill_after_partial_recovers_with_loss_boundary() {
   assert_eq!(again.messages, replay.messages, "两次回放逐条一致");
 }
 
-// ---------------------------------------------------------------------------
-// 场景 3：写盘中断（撕裂行）→ TornTail 自愈，完整回合保留，文件物理截断。
-// ---------------------------------------------------------------------------
 #[tokio::test]
 async fn chaos_torn_tail_self_heals() {
   let dir = test_dir("chaos_torn_tail");
@@ -365,9 +356,6 @@ async fn chaos_torn_tail_self_heals() {
   assert!(content.ends_with('\n'), "截断后文件以完整换行结尾");
 }
 
-// ---------------------------------------------------------------------------
-// 场景 4：反复中断恢复链：kill → 恢复 → 再跑 → 再 kill，三轮不损坏。
-// ---------------------------------------------------------------------------
 #[tokio::test]
 async fn chaos_repeated_kill_recovery_chain() {
   let dir = test_dir("chaos_repeated_kill");
@@ -403,10 +391,6 @@ async fn chaos_repeated_kill_recovery_chain() {
   continue_run(Arc::new(store), key, "final-answer").await;
 }
 
-// ---------------------------------------------------------------------------
-// 场景 5（OOM）：Unix 用 ulimit -v 制造受限内存，helper 分配超限内存骤死。
-// Windows 跳过：kill 类场景已覆盖「进程骤死」语义。
-// ---------------------------------------------------------------------------
 #[cfg(unix)]
 #[tokio::test]
 async fn chaos_oom_kill_recovers_from_partial() {

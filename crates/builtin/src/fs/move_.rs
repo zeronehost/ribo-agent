@@ -292,8 +292,6 @@ mod tests {
     assert_eq!(err.code(), PLUGIN_FORBIDDEN);
   }
 
-  // 场景：符号链接按链接自身移动，不跟随到目标。
-  // 预期：链接被移动到新名字，目标文件留在原位且内容不变。
   #[cfg(unix)]
   #[tokio::test]
   async fn moves_symlink_itself_not_target() {

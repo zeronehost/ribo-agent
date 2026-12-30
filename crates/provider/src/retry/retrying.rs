@@ -306,8 +306,6 @@ mod tests {
     )
   }
 
-  /// 场景：内层前 2 次返回 `Err(SERVER_ERROR)`、第 3 次成功
-  /// → 最终返回 Ok，且实际调用次数为 3。
   #[tokio::test]
   async fn retries_until_success_within_budget() {
     let stub = StubProvider::new_many(vec![
@@ -337,9 +335,6 @@ mod tests {
     assert_eq!(retrying.inner.calls(), 3);
   }
 
-  /// 场景：内层始终失败 → 重试耗尽后原样上抛原始错误（不吞错、不改码）。
-  ///
-  /// 预期：错误码与消息与首次失败完全一致；调用次数为 1 次首发 + 2 次重试。
   #[tokio::test]
   async fn bubbles_original_error_when_retries_exhausted() {
     let stub = StubProvider::new_many(vec![
@@ -375,8 +370,6 @@ mod tests {
     assert_eq!(retrying.inner.calls(), 3);
   }
 
-  /// 场景：包装器自报 `is_retrying_provider() == true`，
-  /// 供上层避免叠加多层重试。
   #[test]
   fn reports_itself_as_retrying_provider() {
     let stub = StubProvider::new(Ok(ok_stream()));
@@ -385,10 +378,6 @@ mod tests {
     assert!(retrying.is_retrying_provider());
   }
 
-  /// 场景：退避期间触发取消 → 返回 CANCELLED，且重试次数不再增加。
-  ///
-  /// 预期：首次尝试失败进入 1h 退避，10ms 虚拟时间被取消打断；
-  /// 最终错误码为 CANCELLED，调用次数保持 1。
   #[tokio::test(start_paused = true)]
   async fn cancellation_during_backoff_stops_retrying() {
     let stub = StubProvider::new(Err(pre_stream(SERVER_ERROR, "boom")));
@@ -436,7 +425,6 @@ mod tests {
 
   /// 契约回归：InStream 阶段错误绝不触发重试（阶段门短路生效）。
   ///
-  /// 预期：第一次失败即原样上抛，不发生任何重试调用。
   #[tokio::test]
   async fn in_stream_error_is_never_retried() {
     let stub = StubProvider::new(Err(in_stream(
@@ -467,9 +455,6 @@ mod tests {
     assert_eq!(retrying.inner.calls(), 1);
   }
 
-  /// 场景：首包守卫超时且禁止重试。
-  ///
-  /// 预期：立即返回 TIMEOUT，内层只被调用一次。
   #[tokio::test(start_paused = true)]
   async fn first_token_timeout_without_retry_returns_timeout() {
     let (producer, pending) = ProviderEventStreamProducer::build();
@@ -497,9 +482,6 @@ mod tests {
     drop(producer);
   }
 
-  /// 场景：包装器透传内层的身份与模型查询。
-  ///
-  /// 预期：`id` / `models` / `supports` 与内层一致。
   #[test]
   fn delegates_identity_and_model_queries() {
     let stub = StubProvider::new(Ok(ok_stream()));
@@ -513,9 +495,6 @@ mod tests {
     assert!(retrying.inner.models().is_empty());
   }
 
-  /// 场景：首包守卫超时允许重试，第二次尝试收到终结事件。
-  ///
-  /// 预期：返回 Ok，内层被调用两次。
   #[tokio::test(start_paused = true)]
   async fn first_token_timeout_retries_then_succeeds() {
     let (producer, pending) = ProviderEventStreamProducer::build();
@@ -542,9 +521,6 @@ mod tests {
     drop(producer);
   }
 
-  /// 场景：首包守卫等待期间原流异常关闭。
-  ///
-  /// 预期：按 TRANSPORT 错误重试，第二次尝试成功。
   #[tokio::test]
   async fn first_token_closed_retries_as_transport() {
     let (producer, closed) = ProviderEventStreamProducer::build();
