@@ -156,8 +156,6 @@ fn all_variants() -> Vec<AgentEvent> {
   ]
 }
 
-/// 预期：授权插件按发射顺序收到恰为授权投影集合的 6 个标签；
-/// 未授权插件零调用；标签 JSON 中不存在任何 payload 字符串。
 #[tokio::test]
 async fn subscribed_plugin_receives_exactly_authorized_projections_fifo() {
   let registry = Arc::new(PluginRegistry::new(Arc::new(ToolManager::new())));
@@ -237,8 +235,6 @@ async fn subscribed_plugin_receives_exactly_authorized_projections_fifo() {
   }
 }
 
-/// 预期：manifest 含未知 kind → `AuthorityManifest::from_json` 装配期
-/// 直接失败（含 `unknown variant`），不静默降级为空订阅。
 #[test]
 fn unknown_event_kind_in_manifest_fails_assembly() {
   let err = ra_plugins::authority::AuthorityManifest::from_json(

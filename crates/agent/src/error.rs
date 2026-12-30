@@ -38,8 +38,6 @@ pub const CONTEXT_BUILD_ERROR: &str = "agent.context_build_error";
 /// 工具执行错误（聚合上报场景）。
 pub const TOOL_EXEC_ERROR: &str = "agent.tool_exec_error";
 
-/// 检索服务错误（预留，尚未启用）。
-pub const RETRIEVAL_ERROR: &str = "agent.retrieval_error";
 /// 子代理错误（预留，尚未启用）。
 pub const SUBAGENT_ERROR: &str = "agent.subagent_error";
 
@@ -213,9 +211,6 @@ mod tests {
 
   use super::*;
 
-  // 场景：session_not_found 构造——会话不存在。
-  // 预期：域为 agent、码为 agent.session_not_found、严重程度 Warning、
-  // context 携带 session_key，消息含会话键。
   #[test]
   fn session_not_found_sets_code_severity_and_context() {
     let err = session_not_found("s1");
@@ -228,8 +223,6 @@ mod tests {
     assert_eq!(context.get("session_key").map(String::as_str), Some("s1"));
   }
 
-  // 场景：session_create_failed 构造——会话创建失败。
-  // 预期：严重程度 Error，context 同时携带 session_key 与 reason。
   #[test]
   fn session_create_failed_sets_code_severity_and_context() {
     let err = session_create_failed("s1", "disk full");
@@ -241,8 +234,6 @@ mod tests {
     assert_eq!(context.get("reason").map(String::as_str), Some("disk full"));
   }
 
-  // 场景：model_not_found 构造——运行时切模型目标不可达。
-  // 预期：严重程度 Warning，context 同时携带 provider 与 model。
   #[test]
   fn model_not_found_sets_code_severity_and_context() {
     let err = model_not_found("mock", "m2");
@@ -256,9 +247,6 @@ mod tests {
     assert_eq!(context.get("model").map(String::as_str), Some("m2"));
   }
 
-  // 场景：session_hash_collision 构造——不同键落到同一文件路径。
-  // 预期：域为 agent、码为 agent.session_hash_collision、严重程度 Error、
-  // context 携带 session_key。
   #[test]
   fn session_hash_collision_sets_code_severity_and_context() {
     let err = session_hash_collision("s1");
@@ -270,8 +258,6 @@ mod tests {
     assert_eq!(context.get("session_key").map(String::as_str), Some("s1"));
   }
 
-  // 场景：session_busy 构造——重入拒绝。
-  // 预期：严重程度 Debug（预期流量形态），context 携带 session_key。
   #[test]
   fn session_busy_sets_code_severity_and_context() {
     let err = session_busy("s1");
@@ -282,8 +268,6 @@ mod tests {
     assert_eq!(context.get("session_key").map(String::as_str), Some("s1"));
   }
 
-  // 场景：max_iterations 构造——迭代超限。
-  // 预期：严重程度 Debug，消息含轮数对比，context 携带 turns 与 limit。
   #[test]
   fn max_iterations_sets_code_severity_and_context() {
     let err = max_iterations(3, 2);
@@ -296,8 +280,6 @@ mod tests {
     assert_eq!(context.get("limit").map(String::as_str), Some("2"));
   }
 
-  // 场景：repeated_truncation 构造——连续多轮输出截断收敛。
-  // 预期：严重程度 Debug，context 只携带连续轮次数值。
   #[test]
   fn repeated_truncation_sets_code_severity_and_context() {
     let err = repeated_truncation(3);
@@ -317,9 +299,6 @@ mod tests {
     );
   }
 
-  // 场景：budget_exceeded 构造——预算熔断。
-  // 预期：码为 agent.budget_exceeded、严重程度 Debug，context 携带
-  // session_key 与 detail（只有维度数值，不含账单正文）。
   #[test]
   fn budget_exceeded_sets_code_severity_and_context() {
     let err = budget_exceeded("s1", "session tokens 512000/500000");
@@ -339,8 +318,6 @@ mod tests {
     );
   }
 
-  // 场景：cancelled 构造——运行被取消。
-  // 预期：严重程度 Debug（取消不是故障路径），context 携带 session_key。
   #[test]
   fn cancelled_sets_code_severity_and_context() {
     let err = cancelled("s1");
@@ -351,8 +328,6 @@ mod tests {
     assert_eq!(context.get("session_key").map(String::as_str), Some("s1"));
   }
 
-  // 场景：context_build_error 构造——上下文构建失败。
-  // 预期：严重程度 Error，context 同时携带 session_key 与 reason。
   #[test]
   fn context_build_error_sets_code_severity_and_context() {
     let err = context_build_error("s1", "empty transcript");
@@ -367,8 +342,6 @@ mod tests {
     );
   }
 
-  // 场景：tool_exec_error 构造——聚合上报场景。
-  // 预期：严重程度 Warning，context 携带 reason（不进入回灌路径）。
   #[test]
   fn tool_exec_error_sets_code_severity_and_context() {
     let err = tool_exec_error("injected failure");

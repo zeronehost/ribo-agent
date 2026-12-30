@@ -210,9 +210,6 @@ mod tests {
     }
   }
 
-  // 场景：请求 → 通知帧 → 决策回执的完整闭环。
-  // 预期：通知订阅端收到 approval_request 帧；decide 后 request()
-  // 返回对应回执。
   #[tokio::test]
   async fn request_notifies_and_decide_delivers_outcome() {
     let router = HttpApprovalRouter::new(SessionEventHub::new(16));
@@ -240,8 +237,6 @@ mod tests {
     ));
   }
 
-  // 场景：跨用户决策——会话键与请求归属不一致。
-  // 预期：decide 返回 false，未决条目保留；本用户后续决策仍可送达。
   #[tokio::test]
   async fn cross_session_decision_is_rejected_and_entry_kept() {
     let router = HttpApprovalRouter::new(SessionEventHub::new(16));
@@ -275,8 +270,6 @@ mod tests {
     ));
   }
 
-  // 场景：决策端点对未知 request_id。
-  // 预期：decide 返回 false（handler 统一 404，不泄露存在性）。
   #[test]
   fn decide_unknown_request_id_returns_false() {
     let router = HttpApprovalRouter::new(SessionEventHub::new(16));
@@ -287,8 +280,6 @@ mod tests {
     ));
   }
 
-  // 场景：批准携带即席授权指令时钩子被调用（会话键透传）。
-  // 预期：钩子收到授权 spec 与请求的会话键。
   #[tokio::test]
   async fn approve_with_grant_invokes_grant_hook() {
     let calls: Arc<Mutex<Vec<(String, String)>>> =
@@ -332,9 +323,6 @@ mod tests {
     );
   }
 
-  // 场景：人类参与提问经 HTTP 通道发出并收到回答回执。
-  // 预期：通知帧类型为 human_question、选项含强制自定义项；
-  // decide(answer) 后 ask() 返回对应 HumanAnswer。
   #[tokio::test]
   async fn ask_notifies_human_question_and_delivers_answer() {
     let router = HttpApprovalRouter::new(SessionEventHub::new(16));

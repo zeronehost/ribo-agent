@@ -16,7 +16,7 @@ use ra_tools::{
 
 use ra_tools::fs::{FsRoot, check_cancel};
 
-/// copy 递归深度上限（与 grep 目录递归同口径）。
+/// copy 递归深度上限（与 grep 目录递归同规则）。
 const MAX_COPY_DEPTH: usize = 10;
 /// copy 单次调用的条目上限（文件 + 目录，防超大目录打爆输出与时长）。
 const MAX_COPY_ENTRIES: usize = 500;
@@ -389,7 +389,6 @@ impl AgentTool for CopyTool {
         format!("destination parent does not exist: {destination}"),
       ));
     }
-    // ===== 复制阶段（统一回滚出口）=====
     // overwrite=true 时目标为已存在文件：先把原内容备份到系统临时
     // 目录的工具私有子目录（pid + 纳秒防冲突），失败恢复、成功清理；
     // overwrite=false 目标为本次新建，失败整体删除。取消与错误走同
@@ -608,8 +607,6 @@ mod tests {
     assert_eq!(err.code(), PLUGIN_FORBIDDEN);
   }
 
-  // 场景：目录源超过条目上限，复制中途报错。
-  // 预期：目标目录被回滚删除，不留半成品；源目录原样保留。
   #[tokio::test]
   async fn copy_partial_failure_leaves_no_target() {
     let (tmp, tool) = copy_tool("copy-partial");
@@ -635,8 +632,6 @@ mod tests {
     assert!(src.exists(), "源目录必须原样保留");
   }
 
-  // 场景：目录源超过递归深度上限（MAX_COPY_DEPTH = 10）。
-  // 预期：报 tool.exec_failed，目标目录整体回滚，不留半成品。
   #[tokio::test]
   async fn copy_depth_limit_rolls_back() {
     let (tmp, tool) = copy_tool("copy-depth");
@@ -660,10 +655,6 @@ mod tests {
     );
   }
 
-  // 场景：目录树中途遇到符号链接报错（部分条目已复制）。
-  // 预期：同一回滚出口生效，目标目录整体不存在。
-  // 注：copy_dir 对每个条目先查取消再复制，取消与错误走同一出口，
-  // 本测试以确定性错误路径覆盖该出口（预取消路径另行覆盖）。
   #[cfg(unix)]
   #[tokio::test]
   async fn copy_symlink_failure_rolls_back_partial() {
@@ -686,7 +677,6 @@ mod tests {
     assert!(src.join("a").exists(), "源侧内容不受回滚影响");
   }
 
-  // 场景：取消信号已置位（递归前置检查命中），目标不应被创建。
   #[tokio::test]
   async fn copy_cancel_precheck_creates_nothing() {
     let (tmp, tool) = copy_tool("copy-cancel");
@@ -708,11 +698,6 @@ mod tests {
     assert!(!tmp.path().join("dst").exists(), "取消后目标不应存在");
   }
 
-  // 场景：覆盖失败恢复原目标内容。
-  // 构造：源文件存在但读失败——备份已建立，复制阶段失败后恢复原目标。
-  // 平台分支：Unix 用 000 权限使读取报 PermissionDenied（要求非 root 运行）；
-  // Windows 用共享模式独占打开源文件使 CopyFileExW 报共享冲突。
-  // 附带断言：目标父目录无备份残留，临时备份在恢复成功后清理。
   #[cfg(unix)]
   #[tokio::test]
   async fn copy_overwrite_failure_restores_original() {
@@ -750,10 +735,6 @@ mod tests {
     assert_no_backup_in_dir(&base, "失败恢复后临时备份基目录");
   }
 
-  // 场景：源为符号链接（copy 不跟随符号链接）——断链或指向沙箱内文件都拒绝；
-  // 父目录中的外指符号链接仍由沙箱路径校验拦下。
-  // 预期：符号链接源返回 tool.exec_failed，越界父目录返回
-  // tool.invalid_arguments，目标文件保持原样。
   #[cfg(unix)]
   #[tokio::test]
   async fn copy_symlink_source_is_rejected() {
@@ -800,8 +781,6 @@ mod tests {
     );
   }
 
-  // 场景：目录源 + overwrite=true——目录源不支持覆盖（现有约束），
-  // 前置拒绝且不产生任何副作用。
   #[tokio::test]
   async fn copy_dir_overwrite_is_rejected() {
     let (tmp, tool) = copy_tool("copy-dir-ow");
@@ -826,8 +805,6 @@ mod tests {
     );
   }
 
-  // 场景：覆盖成功后临时备份清理干净（备份与目标同目录，不能被
-  // 后续目录扫描扫到）。
   #[tokio::test]
   async fn copy_overwrite_success_cleans_backup() {
     let (tmp, tool) = copy_tool("copy-ow-clean");
@@ -848,8 +825,6 @@ mod tests {
     assert_no_backup_in_dir(tmp.path(), "成功覆盖后目标目录");
   }
 
-  // 场景：覆盖成功后系统临时目录里的工具私有备份目录被清理
-  // （备份已迁移出目标目录，残留检查落在注入的备份基目录上）。
   #[tokio::test]
   async fn copy_overwrite_success_cleans_temp_backup() {
     let (tmp, base, tool) = copy_tool_with_backup_base("copy-temp-clean");
@@ -907,9 +882,6 @@ mod tests {
     assert_no_backup_in_dir(&base, "失败恢复后临时备份基目录");
   }
 
-  // 场景：备份落在注入的基目录下且备份文件不带只读属性。
-  // 预期：Windows 依赖当前用户临时目录隔离，不设只读属性，
-  // 确保成功路径 remove_file 稳定成功；备份文件可正常删除。
   #[cfg(windows)]
   #[tokio::test]
   async fn backup_file_is_not_read_only() {
@@ -936,8 +908,6 @@ mod tests {
     std::fs::remove_dir(&backup.dir).expect("remove backup dir");
   }
 
-  // 场景：备份目录与文件权限仅当前用户可读（Unix）。
-  // 预期：备份目录 0700、备份文件 0600，组与其他用户不可访问。
   #[cfg(unix)]
   #[tokio::test]
   async fn backup_permissions_restricted_to_owner() {
@@ -963,9 +933,6 @@ mod tests {
     assert_eq!(file_mode, 0o600, "备份文件应为 0600");
   }
 
-  // 场景：覆盖失败后目标权限保持原样（Unix）。
-  // 构造：目标权限位 0o642，备份收紧到 0600 后恢复目标。
-  // 预期：恢复回写原权限位，目标不因备份收紧而连带变为 0600。
   #[cfg(unix)]
   #[tokio::test]
   async fn copy_overwrite_failure_restores_original_mode() {

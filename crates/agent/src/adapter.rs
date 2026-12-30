@@ -112,7 +112,7 @@ impl ToolProvider for FilteringToolProvider {
     self.manager.execute(&call, &ctx).await
   }
 
-  // 未知工具保守默认顺序执行，与 ToolManagerAdapter 同口径。
+  // 未知工具保守默认顺序执行，与 ToolManagerAdapter 同规则。
   fn execution_mode(&self, name: &str) -> ToolExecutionMode {
     if !self.allowed.iter().any(|allowed| allowed == name) {
       return ToolExecutionMode::Sequential;
@@ -157,8 +157,6 @@ mod tests {
     }
   }
 
-  // 场景：适配器透传工具声明。
-  // 预期：schema 列表非空且按名升序（ra-tools 契约，供请求 tools 段）。
   #[tokio::test]
   async fn schemas_are_non_empty_and_sorted() {
     let adapter = echo_adapter();
@@ -172,8 +170,6 @@ mod tests {
     assert_eq!(names, sorted);
   }
 
-  // 场景：适配器执行 echo 工具（零成本转引 ToolManager）。
-  // 预期：回显文本与入参一致（ToolOutput::Text 载荷）。
   #[tokio::test]
   async fn execute_echo_returns_text() {
     let adapter = echo_adapter();
@@ -189,8 +185,6 @@ mod tests {
     }
   }
 
-  // 场景：execution_mode 透传注册工具的模式。
-  // 预期：echo 未覆写 AgentTool 默认，返回 Parallel。
   #[test]
   fn execution_mode_matches_registered_tool() {
     let adapter = echo_adapter();
@@ -198,8 +192,6 @@ mod tests {
     assert_eq!(adapter.execution_mode("echo"), ToolExecutionMode::Parallel);
   }
 
-  // 场景：execution_mode 查询未注册工具。
-  // 预期：保守默认返回 Sequential（宁可串行也不冒险并行）。
   #[test]
   fn execution_mode_unknown_defaults_to_sequential() {
     let adapter = echo_adapter();
@@ -210,8 +202,6 @@ mod tests {
     );
   }
 
-  // 场景：适配器克隆廉价（内部仅一个 Arc）。
-  // 预期：克隆体执行结果与原体一致（共享同一管理器）。
   #[tokio::test]
   async fn cloned_adapter_shares_manager() {
     let adapter = echo_adapter();

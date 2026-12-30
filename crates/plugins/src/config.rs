@@ -88,7 +88,6 @@ impl PluginRuntimeConfig {
 mod tests {
   use super::*;
 
-  /// 场景：进程默认配置与约定值一致。
   #[test]
   fn default_values_match_design_contract() {
     let cfg = PluginRuntimeConfig::default();

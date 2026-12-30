@@ -29,7 +29,7 @@ pub const PLANNING_INSTRUCTION: &str = "\
 
 /// 主会话恒注入的子代理委派指引段（无需配置开关）。
 ///
-/// 与 [`PLANNING_INSTRUCTION`] 同口径：只表达「按任务复杂度自主决定是否
+/// 与 [`PLANNING_INSTRUCTION`] 同规则：只表达「按任务复杂度自主决定是否
 /// 委派」，不强制派生；作为静态段注入，保证同一会话内逐字节稳定。
 pub const SUBAGENT_INSTRUCTION: &str = "\
 <subagent-guidance>

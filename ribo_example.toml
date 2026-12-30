@@ -70,7 +70,7 @@ max_retries = 3                # 默认 3（不含首次请求）
 initial_backoff_ms = 500       # 默认 500，首次重试基础退避
 jitter_ratio = 0.25            # 默认 0.25，延迟 ±25% 随机抖动
 
-# ── compression 层（ContextConfig.compaction，运行期唯一真值）──
+# ── compression 层（运行期以 ContextConfig.compaction 为准）──
 # 注意：enabled = false 时，本段其余参数全部不生效——它们只在压缩开启后
 # 才被读取。summarizer_model 缺省时使用当前主模型生成摘要（默认同模型）。
 [compression]
@@ -113,7 +113,7 @@ tool_notes = false             # 默认 false，本会话工具失败经验注�
 
 # ── budget 层（按会话累计用量限额，触限下一轮开始前熔断）──────
 # 账本为内存态：同一会话跨回合累计，进程重启后清零。
-# 口径是累计消费量（含每轮重复上报的 cacheRead），不是单次请求上下文占用；
+# 这里统计累计消费量（含每轮重复上报的 cacheRead），不是单次请求上下文占用；
 # 上下文压缩按 [compression] 的窗口估算独立触发，两者互不影响。
 # 三个限额均为 0 = 不限；负值或费用限额填 nan 会在装配期报错 config.invalid_budget。
 # [budget]

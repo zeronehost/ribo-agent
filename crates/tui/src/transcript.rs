@@ -16,9 +16,9 @@ pub const MAX_TRANSCRIPT_BYTES: usize = 64 * 1024;
 /// `call › <name> <arguments>` 中参数单行摘要的字符上限。
 const MAX_ARGS_CHARS: usize = 120;
 
-/// 格式化单条消息为对话区同前缀口径的文本块（不含消息间空行）。
+/// 格式化单条消息为对话区同前缀规则的文本块（不含消息间空行）。
 ///
-/// 全量转录与实时增量共用此口径；空内容消息返回空串，由拼接方跳过。
+/// 全量转录与实时增量共用此规则；空内容消息返回空串，由拼接方跳过。
 pub fn format_transcript_message(message: &Message) -> String {
   let mut lines: Vec<String> = Vec::new();
   match message {
@@ -202,7 +202,7 @@ pub fn truncate_transcript_lines(
   out
 }
 
-/// 把子会话转录格式化为对话区同前缀口径的纯文本；消息间空一行。
+/// 把子会话转录格式化为对话区同前缀规则的纯文本；消息间空一行。
 ///
 /// 累计字节超过 `max_bytes` 时停止追加并附「（轨迹过长，已截断）」。
 pub fn format_subagent_transcript(
@@ -295,8 +295,6 @@ mod tests {
     assert!(text.contains("\n\n"));
   }
 
-  // 场景：子代理轨迹含纯空白推理占位块（如 "\n"）。
-  // 预期：不输出空的 `think ›` 行，等价无 think。
   #[test]
   fn blank_thinking_placeholder_is_skipped_in_transcript() {
     let text = format_subagent_transcript(
@@ -317,8 +315,6 @@ mod tests {
     assert!(text.contains("assistant › 结论"));
   }
 
-  // 场景：子代理轨迹内的文件读写工具调用与结果含文件正文。
-  // 预期：参数只保留 path，结果只显示行数或隐藏文案，不泄露正文。
   #[test]
   fn file_tools_in_transcript_never_leak_content() {
     let secret = "SECRET_FILE_BODY";
@@ -371,8 +367,6 @@ mod tests {
     assert!(small.len() <= 40);
   }
 
-  // 场景：子代理多轮工具调用反复携带同一段推理，且正文为纯空白占位。
-  // 预期：相同 think 全文只保留一次，空白正文不出现 assistant 卡片行。
   #[test]
   fn duplicate_thinking_and_blank_assistant_are_skipped_in_transcript() {
     let think = || {
@@ -427,7 +421,6 @@ mod tests {
     assert!(text.contains("error › 尾部告警"));
   }
 
-  // 场景：实时增量块与全量转录走同一去重口径。
   #[test]
   fn live_incremental_blocks_dedupe_thinking_like_full_transcript() {
     let msg = assistant(vec![

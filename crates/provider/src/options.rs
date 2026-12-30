@@ -62,7 +62,7 @@ pub struct StreamOptions {
   pub max_format_repair_attempts: Option<u32>,
   /// 请求侧缓存控制；`None` 表示本请求不下发显式缓存标记（adapter
   /// 可能按 per-provider 兼容开关 `CompatConfig::prompt_cache` 补缺省
-  /// 标记）。与 `response_format` 同口径：未设置时所有支持方行为由
+  /// 标记）。与 `response_format` 同规则：未设置时所有支持方行为由
   /// compat 决定，不支持方静默跳过。
   pub cache_control: Option<CacheControl>,
 }
@@ -207,10 +207,6 @@ impl CancelToken {
 mod tests {
   use super::*;
 
-  // 场景：默认选项不含缓存标记（兼容性关键断言——漏了 Default 里的
-  // cache_control: None 会让所有未显式构造完整结构体的调用方编译不过，
-  // 而填了 Some 会让未配置缓存的 provider 请求体发生变化）。
-  // 预期：`StreamOptions::default().cache_control` 为 `None`。
   #[test]
   fn default_cache_control_is_none() {
     assert!(StreamOptions::default().cache_control.is_none());
@@ -218,8 +214,6 @@ mod tests {
     assert_eq!(CacheControl::system().scope, CacheScope::System);
   }
 
-  // 场景：from_token 桥接的令牌与源令牌共享取消状态。
-  // 预期：根令牌触发后，包装令牌立即观测到取消，且 cancelled() 可等待完成。
   #[tokio::test]
   async fn from_token_shares_cancellation_with_source() {
     let root = CancellationToken::new();
@@ -235,8 +229,6 @@ mod tests {
     .expect("bridged token must observe cancellation");
   }
 
-  // 场景：两个令牌各自独立（from_token 不产生隐式关联）。
-  // 预期：触发 a 不影响默认构造的 b，保持取消语义隔离。
   #[tokio::test]
   async fn from_token_keeps_tokens_independent() {
     let a = CancelToken::from_token(CancellationToken::new());

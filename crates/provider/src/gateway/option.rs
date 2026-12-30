@@ -40,10 +40,6 @@ impl Default for GatewayConfig {
 mod tests {
   use super::*;
 
-  /// 场景：读取网关配置默认值。
-  ///
-  /// 预期：建流超时 600s、熔断阈值 5、冷却 30s、并发上限 100、
-  /// 流空闲超时默认不限制。
   #[test]
   fn default_config_has_documented_values() {
     let config = GatewayConfig::default();

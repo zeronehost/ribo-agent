@@ -309,8 +309,6 @@ mod tests {
     }
   }
 
-  // 场景：schema 编译与校验。
-  // 预期：自由问题与 1..=9 选项通过；超量选项、空问题、重复选项被拒。
   #[test]
   fn ask_user_schema_validator() {
     let schema = AskUserTool::new().schema;
@@ -331,8 +329,6 @@ mod tests {
     })));
   }
 
-  // 场景：选项模式回答。
-  // 预期：问题与选项送达通道，回答文本与来源回灌，details 标记成功。
   #[tokio::test]
   async fn ask_user_returns_chosen_option() {
     let channel = Arc::new(MockHumanChannel {
@@ -361,8 +357,6 @@ mod tests {
     assert_eq!(seen.display_options().last().unwrap(), CUSTOM_OPTION);
   }
 
-  // 场景：自由输入与非交互降级。
-  // 预期：自由输入标记正确；无通道时不报错，提示模型自行决策。
   #[tokio::test]
   async fn ask_user_free_form_and_no_channel() {
     let channel = Arc::new(MockHumanChannel {
@@ -398,7 +392,6 @@ mod tests {
     assert!(fallback.details.is_none());
   }
 
-  // 场景：已有计划时追加重规划指令；无计划、无人工回答时不追加。
   #[test]
   fn replan_instruction_only_when_human_answered_and_planned() {
     let plan_text = format!(

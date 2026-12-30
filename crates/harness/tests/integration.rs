@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use ra_agent::{
   agent::BaseAgent,
-  session_meta::SessionKind,
+  session::SessionKind,
   traits::{
     PassthroughContextProvider, SessionProvider, ToolProvider,
     user_text_message,
@@ -205,9 +205,6 @@ fn tool_use_step(call_id: &'static str) -> MockStep {
 
 /// 会话跨「重启」持久化，回放无重复，continue_run 成功。
 ///
-/// 场景：两轮 prompt 落盘 → 丢弃全部内存结构（模拟进程重启）→
-/// 用同一磁盘目录重建 Provider/Agent → 回放校验 → 模拟一条未处理的
-/// user 消息（中断状态）→ continue_run → 再落盘后可二次冷启动。
 #[tokio::test]
 async fn session_survives_restart_without_duplicates() {
   let dir = test_dir("session_survives_restart_without_duplicates");
@@ -268,9 +265,6 @@ async fn session_survives_restart_without_duplicates() {
 
 /// 轮次耗尽的已产出消息不丢失：错误路径落盘 → 重启回放保留 → 可续跑。
 ///
-/// 场景：max_iterations=1 + 首轮 tool_use（产出 user + 助手 + 工具结果后超限）
-/// → prompt 返回 agent.max_iterations → 磁盘含 3 条 → 重建后回放 3 条
-/// → 追加 user 后续跑成功并再落盘。
 #[tokio::test]
 async fn max_iterations_output_persists_and_can_continue() {
   let dir = test_dir("max_iterations_output_persists_and_can_continue");
@@ -379,10 +373,6 @@ impl ToolProvider for GatedTools {
 
 /// `session_busy` 错误路径短路：被重入门禁拒绝的调用不落盘。
 ///
-/// 场景：A 在工具执行处挂起（持有运行权）→ B prompt 被 CAS 拒绝返回
-/// `agent.session_busy` → 此前 B 的差量补写会把 A 已写回内存的产出误
-/// 归属 B 并重复落盘；Phase 1 短路后零产出不落盘。放行 A 完成 → 磁盘
-/// 恰好 4 条（A 的 user + 助手 + 工具结果 + 助手），无重复、无 B 的输入。
 #[tokio::test]
 async fn session_busy_error_path_does_not_persist_concurrent_output() {
   use ra_agent::{error::SESSION_BUSY, events::AgentEvent};
@@ -448,9 +438,6 @@ async fn session_busy_error_path_does_not_persist_concurrent_output() {
 
 /// 逐轮落盘：轮首把截至当时的产出增量写入转录，回合收尾补齐剩余增量。
 ///
-/// 场景：max_bytes=1 → 第二轮轮首触发 persist_partial（写「截至当时的
-/// 全部产出」）→ 回合收尾补写末轮增量 + run_end → 重启回放恰好 4 条，
-/// 无重复，且跨批次 parent 链连续（末轮记录续接逐轮批次最后一条）。
 #[tokio::test]
 async fn checkpoint_turn_persisted_and_closed_run_replays_clean() {
   let dir = test_dir("checkpoint_turn_persisted_and_closed_run_replays_clean");
@@ -486,7 +473,7 @@ async fn checkpoint_turn_persisted_and_closed_run_replays_clean() {
   assert!(content.contains("\"type\":\"run_end\""), "应写回合闭合标记");
 
   // message 记录恰好 4 条，且跨批次 parent 链连续：每条 parent 指向
-  // 上一条的 id（首轮批次与末轮增量两个物理写入段共用同一条链）
+  // 上一条的 id（首轮批次与末轮增量两个物理写入段共用条链）
   let records: Vec<serde_json::Value> = content
     .lines()
     .filter(|l| l.contains("\"type\":\"message\""))
@@ -518,9 +505,6 @@ async fn checkpoint_turn_persisted_and_closed_run_replays_clean() {
 /// 中断恢复：逐轮落盘的批次已在盘上、末轮增量与 run_end 未写即
 /// 「进程死亡」→ 重启回放恢复已落盘的前几轮产出。
 ///
-/// 场景：跑一回合（第二轮轮首已逐轮落盘前 3 条产出）后，手工删除文件
-/// 中末轮 message 与 run_end 行（模拟进程在逐轮批次后、回合收尾前
-/// 死亡）→ 重建回放恢复逐轮批次的消息，无需 partial 快照。
 #[tokio::test]
 async fn interrupted_run_keeps_turn_persisted_messages() {
   let dir = test_dir("interrupted_run_keeps_turn_persisted_messages");
@@ -698,8 +682,6 @@ async fn memory_disabled_does_not_project() {
   assert!(memory.last_projected("s1").await.expect("cursor").is_none());
 }
 
-// ============ 会话快照 / 回滚与分支摘要 ============
-
 use ra_harness::Compactor;
 use ra_provider::context::Context;
 
@@ -758,9 +740,6 @@ fn build_harness_with_branch_summary(
 
 /// fork → 修改 → 回滚 → 重启后复现同一段会话（核心场景）。
 ///
-/// 场景：u1 → a1（打快照 old-tip）→ 从 u1 分支 u2 → b1 → 回滚 old-tip。
-/// 预期：分叉段（u2 + b1）被摘要，摘要消息挂到 a1 并成为活跃叶；
-/// 重启回放 = u1 + a1 + 摘要消息；未装配压缩器时降级占位文本。
 #[tokio::test]
 async fn rollback_replays_same_view() {
   let dir = test_dir("rollback_replays_same_view");
@@ -1068,10 +1047,6 @@ async fn summary_message_becomes_active_leaf() {
 
 /// 子代理会话：预算共享、meta 落盘与按 kind 过滤。
 ///
-/// 场景：父会话建账本 → `get_or_create_with_usage` 派生子会话 →
-/// 子会话共享父账本实例、首行 meta 写 `kind=subagent` / `parent_session_key`
-/// → 冷启动回放恢复 kind → `list_sessions` 只返回用户会话（自定义含
-/// `/sub/` 的用户键不被隐藏，按 kind 过滤而非子串匹配）。
 #[tokio::test]
 async fn subagent_session_shares_budget_and_filters_by_kind() {
   let dir = test_dir("subagent_session_shares_budget_and_filters_by_kind");
@@ -1136,9 +1111,6 @@ async fn subagent_session_shares_budget_and_filters_by_kind() {
 
 /// `prompt_messages_with_attribution`：调用方归因进落盘记录。
 ///
-/// 场景：子会话已物化（get_or_create_with_usage 先建会话与 subagent
-/// meta）→ 带 attribution 跑回合 → 落盘记录携带调用方 run_id，子会话
-/// meta 的 kind 不被覆盖成 User。
 #[tokio::test]
 async fn prompt_with_attribution_persists_under_caller_run_id() {
   let dir = test_dir("prompt_with_attribution_persists_under_caller_run_id");

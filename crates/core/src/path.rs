@@ -276,8 +276,6 @@ mod tests {
     }
   }
 
-  /// 场景：词法判定识别安全与非法路径。
-  /// 预期：相对且无 .. 的路径为真；绝对、空、含 .. 的为假。
   #[test]
   fn lexical_safety_classifies_paths() {
     assert!(is_lexically_safe(Path::new("skills/review.md")));
@@ -288,8 +286,6 @@ mod tests {
     assert!(!is_lexically_safe(Path::new("/absolute/path")));
   }
 
-  /// 场景：域内正常相对路径解析。
-  /// 预期：返回一个位于 canonical 域根内、已消解符号链接的路径。
   #[test]
   fn resolve_in_domain_accepts_safe_relative_path() {
     let tmp = TempRoot::new("ok");
@@ -307,8 +303,6 @@ mod tests {
     assert!(got.ends_with("skills/review.md"));
   }
 
-  /// 场景：词法非法的域内路径被拒绝。
-  /// 预期：绝对路径、含 ..、空串均返回 path.invalid。
   #[test]
   fn resolve_in_domain_rejects_lexical_violations() {
     let tmp = TempRoot::new("lexical");
@@ -323,8 +317,6 @@ mod tests {
     }
   }
 
-  /// 场景：域内符号链接指向域外目录。
-  /// 预期：canonicalize 后归属判定失败，返回 path.escaped。
   #[test]
   fn resolve_in_domain_rejects_symlink_escape() {
     let tmp = TempRoot::new("symlink");
@@ -350,8 +342,6 @@ mod tests {
     assert_eq!(err.code(), PATH_ESCAPED);
   }
 
-  /// 场景：域根本身可为绝对路径（域选择器语义，不参与沙箱校验）。
-  /// 预期：绝对域根 + 域内相对路径正常解析。
   #[test]
   fn resolve_in_domain_allows_absolute_domain_root() {
     let tmp = TempRoot::new("absroot");

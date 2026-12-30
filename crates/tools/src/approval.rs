@@ -384,7 +384,7 @@ pub fn next_request_id() -> String {
 /// 生成参数展示视图：敏感键打码 `***`、非敏感键原文、超长截断。
 ///
 /// 只处理顶层键（嵌套结构原样保留给 serde 序列化，与参数谓词的
-/// 顶层匹配口径一致）；截断按字节计，避免多字节字符被劈开时
+/// 顶层匹配规则一致）；截断按字节计，避免多字节字符被劈开时
 /// 以字符边界回退。
 pub fn args_display(args: &Value) -> String {
   // 逐键替换敏感值，得到展示用副本
@@ -427,8 +427,6 @@ mod tests {
 
   use super::*;
 
-  // 场景：参数含敏感键与非敏感键。
-  // 预期：敏感键值打码为 `***`，非敏感键值原文保留。
   #[test]
   fn args_display_masks_sensitive_values() {
     let args = json!({
@@ -443,8 +441,6 @@ mod tests {
     assert!(!display.contains("sk-super-secret"));
   }
 
-  // 场景：参数超长（超过 4KB）。
-  // 预期：截断并附省略标记，截断点不劈开多字节字符。
   #[test]
   fn args_display_truncates_oversized_args() {
     let args = json!({ "text": "汉".repeat(3000) });
@@ -453,23 +449,17 @@ mod tests {
     assert!(display.len() < ARGS_DISPLAY_MAX_BYTES + 32);
   }
 
-  // 场景：非对象参数。
-  // 预期：无键可打码，原样展示。
   #[test]
   fn args_display_non_object_passthrough() {
     assert_eq!(args_display(&json!("plain")), "\"plain\"");
   }
 
-  // 场景：敏感键大小写变体。
-  // 预期：小写化匹配，`ApiKey` 同样打码。
   #[test]
   fn args_display_matches_case_insensitive_keys() {
     let args = json!({ "ApiKey": "value" });
     assert!(args_display(&args).contains("***"));
   }
 
-  // 场景：选项模式必须包含强制自定义项，去重并剔除模型自带的自定义项。
-  // 预期：展示选项末尾恒为 CUSTOM_OPTION；空选项（自由输入）不追加选项。
   #[test]
   fn human_question_display_options_always_include_custom() {
     let question = HumanQuestion {
@@ -493,8 +483,6 @@ mod tests {
     assert!(free.display_options().is_empty());
   }
 
-  // 场景：请求标识唯一性。
-  // 预期：连续生成不重复，前缀格式 `req-`。
   #[test]
   fn next_request_id_is_unique() {
     let a = next_request_id();
@@ -522,8 +510,6 @@ mod tests {
     }
   }
 
-  // 场景：命中即停——首条命中的规则决定动作，后续规则不再评估。
-  // 预期：第一条 ask 生效，即使第二条 deny 更靠后。
   #[test]
   fn evaluate_rules_first_match_wins() {
     let rules = vec![
@@ -543,9 +529,6 @@ mod tests {
     }
   }
 
-  // 场景：工具名精确匹配与参数谓词。
-  // 预期：工具不匹配返回 None；谓词键缺失不命中；`*` 全段、
-  // `前缀*` 前缀、精确值三种模式各自生效。
   #[test]
   fn evaluate_rules_tool_and_params_matching() {
     let rules = vec![rule(
@@ -588,8 +571,6 @@ mod tests {
     );
   }
 
-  // 场景：ask_with_edit 的建议传递。
-  // 预期：Ask 规则的 suggested_edit 原样回传。
   #[test]
   fn evaluate_rules_carries_suggested_edit() {
     let suggestion = json!({ "path": "/tmp/ribo-out" });
@@ -613,7 +594,6 @@ mod tests {
     }
   }
 
-  // 场景：deny 理由组装——规则 note 优先，缺省按工具名兜底。
   #[test]
   fn evaluate_rules_deny_reason_from_note() {
     let noted = vec![RiskRule {

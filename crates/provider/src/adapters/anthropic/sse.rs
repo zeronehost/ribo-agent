@@ -302,7 +302,6 @@ mod tests {
   };
   use ra_core::message::Content;
 
-  /// 场景：共享传输层按空行切帧，Anthropic 的 event / data 字段正确提取。
   #[test]
   fn parser_parses_anthropic_sse_frame() {
     init();
@@ -316,9 +315,6 @@ mod tests {
     assert!(parser.finish().is_empty());
   }
 
-  /// 场景：多帧连续到达 + 末帧不带空行（部分网关行为）。
-  ///
-  /// 预期：feed 产出首帧，finish 冲刷出无空行末帧。
   #[test]
   fn parser_handles_multiple_frames_and_trailing_without_blank_line() {
     init();
@@ -340,10 +336,6 @@ mod tests {
     assert_eq!(tail[0].event.as_deref(), Some("message_stop"));
   }
 
-  /// 场景：流内 error 事件（限流）。
-  ///
-  /// 预期：映射为 RATE_LIMITED 并以 Error 终结——历史实现会忽略该事件，
-  /// 只能等 EOF 走截断路径且丢失错误码。
   #[tokio::test]
   async fn error_event_terminates_with_mapped_code() {
     init();
@@ -375,13 +367,6 @@ mod tests {
     }
   }
 
-  /// 场景：完整工具调用流——content_block_start 注册
-  /// tool_use 的 id/name，input_json_delta 累积参数，message_stop 终结。
-  ///
-  /// 预期：`ToolCallEnd` 事件与 done 消息携带**完整** ToolCall
-  /// （id/name 来自 content_block_start 注册，arguments 由参数片段聚合、
-  /// finalize 回写 output.content）——两处与 build_params 的
-  /// tool_use/tool_result 往返映射闭环，多轮回灌 tool_use_id 不为空。
   #[tokio::test]
   async fn tool_use_stream_aggregates_id_name_and_arguments() {
     init();
@@ -459,12 +444,6 @@ mod tests {
     }
   }
 
-  /// 场景：`message_delta.usage` 携带缓存用量字段（请求侧缓存命中后
-  /// 服务端上报 `cache_read_input_tokens` / `cache_creation_input_tokens`）。
-  ///
-  /// 预期：`cache_read` / `cache_write` 正确解析；`input` 保持
-  /// `input_tokens` 原值（Anthropic 语义不含缓存，不从 input 扣减）；
-  /// `total_tokens` 保持 0，`context_tokens()` 走分量求和兜底。
   #[tokio::test]
   async fn message_delta_parses_cache_usage_without_deduction() {
     init();

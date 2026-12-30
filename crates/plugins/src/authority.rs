@@ -192,7 +192,6 @@ mod tests {
     }
   }
 
-  /// 场景：清单完全一致 → 校验通过。
   #[test]
   fn matching_authority_passes() {
     let auth = authority("t", &["echo", "greet"]);
@@ -200,7 +199,6 @@ mod tests {
     assert!(check_authority("t", &tools, &auth).is_ok());
   }
 
-  /// 场景：guest 多报工具（不在权威清单中）→ 拒绝。
   #[test]
   fn guest_extra_tool_is_rejected() {
     let auth = authority("t", &["echo"]);
@@ -213,7 +211,6 @@ mod tests {
     );
   }
 
-  /// 场景：权威清单声明 guest 未提供的工具 → 拒绝。
   #[test]
   fn authority_extra_tool_is_rejected() {
     let auth = authority("t", &["echo", "phantom"]);
@@ -226,7 +223,6 @@ mod tests {
     );
   }
 
-  /// 场景：schema 篡改（parameters 不一致）→ 拒绝。
   #[test]
   fn schema_mismatch_is_rejected() {
     let auth = AuthorityManifest {
@@ -248,7 +244,6 @@ mod tests {
     );
   }
 
-  /// 场景：plugin_id 不一致 → 拒绝。
   #[test]
   fn plugin_id_mismatch_is_rejected() {
     let auth = authority("other", &[]);
@@ -260,7 +255,6 @@ mod tests {
     );
   }
 
-  // 场景：manifest 缺省 event_subscribe → 解析成功且订阅为空（旧清单零行为变化）。
   #[test]
   fn missing_event_subscribe_defaults_to_empty() {
     let auth = AuthorityManifest::from_json(br#"{"plugin_id":"t","tools":[]}"#)
@@ -268,7 +262,6 @@ mod tests {
     assert!(auth.event_subscribe.is_empty());
   }
 
-  // 场景：合法 event_subscribe → 解析为对应 kind 集合。
   #[test]
   fn event_subscribe_parses_kinds() {
     let auth = AuthorityManifest::from_json(
@@ -285,8 +278,6 @@ mod tests {
     );
   }
 
-  // 场景：event_subscribe 含未知标签（拼写错误）→ 装配期 Fail-Fast，
-  // 不静默降级为空订阅。
   #[test]
   fn unknown_event_kind_fails_fast() {
     let err = AuthorityManifest::from_json(

@@ -116,8 +116,6 @@ fn limited_response(retry_after_secs: u64) -> Response {
 mod tests {
   use super::*;
 
-  // 场景：窗口内未达上限。
-  // 预期：每次放行，剩余额度递减。
   #[test]
   fn admits_within_limit() {
     let limiter = RateLimiter::per_minute(3);
@@ -126,8 +124,6 @@ mod tests {
     assert_eq!(limiter.admit(), Ok(0));
   }
 
-  // 场景：窗口内超限。
-  // 预期：返回重置剩余秒数（至少 1），重试秒数随时间递减。
   #[test]
   fn rejects_over_limit() {
     let limiter = RateLimiter::per_minute(2);
@@ -137,9 +133,6 @@ mod tests {
     assert!((1..=60).contains(&err), "重置秒数应在窗口范围内: {err}");
   }
 
-  // 场景：窗口翻转重置。
-  // 预期：构造 1 秒窗口的限流器（借 window 字段验证翻转逻辑），
-  // 等窗口过期后再次放行且计数从头开始。
   #[tokio::test]
   async fn resets_after_window_flip() {
     let mut limiter = RateLimiter::per_minute(1);

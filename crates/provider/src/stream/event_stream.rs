@@ -271,9 +271,6 @@ mod tests {
     AssistantMessage::terminal("p1", "m1", StopReason::Stop, "", 0)
   }
 
-  /// 场景：建流失败折叠为即时终结流。
-  ///
-  /// 预期：`next()` 收到的 `Error` 事件保留原错误码与错误文本。
   #[tokio::test]
   async fn from_result_folds_error_and_preserves_code() {
     let err = pre_stream(SERVER_ERROR, "boom");
@@ -284,9 +281,6 @@ mod tests {
     assert!(format!("{event:?}").contains("boom"));
   }
 
-  /// 场景：建流成功时 `from_result` 原样透传。
-  ///
-  /// 预期：`result()` 返回原始流的最终消息。
   #[tokio::test]
   async fn from_result_returns_original_stream() {
     let (producer, stream) = ProviderEventStreamProducer::build();
@@ -299,9 +293,6 @@ mod tests {
     assert_eq!(message.stop_reason, StopReason::Stop);
   }
 
-  /// 场景：错误 context 中带有 provider / model 元信息。
-  ///
-  /// 预期：折叠消息能还原这两个字段。
   #[tokio::test]
   async fn from_result_restores_metadata_from_context() {
     let err = pre_stream(SERVER_ERROR, "boom")
@@ -316,10 +307,6 @@ mod tests {
     assert_eq!(message.model, "m1");
   }
 
-  /// 场景：错误构造器写入 provider / model 元信息槽位。
-  ///
-  /// 预期：`pre_stream` 生成的错误自带两个 context 键，`from_result`
-  /// 可直接读取；适配器可用真实值覆盖。
   #[test]
   fn pre_stream_error_carries_provider_metadata() {
     let err = pre_stream(SERVER_ERROR, "boom");
@@ -328,9 +315,6 @@ mod tests {
     assert!(context.contains_key("model"));
   }
 
-  /// 场景：生产端未终结即被丢弃。
-  ///
-  /// 预期：`result()` 兜底为 STREAM_INTERRUPTED，永不永久挂起。
   #[tokio::test]
   async fn producer_dropped_before_terminal_yields_interrupted() {
     let (producer, stream) = ProviderEventStreamProducer::build();
@@ -340,9 +324,6 @@ mod tests {
     assert_eq!(err.code(), STREAM_INTERRUPTED);
   }
 
-  /// 场景：`split` 拆出的事件通道与终态通道各自独立可用。
-  ///
-  /// 预期：事件通道收到 `Done`，终态通道收到同一条最终消息。
   #[tokio::test]
   async fn split_exposes_event_and_result_channels() {
     let (producer, stream) = ProviderEventStreamProducer::build();
@@ -356,9 +337,6 @@ mod tests {
     assert_eq!(message.stop_reason, StopReason::Stop);
   }
 
-  /// 场景：读到终结事件后继续调用 `next`。
-  ///
-  /// 预期：后续读取一律返回 `None`，不会挂起或重复返回终结事件。
   #[tokio::test]
   async fn next_after_terminal_returns_none() {
     let (producer, mut stream) = ProviderEventStreamProducer::build();

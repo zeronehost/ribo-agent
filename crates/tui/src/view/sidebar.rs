@@ -169,8 +169,6 @@ mod tests {
     assert_eq!(bar, "··········");
   }
 
-  // 场景：上下文「当前」行显示 `<当前量>/<窗口>(nn%)`。
-  // 预期：1502 / 2048 → `1.5K/2.0K (73%)`；窗口未知时只显示当前量。
   #[test]
   fn current_line_shows_current_over_window_ratio() {
     use ratatui_kit::ratatui::backend::TestBackend;

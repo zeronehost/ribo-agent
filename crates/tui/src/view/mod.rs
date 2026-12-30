@@ -1,14 +1,17 @@
 //! 视图层：`View` trait（即时模式、无状态渲染）与五区根布局。
 //!
 //! 审批弹框已改由组件树的 `Modal` 基础弹层绘制（见 `crate::component::ApprovalModal`），
-//! 本模块仅提供其卡片正文与几何/滚动窗口口径。
+//! 本模块仅提供其卡片正文与几何/滚动窗口规则。
 //!
 
 pub mod dialog;
 pub mod help_overlay;
 pub mod input;
 pub mod loading;
+pub mod overlay;
 pub mod sidebar;
+
+pub(crate) use overlay::interaction_card_layout;
 
 use ratatui_kit::ratatui::Frame;
 use ratatui_kit::ratatui::layout::{Constraint, Rect};
@@ -80,12 +83,12 @@ impl RootLayout {
     terminal_width >= 60
   }
 
-  /// 对话区屏幕区域（渲染与鼠标命中检测共用同一布局）。
+  /// 对话区屏幕区域（渲染与鼠标命中检测共用布局）。
   pub fn dialog_area(&self, area: Rect, state: &AppState) -> Rect {
     self.split_layout(area, state).1
   }
 
-  /// 输入区屏幕区域（渲染与鼠标命中检测共用同一布局）。
+  /// 输入区屏幕区域（渲染与鼠标命中检测共用布局）。
   pub fn input_area(&self, area: Rect, state: &AppState) -> Rect {
     self.split_layout(area, state).3
   }
@@ -93,7 +96,7 @@ impl RootLayout {
   /// 动态布局切分：返回 (侧栏, 对话区, loading, 输入区)，侧栏隐藏时为 None。
   ///
   /// 输入区高度按**折行后的视觉行数**动态（封顶 MAX_INPUT_ROWS）：
-  /// 与 InputView 渲染共用 wrapped_lines 口径。宽度取输入区实际内宽
+  /// 与 InputView 渲染共用 wrapped_lines 规则。宽度取输入区实际内宽
   /// （列宽 - 侧栏 - 边框左右各 1），保证行数估算与折行渲染不漂移。
   fn split_layout(
     &self,
@@ -163,9 +166,16 @@ impl RootLayout {
       self.help.render(frame, area, state);
     }
     if let Some(text) = &state.overlay_text {
-      render_text_overlay(frame, area, "提示", text, state.overlay_scroll);
+      overlay::render_text_overlay(
+        frame,
+        area,
+        "提示",
+        text,
+        state.overlay_scroll,
+        state.scrollbar_hover,
+      );
     }
-    // 审批 / 提问弹框置顶绘制：与通用浮层同一行窗口口径，模态接管期间
+    // 审批 / 提问弹框置顶绘制：与通用浮层同一行窗口规则，模态接管期间
     // 按键由 `approval::handle_approval_key` 独占。
     if let Some(req) = &state.pending_approval
       && (req.question.is_some() || !state.approval_editing)
@@ -188,31 +198,9 @@ impl RootLayout {
       } else {
         "待审批"
       };
-      render_card_popup(frame, area, title, width, height, &visible);
+      overlay::render_card_popup(frame, area, title, width, height, &visible);
     }
   }
-}
-
-/// 按已计算好的几何绘制居中弹窗（Clear 清底 + 边框 + 预折行正文）。
-fn render_card_popup(
-  frame: &mut Frame,
-  area: Rect,
-  title: &str,
-  width: u16,
-  height: u16,
-  visible: &str,
-) {
-  use ratatui_kit::ratatui::widgets::{Block, Clear, Paragraph};
-  let width = width.min(area.width);
-  let height = height.min(area.height);
-  let x = area.x + area.width.saturating_sub(width) / 2;
-  let y = area.y + area.height.saturating_sub(height) / 2;
-  let popup = Rect::new(x, y, width, height);
-  frame.render_widget(Clear, popup);
-  let block = Block::bordered().title(title);
-  let inner = block.inner(popup);
-  frame.render_widget(block, popup);
-  frame.render_widget(Paragraph::new(visible), inner);
 }
 
 /// 审批卡片正文（委托纯函数 [`crate::event_reducer::approval_card`]）。
@@ -271,102 +259,10 @@ pub(crate) fn interaction_card(
   }
 }
 
-/// 交互弹窗几何与可见正文窗口，供 `Modal` 基础弹层与测试共用。
-///
-/// 弹窗宽度封顶 72 列，高度 = 预折行内容行数 + 上下边框并封顶终端高度；
-/// 按 `scroll` 取可视窗口，与 `App::on_key` / `on_mouse_scroll` 的偏移口径一致。
-pub(crate) fn interaction_card_layout(
-  req: &ra_tools::approval::ApprovalRequest,
-  terminal_width: u16,
-  terminal_height: u16,
-  scroll: u16,
-  question_editing: bool,
-  editor_text: &str,
-) -> (u16, u16, String) {
-  card_layout(
-    &interaction_card(req, question_editing, editor_text),
-    terminal_width,
-    terminal_height,
-    scroll,
-  )
-}
-
-fn card_layout(
-  card: &str,
-  terminal_width: u16,
-  terminal_height: u16,
-  scroll: u16,
-) -> (u16, u16, String) {
-  let popup_width = terminal_width.min(72);
-  let inner_width = usize::from(popup_width.saturating_sub(2).max(1));
-  let rows = crate::render_helpers::wrapped_text_rows(card, inner_width);
-  let max_inner = usize::from(terminal_height.saturating_sub(2));
-  let height =
-    (rows.len().min(max_inner) + 2).min(usize::from(terminal_height));
-  let inner_height = height.saturating_sub(2);
-  let max_scroll = rows.len().saturating_sub(inner_height);
-  let offset = usize::from(scroll).min(max_scroll);
-  let visible = rows
-    .iter()
-    .skip(offset)
-    .take(inner_height)
-    .cloned()
-    .collect::<Vec<_>>()
-    .join("\n");
-  (popup_width, height as u16, visible)
-}
-
 impl Default for RootLayout {
   fn default() -> Self {
     Self::new()
   }
-}
-
-/// 通用浮层渲染：`Clear` 清底 + 边框块展示文本行（`/sessions` / 审批卡片）。
-///
-/// 文本先按浮层内宽**预折行**（与高度估算共用 `wrapped_text_rows`），
-/// 再按 `scroll` 偏移取可视窗口——不再启用 Paragraph 的 `Wrap`：
-/// 长内容（如参数 JSON 或改参建议）超出终端高度时可上下滚动查看，
-/// 行数与偏移口径严格一致，不会裁掉尾部。
-pub fn render_text_overlay(
-  frame: &mut Frame,
-  area: Rect,
-  title: &str,
-  text: &str,
-  scroll: u16,
-) {
-  use ratatui_kit::ratatui::widgets::{Clear, Paragraph};
-  let block = ratatui_kit::ratatui::widgets::Block::bordered().title(title);
-  let popup_width = area.width.min(72);
-  let inner_width = usize::from(popup_width.saturating_sub(2).max(1));
-  let rows = crate::render_helpers::wrapped_text_rows(text, inner_width);
-  // 高度 = 内容行数 + 上下边框，封顶到终端高度
-  let max_inner = usize::from(area.height.saturating_sub(2));
-  let height = (rows.len().min(max_inner) + 2).min(usize::from(area.height));
-  let inner_height = height.saturating_sub(2);
-  let max_scroll = rows.len().saturating_sub(inner_height);
-  let offset = usize::from(scroll).min(max_scroll);
-  let visible: Vec<String> = rows
-    .iter()
-    .skip(offset)
-    .take(inner_height)
-    .cloned()
-    .collect();
-  let popup = ratatui_kit::ratatui::layout::Layout::vertical([
-    Constraint::Fill(1),
-    Constraint::Length(height as u16),
-    Constraint::Fill(1),
-  ])
-  .split(area);
-  let popup_area = ratatui_kit::ratatui::layout::Layout::horizontal([
-    Constraint::Fill(1),
-    Constraint::Length(popup_width),
-    Constraint::Fill(1),
-  ])
-  .split(popup[1])[1];
-  frame.render_widget(Clear, popup_area);
-  frame
-    .render_widget(Paragraph::new(visible.join("\n")).block(block), popup_area);
 }
 
 #[cfg(test)]

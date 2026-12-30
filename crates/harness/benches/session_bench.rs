@@ -122,7 +122,7 @@ fn append_latency(c: &mut Criterion) {
 }
 
 /// 组 2：文件行数增长对 append 延迟的影响（1k / 10k / 100k 行种子后
-/// 各追加一条）。组名沿用首次基准留档的口径；checkpoint 写入频率
+/// 各追加一条）。组名沿用首次基准留档的规则；checkpoint 写入频率
 /// 不在本组测量范围（soft-threshold 兜底见产品层配置）。
 fn checkpoint_growth(c: &mut Criterion) {
   let rt = Runtime::new().expect("tokio runtime");

@@ -284,8 +284,6 @@ pub(crate) async fn reflect_phase(
 mod tests {
   use super::*;
 
-  // 场景：模型产出的字符串字段含三类凭据形态。
-  // 预期：所有字符串字段递归脱敏，布尔字段不受影响。
   #[test]
   fn redacts_all_model_text_fields_recursively() {
     let mut value = serde_json::json!({
@@ -302,8 +300,6 @@ mod tests {
     assert_eq!(value["revised_goal"], "x-token=[REDACTED]");
   }
 
-  // 场景：最近一条计划的 goal 提取（助手历史计划与 plan 工具结果）。
-  // 预期：取 `## 目标` 段文本；无计划时返回 None。
   #[test]
   fn latest_plan_goal_extracts_goal_section() {
     use ra_core::message::{
@@ -342,9 +338,6 @@ mod tests {
     assert_eq!(latest_plan_goal(&[]), None);
   }
 
-  // 场景：触发阈值与单回合上限。
-  // 预期：连续 3 失败批次触发；全成功清零；剩余 < 10 且有失败提前触发；
-  // 第三次满足条件时不再反思；开关关闭不触发。
   #[test]
   fn should_reflect_thresholds_and_cap() {
     use crate::{session::Session, types::LoopConfig};
@@ -362,8 +355,6 @@ mod tests {
     assert!(!should_reflect(&disabled, 5, 3, true, 0));
   }
 
-  // 场景：反思请求发出前更新当前使用量估算。
-  // 预期：current_tokens 包含临时反思指令；总量与已压缩量保持装配值。
   #[tokio::test]
   async fn reflection_request_updates_current_tokens() {
     use std::sync::Arc;

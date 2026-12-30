@@ -68,7 +68,7 @@ fn copy_to_clipboard(text: &str) {
   }
 }
 
-/// 鼠标滚轮：审批浮层挂起时滚审批卡片，其余滚对话区。
+/// 鼠标滚轮：审批卡片 / 通用浮层挂起时滚浮层，其余滚对话区。
 pub fn on_scroll(state: &mut AppState, delta: i32) {
   if state.pending_approval.is_some() && !state.approval_editing {
     let steps = delta.unsigned_abs() as u16;
@@ -77,6 +77,10 @@ pub fn on_scroll(state: &mut AppState, delta: i32) {
     } else {
       state.overlay_scroll = state.overlay_scroll.saturating_add(steps);
     }
+    return;
+  }
+  if state.overlay_text.is_some() {
+    crate::view::overlay::scroll_overlay(state, delta);
     return;
   }
   event_reducer::scroll_by(state, delta);
@@ -112,7 +116,7 @@ pub fn on_move(state: &mut AppState, column: u16, row: u16) -> bool {
   true
 }
 
-/// 指针是否悬停在滚动条轨道 / 滑块上。
+/// 指针是否悬停在滚动条轨道 / 滑块上（通用浮层优先于对话区）。
 fn hover_at(
   state: &mut AppState,
   column: u16,
@@ -121,7 +125,11 @@ fn hover_at(
   if state.pending_approval.is_some() && !state.approval_editing {
     return None;
   }
-  let geo = scrollbar_geometry(state)?;
+  let geo = if state.overlay_text.is_some() {
+    crate::view::overlay::overlay_scrollbar_geometry(state)?
+  } else {
+    scrollbar_geometry(state)?
+  };
   let track = geo.track;
   if column != track.x
     || row < track.y
@@ -135,6 +143,30 @@ fn hover_at(
   } else {
     Some(ScrollbarHover::Track)
   }
+}
+
+/// 指针命中滚动条轨道时，返回相对滑块顶部的抓取偏移（空白处中心吸附）。
+fn scrollbar_grab_offset(
+  geo: &ScrollbarGeometry,
+  column: u16,
+  row: u16,
+) -> Option<usize> {
+  let track = geo.track;
+  if column != track.x
+    || row < track.y
+    || row >= track.y.saturating_add(track.height)
+  {
+    return None;
+  }
+  let pointer = usize::from(row - track.y);
+  Some(
+    if (geo.thumb_start..geo.thumb_start + geo.thumb_length).contains(&pointer)
+    {
+      pointer - geo.thumb_start
+    } else {
+      geo.thumb_length / 2
+    },
+  )
 }
 
 /// 鼠标左键按下：滚动条优先，其次对话区 / 输入框文本选区起点；
@@ -151,30 +183,46 @@ pub fn on_down(state: &mut AppState, column: u16, row: u16) {
   if state.pending_approval.is_some() && !state.approval_editing {
     return;
   }
-  // 1) 滚动条：点击滑块保留抓取点，点轨道空白处滑块中心吸附指针
-  if let Some(geo) = scrollbar_geometry(state) {
-    let track = geo.track;
-    if column == track.x
-      && row >= track.y
-      && row < track.y.saturating_add(track.height)
+  // 通用浮层打开时只处理浮层滚动条，不穿透到背后对话区
+  if state.overlay_text.is_some() {
+    if let Some(geo) = crate::view::overlay::overlay_scrollbar_geometry(state)
+      && let Some(grab_offset) = scrollbar_grab_offset(&geo, column, row)
     {
-      let pointer = usize::from(row - track.y);
-      let grab_offset = if (geo.thumb_start..geo.thumb_start + geo.thumb_length)
-        .contains(&pointer)
-      {
-        pointer - geo.thumb_start
-      } else {
-        geo.thumb_length / 2
-      };
-      state.scrollbar_drag = Some(ScrollbarDrag { grab_offset });
-      tracing::debug!(
-        row = row,
-        grab_offset = grab_offset,
-        "scrollbar drag started"
+      state.scrollbar_drag = Some(ScrollbarDrag {
+        grab_offset,
+        on_overlay: true,
+      });
+      seek_scrollbar(
+        state,
+        &geo,
+        usize::from(row - geo.track.y),
+        grab_offset,
+        true,
       );
-      seek_scrollbar(state, &geo, pointer, grab_offset);
-      return;
     }
+    return;
+  }
+  // 1) 滚动条：点击滑块保留抓取点，点轨道空白处滑块中心吸附指针
+  if let Some(geo) = scrollbar_geometry(state)
+    && let Some(grab_offset) = scrollbar_grab_offset(&geo, column, row)
+  {
+    state.scrollbar_drag = Some(ScrollbarDrag {
+      grab_offset,
+      on_overlay: false,
+    });
+    tracing::debug!(
+      row = row,
+      grab_offset = grab_offset,
+      "scrollbar drag started"
+    );
+    seek_scrollbar(
+      state,
+      &geo,
+      usize::from(row - geo.track.y),
+      grab_offset,
+      false,
+    );
+    return;
   }
   // 2) 对话区文本：记录视口坐标 + 内容上下文，滚动或内容变化即失效
   let text_area = dialog::dialog_text_area(state.dialog_area);
@@ -237,16 +285,21 @@ pub fn on_drag(state: &mut AppState, column: u16, row: u16) {
     }
     return;
   }
-  if state.scrollbar_drag.is_some() {
-    let Some(geo) = scrollbar_geometry(state) else {
+  if let Some(drag) = state.scrollbar_drag {
+    let geo = if drag.on_overlay {
+      crate::view::overlay::overlay_scrollbar_geometry(state)
+    } else {
+      scrollbar_geometry(state)
+    };
+    let Some(geo) = geo else {
       state.scrollbar_drag = None;
       return;
     };
-    let Some(drag) = state.scrollbar_drag else {
-      return;
-    };
     let pointer = usize::from(row.saturating_sub(geo.track.y));
-    seek_scrollbar(state, &geo, pointer, drag.grab_offset);
+    seek_scrollbar(state, &geo, pointer, drag.grab_offset, drag.on_overlay);
+    return;
+  }
+  if state.overlay_text.is_some() {
     return;
   }
   if let Some(mut sel) = state.dialog_selection {
@@ -358,26 +411,31 @@ pub fn copy_selection(state: &mut AppState) {
   }
 }
 
-/// 将指针所在轨道行换算为滚动偏移；触底时恢复粘底跟随。
+/// 将指针所在轨道行换算为滚动偏移；对话区触底时恢复粘底跟随。
 fn seek_scrollbar(
   state: &mut AppState,
   geo: &ScrollbarGeometry,
   pointer: usize,
   grab_offset: usize,
+  on_overlay: bool,
 ) {
   let desired_thumb_start = pointer.saturating_sub(grab_offset);
   let position = dialog::position_from_thumb_start(geo, desired_thumb_start);
   let max_offset = geo.content_length.saturating_sub(1);
-  let scroll = &mut state.scroll;
-  scroll.follow_end = position >= max_offset;
-  scroll.offset = position.min(max_offset) as u16;
+  let offset = position.min(max_offset) as u16;
+  if on_overlay {
+    state.overlay_scroll = offset;
+  } else {
+    let scroll = &mut state.scroll;
+    scroll.follow_end = position >= max_offset;
+    scroll.offset = offset;
+  }
 }
 
 #[cfg(test)]
 mod tests {
   use super::*;
 
-  // 场景：OSC 52 剪贴板序列对 UTF-8 正确做 base64 编码。
   #[test]
   fn osc52_encodes_utf8_payload() {
     assert_eq!(base64_encode(b"Hi!"), "SGkh");

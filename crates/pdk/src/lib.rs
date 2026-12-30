@@ -198,8 +198,6 @@ mod tests {
   use super::*;
   use serde_json::json;
 
-  /// 场景：args 信封解包——`{"config":..,"args":..}` 拆出两者；
-  /// 普通对象原样透传（config = None）。
   #[test]
   fn unwrap_envelope_splits_config_and_args() {
     let (cfg, args) = unwrap_envelope(json!({
@@ -215,7 +213,6 @@ mod tests {
     assert_eq!(args, json!({ "url": "https://x" }));
   }
 
-  /// 场景：`with_config` 调用后恢复原值（支持同一实例连续多次 execute）。
   #[test]
   fn with_config_restores_previous_value() {
     let first = with_config(Some(json!({"a": 1})), config);
@@ -223,7 +220,6 @@ mod tests {
     assert_eq!(config(), None, "config must be restored after the call");
   }
 
-  /// 场景：`truncate_error` UTF-8 边界安全（与宿主侧同语义）。
   #[test]
   fn truncate_error_respects_char_boundaries() {
     let text = "🦀".repeat(2000);
@@ -232,7 +228,6 @@ mod tests {
     assert_eq!(truncate_error("short", 4096), "short");
   }
 
-  /// 场景：`dispatch` 按短名派发、未知工具报错、config 注入生效。
   #[test]
   fn dispatches_by_name_and_injects_config() {
     fn params() -> serde_json::Value {

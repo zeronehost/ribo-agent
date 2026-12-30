@@ -114,8 +114,6 @@ mod tests {
     })
   }
 
-  // 场景：每个变体的 JSON type 字段与 type_tag 一致。
-  // 预期：穷举全部 12 个变体，映射不遗漏且与既有标签兼容。
   #[test]
   fn json_type_matches_type_tag_for_all_variants() {
     let result = ra_tools::types::ToolExecutionResult {
@@ -185,8 +183,6 @@ mod tests {
     }
   }
 
-  // 场景：消息事件携带完整消息载荷。
-  // 预期：JSON 中 message 字段可被反序列化回 Message。
   #[test]
   fn message_event_payload_roundtrips() {
     let event = AgentEvent::MessageStart {
@@ -198,9 +194,6 @@ mod tests {
     assert_eq!(decoded, user_message());
   }
 
-  // 场景：AgentEnd 的 outcome 字段输出序列化层 snake_case。
-  // 预期：completed / failed 分别映射为对应字符串（webhook 与 headless
-  // JSON 消费者据此区分成败）。
   #[test]
   fn agent_end_outcome_serializes_snake_case() {
     for (outcome, expected) in [

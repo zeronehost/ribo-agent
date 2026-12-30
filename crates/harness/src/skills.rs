@@ -105,18 +105,6 @@ impl SkillsLoader {
     }
   }
 
-  /// 覆盖名字段上限。
-  pub fn with_max_name_chars(mut self, n: usize) -> Self {
-    self.max_name_chars = n;
-    self
-  }
-
-  /// 覆盖描述字段上限。
-  pub fn with_max_description_chars(mut self, n: usize) -> Self {
-    self.max_description_chars = n;
-    self
-  }
-
   /// 扫描全部根目录。
   ///
   /// 任何单技能问题只产 [`SkillDiagnostic`]，不中断整体加载。
@@ -567,9 +555,6 @@ mod tests {
     assert_eq!(diagnostics[0].code, SkillDiagnosticCode::RootMissing);
   }
 
-  /// 场景：扫描根是普通文件而非目录（非 NotFound 读取失败）。
-  ///
-  /// 预期：产出 ListFailed 而非 RootMissing，且加载继续。
   #[test]
   fn non_directory_root_yields_list_failed() {
     let root = td("non_directory_root");
@@ -585,8 +570,6 @@ mod tests {
 
   /// 多域来源标签 + 同名优先级（首个 roots 胜出）。
   ///
-  /// 场景：global / project 两域都有同名技能 `dup`，按 project 优先顺序
-  /// 排列；预期加载 project 版本，origin 标记正确。
   #[test]
   fn multi_domain_origin_and_priority() {
     let g = td("multi_domain_origin-global");

@@ -289,8 +289,6 @@ mod tests {
     }
   }
 
-  /// 场景：首次添加项目信任。
-  /// 预期：文件创建、code_trust=true、note 记录、version=1。
   #[test]
   fn trust_add_project_creates_file() {
     let dir = TempDir::new("add");
@@ -307,8 +305,6 @@ mod tests {
     assert_eq!(projects[0].trusted_by.as_deref(), Some("user"));
   }
 
-  /// 场景：追加与删除条目，保留其他条目与注释。
-  /// 预期：第二个项目追加后第一个仍在；删除第二个后第一个仍保留。
   #[test]
   fn trust_add_remove_preserves_other_entries_and_comments() {
     let dir = TempDir::new("preserve");
@@ -338,8 +334,6 @@ mod tests {
     assert!(loaded.is_code_trusted("/a"));
   }
 
-  /// 场景：撤销信任（置 false 而非删除）。
-  /// 预期：is_code_trusted 返回 false，条目仍存在。
   #[test]
   fn trust_revoke_keeps_entry() {
     let dir = TempDir::new("revoke");
@@ -356,8 +350,6 @@ mod tests {
     assert_eq!(loaded.projects().len(), 1);
   }
 
-  /// 场景：默认未信任。
-  /// 预期：空记录下所有查询返回 false。
   #[test]
   fn trust_defaults_to_untrusted() {
     let cfg = TrustedProjects::empty();

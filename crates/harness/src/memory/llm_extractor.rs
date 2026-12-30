@@ -320,8 +320,6 @@ mod tests {
     LlmExtractor::new(Arc::new(gateway), model.id)
   }
 
-  /// 场景：模型返回两条合法记忆，分别标注用户消息序号 0 和 1。
-  /// 预期：按序号映射回原始消息下标生成 ordinal，字段完整且 created_at 占位。
   #[tokio::test]
   async fn extracts_memories_with_source_index() {
     let json = serde_json::json!({
@@ -363,8 +361,6 @@ mod tests {
     assert_eq!(records[0].id, memory_record_id("sess-a", "run-1", 0));
   }
 
-  /// 场景：模型返回的 index 越界（输入只有一条用户消息）。
-  /// 预期：越界条目跳过，只剩合法条目。
   #[tokio::test]
   async fn skips_out_of_range_index() {
     let json = serde_json::json!({
@@ -395,8 +391,6 @@ mod tests {
     assert_eq!(records[0].content, "合法记忆");
   }
 
-  /// 场景：importance 归一化，覆盖正常值、非有限值与边界。
-  /// 预期：有限值钳制到 0..1，NaN 与无穷取中位 0.5。
   #[test]
   fn normalizes_importance() {
     assert_eq!(LlmExtractor::normalize_importance(0.7), 0.7);
@@ -406,8 +400,6 @@ mod tests {
     assert_eq!(LlmExtractor::normalize_importance(f32::INFINITY), 0.5);
   }
 
-  /// 场景：run 内没有用户消息（只有助手消息）。
-  /// 预期：不发起模型调用，返回空记录。
   #[tokio::test]
   async fn empty_user_input_returns_no_records() {
     let extractor = make_extractor("{\"memories\":[]}");
@@ -420,8 +412,6 @@ mod tests {
     assert!(records.is_empty());
   }
 
-  /// 场景：输入构造把超长文本与空白文本排除，序号连续。
-  /// 预期：indices 对应原始消息下标，超长消息不进入输入。
   #[test]
   fn build_input_skips_long_and_blank_messages() {
     let messages = vec![

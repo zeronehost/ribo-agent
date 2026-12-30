@@ -105,8 +105,6 @@ async fn assert_real_stream_turn(
 
 // Anthropic 真实流
 
-/// 场景：真实 Anthropic 端点最小对话。
-/// 预期：Done(Stop) 且文本非空。缺密钥时跳过（打印提示，不失败）。
 #[ignore]
 #[tokio::test]
 async fn int_01_anthropic_real_stream() {
@@ -131,8 +129,6 @@ async fn int_01_anthropic_real_stream() {
 
 // OpenAI Chat Completions 真实流
 
-/// 场景：真实 OpenAI Chat Completions 端点最小对话。
-/// 预期：Done(Stop) 且文本非空。缺密钥时跳过。
 #[ignore]
 #[tokio::test]
 async fn int_02_openai_chat_real_stream() {
@@ -157,8 +153,6 @@ async fn int_02_openai_chat_real_stream() {
 
 // OpenAI Responses 真实流
 
-/// 场景：真实 OpenAI Responses 端点最小对话。
-/// 预期：Done(Stop) 且文本非空。缺密钥时跳过。
 #[ignore]
 #[tokio::test]
 async fn int_03_openai_responses_real_stream() {

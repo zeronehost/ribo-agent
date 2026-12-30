@@ -1,7 +1,7 @@
 //! 会话历史与统计读回：冷启动 / 切会话回放、上下文三态刷新、事件批处理。
 //!
 //! 全部接受 `&mut AppState` + `&CliSession`，供既有 `App` 门面与
-//! ratatui-kit 运行时共用，保证批内事件应用与统计读回口径逐字节一致。
+//! ratatui-kit 运行时共用，保证批内事件应用与统计读回规则逐字节一致。
 
 use std::collections::HashMap;
 

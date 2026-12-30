@@ -158,10 +158,6 @@ mod tests {
     }
   }
 
-  /// 场景：无抖动时退避曲线呈 500ms → 1s → 2s → 4s 指数增长，
-  /// 且超过 `max_backoff`（默认 30s）后被封顶。
-  ///
-  /// 预期：attempt 0..3 依次翻倍；attempt=10 理论值 512s，应精确等于 30s。
   #[test]
   fn delay_grows_exponentially_and_is_capped() {
     let policy = no_jitter_policy();
@@ -173,11 +169,6 @@ mod tests {
     assert_eq!(policy.delay(10), policy.max_backoff);
   }
 
-  /// 场景：抖动边界——连续采样 100 次，结果均落在
-  /// `±jitter_ratio` 区间内且恒为非负。
-  ///
-  /// 预期：base 恒为 1s、抖动比例 25% 时，全部结果落在
-  /// [750ms, 1250ms] 内；下界 0.75s > 0 同时验证了 `.max(0.)` 不被触发。
   #[test]
   fn delay_jitter_stays_within_ratio_bounds() {
     let policy = RetryPolicy {
@@ -196,7 +187,6 @@ mod tests {
     }
   }
 
-  /// 场景：不可重试码（AUTH_FAILED）直接判定为 NotRetryable。
   #[test]
   fn decide_not_retryable_for_auth_failed() {
     let policy = RetryPolicy::default();
@@ -217,7 +207,6 @@ mod tests {
     assert_eq!(policy.decide(&err, 0), RetryDecision::NotRetryable);
   }
 
-  /// 场景：attempt 达到 max_retries 后判定为 Exhausted。
   #[test]
   fn decide_exhausted_after_max_retries() {
     let policy = RetryPolicy::default();
@@ -230,8 +219,6 @@ mod tests {
     );
   }
 
-  /// 场景：服务端建议的等待时长（retry_after_ms=60s）超过
-  /// max_backoff（默认 30s）时，放弃重试。
   #[test]
   fn decide_exhausted_when_retry_after_exceeds_max_backoff() {
     let policy = RetryPolicy::default();
@@ -241,10 +228,6 @@ mod tests {
     assert_eq!(policy.decide(&err, 0), RetryDecision::Exhausted);
   }
 
-  /// 场景：retry_after 未超限时按 max(策略退避, retry_after) 等待。
-  ///
-  /// 预期：retry_after=100ms 小于退避 500ms → 用退避；
-  /// retry_after=2s 大于退避 500ms → 用服务端建议。
   #[test]
   fn decide_retry_delay_takes_max_of_backoff_and_retry_after() {
     let policy = no_jitter_policy();
@@ -270,10 +253,6 @@ mod tests {
     );
   }
 
-  /// 场景：effective() 按请求级选项覆盖策略参数。
-  ///
-  /// 预期：请求未指定的字段保留策略原值；指定了 max_retries /
-  /// max_backoff 时覆盖生效。
   #[test]
   fn effective_overrides_only_present_fields() {
     let policy = RetryPolicy::default();

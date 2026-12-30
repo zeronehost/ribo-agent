@@ -27,8 +27,6 @@ pub fn namespaced(actor: &str, key: &str) -> String {
 mod tests {
   use super::*;
 
-  // 场景：合法键与非法键（空、含 /、含 ..、含 \、超长）。
-  // 预期：只有合法键通过校验；非法键一律返回 400 错误码。
   #[test]
   fn validate_key_accepts_plain_rejects_escape_attempts() {
     assert!(validate_key("chat-1").is_ok());
@@ -42,8 +40,6 @@ mod tests {
     );
   }
 
-  // 场景：命名空间拼接。
-  // 预期：不同用户同名逻辑键得到不同落盘键。
   #[test]
   fn namespaced_keys_are_user_scoped() {
     assert_eq!(namespaced("alice", "chat"), "alice/chat");

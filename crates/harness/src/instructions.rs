@@ -138,7 +138,6 @@ mod tests {
 
   use super::*;
 
-  /// 场景：零文件 → Instructions 为空，不产任何内容。
   #[test]
   fn no_agents_file_yields_empty_instructions() {
     let root = test_dir("no_agents_file_yields_empty");
@@ -147,7 +146,6 @@ mod tests {
     assert!(out.content.is_empty());
   }
 
-  /// 场景：关键——不向上递归（`../AGENTS.md` 不加载）。
   #[test]
   fn no_upward_recursion() {
     let parent = test_dir("no_upward_recursion-parent");
@@ -160,7 +158,6 @@ mod tests {
     assert!(!out.content.contains("PARENT CONTENT"));
   }
 
-  /// 场景：关键——不向下递归（`sub/AGENTS.md` 不加载）。
   #[test]
   fn no_downward_recursion() {
     let root = test_dir("no_downward_recursion");
@@ -172,7 +169,6 @@ mod tests {
     assert!(out.is_empty(), "sub AGENTS.md must NOT be loaded");
   }
 
-  /// 场景：文件名变体不识别。
   #[test]
   fn only_exact_filename_is_recognized() {
     let root = test_dir("only_exact_filename");
@@ -184,7 +180,6 @@ mod tests {
     assert!(out.is_empty(), "only exact AGENTS.md is recognized");
   }
 
-  /// 场景：Global → Project 顺序拼接，每段带 source 标注。
   #[test]
   fn concatenates_in_order_with_source_annotations() {
     let g = test_dir("concat-global");
@@ -207,7 +202,6 @@ mod tests {
     assert!(out.content.contains("<!-- source: project ("));
   }
 
-  /// 场景：超限按 UTF-8 字符边界截断（不切坏汉字）。
   #[test]
   fn truncates_on_utf8_boundary() {
     let root = test_dir("truncate_utf8_boundary");
@@ -221,7 +215,6 @@ mod tests {
     assert!(!out.content.contains("... [truncated]"));
   }
 
-  /// 场景：纯 `truncate_utf8` 的边界正确性。
   #[test]
   fn truncate_utf8_respects_char_boundary() {
     let text = "abc汉def";

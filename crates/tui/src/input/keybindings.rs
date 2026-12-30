@@ -77,7 +77,6 @@ mod tests {
     }
   }
 
-  // 场景：核心键位映射。
   #[test]
   fn maps_core_keys() {
     assert_eq!(
@@ -106,7 +105,6 @@ mod tests {
     );
   }
 
-  // 场景：Release 事件不产生动作（Windows conPTY 双发）。
   #[test]
   fn ignores_release_events() {
     let mut release = key(KeyCode::Enter, KeyModifiers::NONE);
@@ -114,7 +112,6 @@ mod tests {
     assert_eq!(map_key(&release), None);
   }
 
-  // 场景：is_ctrl_c 仅匹配按下的 Ctrl+C；同一次按键的 Release 不算
   //（否则退出流程会把 Release 误判为「第二次 Ctrl-C」而强退）。
   #[test]
   fn ctrl_c_detection() {
@@ -131,7 +128,6 @@ mod tests {
     assert!(!is_ctrl_c(&repeat), "Repeat 不应计为一次 Ctrl-C");
   }
 
-  // 场景：普通字符键不产生动作（交给编辑器）。
   #[test]
   fn plain_chars_pass_through() {
     assert_eq!(map_key(&key(KeyCode::Char('a'), KeyModifiers::NONE)), None);

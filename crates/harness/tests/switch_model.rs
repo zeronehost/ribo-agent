@@ -155,9 +155,6 @@ fn last_assistant(messages: &[Message]) -> (String, String) {
   (assistant.model.clone(), text)
 }
 
-// 场景：会话内切模型后下一回合生效，历史保留。
-// 预期：首次回合走默认 mock-model；切换落 <model-switched> 标签；
-// 第二次回合助手消息 model 为 mock-model-2，先前消息全部保留。
 #[tokio::test]
 async fn switch_model_takes_effect_next_turn() {
   let store = Arc::new(JsonlSessionStore::new(
@@ -201,8 +198,6 @@ async fn switch_model_takes_effect_next_turn() {
   );
 }
 
-// 场景：切换到可达模型集之外的双元组。
-// 预期：返回 agent.model_not_found，override 不生效。
 #[tokio::test]
 async fn switch_to_unknown_model_rejected() {
   let store = Arc::new(JsonlSessionStore::new(
@@ -219,8 +214,6 @@ async fn switch_to_unknown_model_rejected() {
   assert!(harness.session_model_override("s1").await.is_none());
 }
 
-// 场景：运行中切换被拒（session_busy 同款语义）。
-// 预期：返回 agent.session_busy；运行结束后可正常切换。
 #[tokio::test]
 async fn switch_rejected_while_running() {
   let store = Arc::new(JsonlSessionStore::new(
@@ -248,9 +241,6 @@ async fn switch_rejected_while_running() {
     .expect("运行结束后切换应成功");
 }
 
-// 场景：override 是内存态——跨回合保留、重启（新 Harness 实例）回落。
-// 预期：同一 harness 跨回合 override 仍在；同 store 重建 harness 后
-// override 消失（新会话实例无 override），转录中的标签保留。
 #[tokio::test]
 async fn switch_persists_across_turns_not_restarts() {
   let store = Arc::new(JsonlSessionStore::new(
@@ -301,9 +291,6 @@ async fn switch_persists_across_turns_not_restarts() {
   );
 }
 
-// 场景：标签消息自带临时语义说明。
-// 预期：<model-switched> 标签含「临时切换」与「重启回落默认」文本，
-// 并声明非用户新指令（与分支摘要同口径）。
 #[tokio::test]
 async fn switch_label_documents_temporary_semantics() {
   let store = Arc::new(JsonlSessionStore::new(
@@ -350,9 +337,6 @@ async fn switch_label_documents_temporary_semantics() {
   );
 }
 
-// 场景：override 模型不可用走 fallback，落盘助手消息带实际执行模型。
-// 预期：请求目标 mock-model 建流失败 → 降级到 mock-model-2 成功；
-// 助手消息的 model 字段为实际执行的 mock-model-2（无占位缺口）。
 #[tokio::test]
 async fn fallback_records_actual_model() {
   let store = Arc::new(JsonlSessionStore::new(

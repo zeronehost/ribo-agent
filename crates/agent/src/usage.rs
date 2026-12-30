@@ -118,7 +118,7 @@ impl UsageLedger {
 ///
 /// [`Usage::add`] 刻意不改写 `total_tokens`（那是提供方上报字段）；账本
 /// 需要跨条累计，故在 `add` 后按每条的 `context_tokens()` 增量补写，
-/// 使快照的 `total_tokens` 与 [`Usage::context_tokens`] 口径一致。
+/// 使快照的 `total_tokens` 与 [`Usage::context_tokens`] 规则一致。
 fn accumulate(target: &mut Usage, usage: &Usage) {
   let delta = usage.context_tokens();
   target.add(usage);
@@ -229,8 +229,6 @@ mod tests {
     }
   }
 
-  // 场景：cost 整数化按纳美元缩放，1e-8 量级单 token 成本不被截断。
-  // 预期：1e-8 → 10 units；非有限值 → 0。
   #[test]
   fn cost_units_preserves_nanodollar_precision() {
     assert_eq!(cost_units(1e-8), 10);
@@ -239,8 +237,6 @@ mod tests {
     assert_eq!(cost_units(f64::INFINITY), 0);
   }
 
-  // 场景：三维聚合——两模型各记一条，总量等于两者之和，工具计数独立累积。
-  // 预期：by_model 键序稳定，工具成功/失败计数正确。
   #[test]
   fn ledger_aggregates_three_dimensions() {
     let ledger = UsageLedger::new();
@@ -266,8 +262,6 @@ mod tests {
     assert_eq!(snapshot.by_tool["ls"].calls, 1);
   }
 
-  // 场景：逐条累加不漏中间轮次，且 total_tokens 不被上报原值覆盖。
-  // 预期：总 token = 全部助手消息之和（口径修正的核心断言）。
   #[test]
   fn ledger_accumulates_every_assistant_message() {
     let ledger = UsageLedger::new();
@@ -283,8 +277,6 @@ mod tests {
     assert_eq!(snapshot.total.context_tokens(), 100);
   }
 
-  // 场景：零限额表示不限，cost 未上报不熔断。
-  // 预期：全零配置 check 返回 None；小额 cost 限额遇 0 累计也不熔断。
   #[test]
   fn zero_limits_and_unreported_cost_never_fuse() {
     let ledger = UsageLedger::new();
@@ -300,8 +292,6 @@ mod tests {
     assert!(cost_only.check(&snapshot, "m1").is_none());
   }
 
-  // 场景：三个维度各自熔断，错误消息写明维度与数值。
-  // 预期：会话 token / 单模型 token / 费用分别命中并给出可解释 detail。
   #[test]
   fn budget_check_reports_dimension_and_values() {
     let ledger = UsageLedger::new();

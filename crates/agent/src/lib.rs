@@ -6,8 +6,8 @@
 //! - [`agent_loop`]：主循环与流式折叠、工具批执行（并行/顺序/截断失败）；
 //! - [`queue`]：steering / follow-up 待注入消息 FIFO（`All` / 单条排水）；
 //! - [`abort`]：`CancellationToken` 树形取消句柄，贯穿 LLM 流与工具执行；
-//! - [`session`]：内存会话容器（转录、串行锁、取消根、过期清理）；
-//! - [`session_meta`]：会话类别与首行元数据读侧结构；
+//! - [`session`]：内存会话容器（转录、串行锁、取消根、过期清理）与
+//!   [`SessionKind`](session::SessionKind) / [`SessionMeta`](session::SessionMeta)；
 //! - [`events`] / [`emit`]：生命周期事件定义与广播 / 收集实现；
 //! - [`webhook`]：终态事件 Webhook egress（payload 白名单、有界队列、
 //!   重试与 DNS 复验）；
@@ -36,12 +36,9 @@ pub mod planning;
 pub mod queue;
 mod reflection;
 pub mod session;
-pub mod session_meta;
 pub mod subagent;
 pub mod traits;
 pub mod turn_state;
 pub mod types;
 pub mod usage;
 pub mod webhook;
-
-pub use session_meta::{SessionKind, SessionMeta};

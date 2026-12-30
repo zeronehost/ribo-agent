@@ -108,8 +108,6 @@ impl ConfigOrigins {
 mod tests {
   use super::*;
 
-  /// 场景：来源域的字符串表示。
-  /// 预期：四种来源分别渲染为稳定小写名。
   #[test]
   fn origin_display_is_lowercase_stable() {
     assert_eq!(ConfigOrigin::Default.to_string(), "default");
@@ -118,8 +116,6 @@ mod tests {
     assert_eq!(ConfigOrigin::Cli.to_string(), "cli");
   }
 
-  /// 场景：来源映射的读写与缺省。
-  /// 预期：已设置字段返回对应来源，未设置字段返回 Default。
   #[test]
   fn origins_set_get_and_default() {
     let mut origins = ConfigOrigins::new();
@@ -137,8 +133,6 @@ mod tests {
     assert_eq!(origins.get("harness.root"), ConfigOrigin::Project);
   }
 
-  /// 场景：遍历按字段名字典序。
-  /// 预期：iter 输出有序，便于 show-origin 稳定展示。
   #[test]
   fn origins_iter_is_sorted() {
     let mut origins = ConfigOrigins::new();

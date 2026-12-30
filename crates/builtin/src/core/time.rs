@@ -120,10 +120,6 @@ mod tests {
     }
   }
 
-  /// 场景：缺省时区输出 RFC 3339 纯格式。
-  ///
-  /// 预期：内容可按 "%Y-%m-%dT%H:%M:%S%:z" 回解析（无 jiff Display
-  /// 的注释后缀），details 标记时区为 system。
   #[tokio::test]
   async fn default_output_is_rfc3339() {
     let tool = create_current_time_tool();
@@ -141,9 +137,6 @@ mod tests {
     assert_eq!(result.details.unwrap()["timezone"], "system");
   }
 
-  /// 场景：显式 IANA 时区（UTC）。
-  ///
-  /// 预期：输出偏移为 +00:00，details 记录所传时区名。
   #[tokio::test]
   async fn honours_explicit_iana_timezone() {
     let tool = create_current_time_tool();
@@ -163,9 +156,6 @@ mod tests {
     assert_eq!(result.details.unwrap()["timezone"], "UTC");
   }
 
-  /// 场景：非法 IANA 时区名。
-  ///
-  /// 预期：返回 `tool.invalid_arguments`，不 panic。
   #[tokio::test]
   async fn unknown_timezone_maps_to_invalid_arguments() {
     let tool = create_current_time_tool();

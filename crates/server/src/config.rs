@@ -97,8 +97,6 @@ mod tests {
 
   use super::*;
 
-  // 场景：空 token 表。
-  // 预期：拒绝构造（防呆，不允许无鉴权服务）。
   #[test]
   fn empty_tokens_refuse_config() {
     let err = ServerConfig::new(
@@ -111,8 +109,6 @@ mod tests {
     assert_eq!(err.code(), "server.tokens_missing");
   }
 
-  // 场景：断开取消开关与防护上限的传递。
-  // 预期：两种取值都按传入值落位，默认语义由调用方决定。
   #[test]
   fn options_round_trip() {
     let tokens = HashMap::from([("t".to_string(), "u".to_string())]);
@@ -145,8 +141,6 @@ mod tests {
     assert_eq!(off.limits, ServerLimits::default());
   }
 
-  // 场景：摘要表预计算与查表。
-  // 预期：命中返回对应用户，未命中返回 None；摘要确定性可复现。
   #[test]
   fn digest_lookup_round_trip() {
     let tokens = HashMap::from([

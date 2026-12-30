@@ -252,7 +252,6 @@ mod tests {
 
   use super::*;
 
-  /// 场景：各构造函数产生的错误码、domain、Severity 与 context 正确。
   #[test]
   fn constructors_set_domain_code_severity_and_context() {
     let err = plugin_exec_failed("a", "echo", "boom");
@@ -315,10 +314,6 @@ mod tests {
     assert_eq!(err.code(), PLUGIN_BATCH_FAILED);
   }
 
-  /// 场景：`truncate_error` 的 UTF-8 边界安全截断。
-  ///
-  /// 预期：含中文 / emoji 的超长文本截断后仍是合法 UTF-8、
-  /// 以 `... [truncated]` 结尾，且不 panic。
   #[test]
   fn truncate_error_respects_char_boundaries() {
     // 4 字节 emoji 重复：4096 处落在字符中间，必须回退

@@ -152,9 +152,6 @@ mod tests {
     }
   }
 
-  /// 场景：模式命中文件并按名称排序输出相对路径。
-  ///
-  /// 预期："*.rs" 只命中 a.rs 与 b.rs，输出为排序后的相对路径。
   #[tokio::test]
   async fn pattern_matches_and_sorts_relative_paths() {
     let (tmp, tool) = glob_tool("glob-match");
@@ -173,9 +170,6 @@ mod tests {
     assert_eq!(first_text(&result), "a.rs\nb.rs");
   }
 
-  /// 场景：无命中。
-  ///
-  /// 预期：输出 "(no matches)"，不视为错误。
   #[tokio::test]
   async fn no_match_yields_placeholder() {
     let (_tmp, tool) = glob_tool("glob-empty");
@@ -190,9 +184,6 @@ mod tests {
     assert_eq!(first_text(&result), "(no matches)");
   }
 
-  /// 场景：非法模式。
-  ///
-  /// 预期：未闭合的字符类 "[" → `tool.invalid_arguments`。
   #[tokio::test]
   async fn invalid_pattern_maps_to_invalid_arguments() {
     let (_tmp, tool) = glob_tool("glob-bad");

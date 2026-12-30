@@ -135,9 +135,6 @@ mod tests {
     }
   }
 
-  /// 场景：写入文件成功。
-  ///
-  /// 预期：消息含字节数（"Wrote 5 bytes to a.txt"）且内容落盘。
   #[tokio::test]
   async fn writes_file_and_reports_byte_count() {
     let (tmp, tool) = write_tool("write-ok");
@@ -157,9 +154,6 @@ mod tests {
     assert_eq!(written, "hello");
   }
 
-  /// 场景：父目录缺失且未开 create_dirs。
-  ///
-  /// 预期：返回 `tool.exec_failed`，且不创建任何目录。
   #[tokio::test]
   async fn missing_parent_without_create_dirs_fails() {
     let (tmp, tool) = write_tool("write-no-parent");
@@ -179,9 +173,6 @@ mod tests {
     );
   }
 
-  /// 场景：create_dirs=true 时自动补齐缺失父目录。
-  ///
-  /// 预期：写入成功且深层文件内容正确。
   #[tokio::test]
   async fn create_dirs_allows_deep_path() {
     let (tmp, tool) = write_tool("write-create-dirs");

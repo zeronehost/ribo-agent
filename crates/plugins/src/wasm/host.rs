@@ -379,8 +379,6 @@ mod tests {
   use super::*;
   use crate::acl::UrlPolicy;
 
-  /// 场景：`build_args_envelope`——`None` 透传；`Some(cfg)` 包裹为
-  /// `{"config": cfg, "args": args}`。
   #[test]
   fn args_envelope_wraps_config() {
     // WasmPlugin 字段私有，经最小构造不可行；此处用等价逻辑闭包验证
@@ -404,8 +402,6 @@ mod tests {
     assert_eq!(passthrough, args);
   }
 
-  /// 场景：两个 `WasmPluginHost` 共享同一 `&'static PluginRuntime`
-  /// （epoch 推进频率不随 host 数量翻倍的结构前提）。
   #[test]
   fn hosts_share_the_same_runtime_singleton() {
     let h1 = WasmPluginHost::new().expect("host 1");
@@ -418,7 +414,6 @@ mod tests {
     let _ = (h1, h2);
   }
 
-  /// 场景：`PluginAcl` Clone 语义——`url_policy` 的 Arc 共享：4 处 `acl.clone()` 依赖 Clone，且策略对象不深拷贝。
   #[test]
   fn plugin_acl_clone_shares_url_policy() {
     let acl = PluginAcl {

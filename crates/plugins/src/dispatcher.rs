@@ -257,9 +257,6 @@ mod tests {
     }
   }
 
-  /// 场景：白名单判定 + FIFO 顺序。
-  /// 预期：授权插件按发射顺序收到恰为授权投影集合的标签；
-  /// 未授权插件零调用。
   #[tokio::test]
   async fn whitelist_gating_and_fifo_order() {
     let (rec, rx) = RecordingPlugin::new("rec");
@@ -309,8 +306,6 @@ mod tests {
     );
   }
 
-  /// 场景：插件 panic 隔离。
-  /// 预期：panic 插件不拖垮分发 task，其余插件继续收到后续事件。
   #[tokio::test]
   async fn plugin_panic_is_isolated() {
     let (panicky, _rx1) = RecordingPlugin::panicking("panicky", "turn_start");
@@ -343,8 +338,6 @@ mod tests {
     );
   }
 
-  /// 场景：广播 Lagged 丢帧降级。
-  /// 预期：分发 task 不 panic，收到部分事件后仍能继续处理。
   #[tokio::test]
   async fn lagged_degrades_gracefully() {
     let (rec, rx) = RecordingPlugin::new("rec");
@@ -369,8 +362,6 @@ mod tests {
     assert!(received > 0, "至少应收到部分事件");
   }
 
-  /// 场景：cancel 即时生效（task 挂在 `recv().await`、无新事件时也能立刻退出）。
-  /// 预期：shutdown 在远小于「阻塞 recv 等待下一事件」的时间内完成。
   #[tokio::test]
   async fn cancel_takes_effect_immediately() {
     let (rec, _rx) = RecordingPlugin::new("rec");

@@ -252,8 +252,6 @@ mod tests {
     ]
   }
 
-  // 场景：type_tag 覆盖全部 12 个变体。
-  // 预期：每个变体的标签与生命周期 snake_case 命名一一对应。
   #[test]
   fn type_tag_covers_all_variants() {
     let expected = [
@@ -278,8 +276,6 @@ mod tests {
     }
   }
 
-  // 场景：is_terminal 仅对 AgentEnd 为真。
-  // 预期：其余 11 个事件均非终态（一次运行恰好一次 AgentEnd）。
   #[test]
   fn is_terminal_only_for_agent_end() {
     for event in all_variants() {

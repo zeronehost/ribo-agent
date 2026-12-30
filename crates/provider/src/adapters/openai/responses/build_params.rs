@@ -249,10 +249,6 @@ mod tests {
     })
   }
 
-  /// 场景：系统提示、用户消息、助手文本 + 工具调用、工具结果与工具声明。
-  ///
-  /// 预期：system 折叠为 instructions；input 由 message / function_call /
-  /// function_call_output 三类项按序组成；tools 为扁平结构。
   #[test]
   fn build_serializes_input_items_and_tools() {
     let model = test_model();
@@ -350,11 +346,6 @@ mod tests {
     );
   }
 
-  /// 场景：空系统提示、仅含非文本块的系统提示、块状用户消息、
-  /// 仅有工具调用的助手消息、无工具。
-  ///
-  /// 预期：不写 instructions / tools / tool_choice；块状用户内容拼接文本；
-  /// 只有工具调用时只产出 function_call 项。
   #[test]
   fn build_omits_optional_fields_and_normalizes_blocks() {
     let model = test_model();
@@ -406,9 +397,6 @@ mod tests {
     assert!(input[1].get("role").is_none());
   }
 
-  /// 场景：显式输出上限小于 API 最小值。
-  ///
-  /// 预期：抬升到 16，避免请求被服务端以 400 拒绝。
   #[test]
   fn build_clamps_small_max_output_tokens() {
     let model = test_model();
@@ -426,7 +414,6 @@ mod tests {
     assert_eq!(body["input"], serde_json::json!([]));
   }
 
-  /// 场景：显式声明响应 schema 时下发 `text.format`；未声明时不写。
   #[test]
   fn build_writes_text_format_only_when_requested() {
     let model = test_model();
@@ -463,7 +450,6 @@ mod tests {
     assert!(body.get("text").is_none());
   }
 
-  /// 场景：三种简写工具选择策略的线格式映射。
   #[test]
   fn build_maps_simple_tool_choices() {
     let model = test_model();
@@ -507,9 +493,6 @@ mod tests {
     }
   }
 
-  /// 场景：换名规则——Responses API 无 `max_tokens` 字段，显式
-  /// `max_tokens` / `max_completion_tokens` / `max_output_tokens` /
-  /// `auto` 全部映射为线格式 `max_output_tokens`。
   #[test]
   fn responses_max_tokens_renamed() {
     let model = test_model();
@@ -538,7 +521,6 @@ mod tests {
     }
   }
 
-  /// 场景：`max_tokens_field = none` → 不下发输出上限字段。
   #[test]
   fn responses_max_tokens_none_omitted() {
     let model = test_model();
@@ -555,7 +537,6 @@ mod tests {
     assert!(body.get("max_output_tokens").is_none());
   }
 
-  /// 场景：`supports_strict_mode = false` → `text.format` 仍下发
   ///（schema 约束保留），但 strict 键省略。
   #[test]
   fn responses_strict_respects_switch() {

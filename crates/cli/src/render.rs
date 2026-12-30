@@ -253,9 +253,6 @@ mod tests {
     Message::Assistant(msg)
   }
 
-  /// 场景：正常流式序列的增量 diff（REN-01）。
-  ///
-  /// 预期：两次快照只输出新增尾部，拼接等于全文本；MessageEnd 清桶。
   #[test]
   fn message_update_diff_appends_only_new_text() {
     let mut r = RecordingRenderer::default();
@@ -294,10 +291,6 @@ mod tests {
     assert!(r.outputs.iter().any(|o| o.contains("Rust 的")));
   }
 
-  /// 场景：Lagged 丢弃基线 + 无配对 MessageEnd 渲染 error_message（REN-02）。
-  ///
-  /// 预期：Lagged 后无桶 → 后续 MessageUpdate 被忽略（不 diff 进旧桶）；
-  /// 无 MessageStart 的 MessageEnd 仍渲染 error_message；Closed 计数。
   #[test]
   fn lagged_and_unpaired_end_render_correctly() {
     let mut r = RecordingRenderer::default();

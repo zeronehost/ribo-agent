@@ -39,8 +39,6 @@ fn collect(child: std::process::Child) -> (String, String, bool) {
   )
 }
 
-/// 场景：`ribo print` 在 mock 空脚本下跑完一个空文本回合。
-/// 预期：退出码 0，stdout 只有一行（空助手文本），stderr 无错误摘要。
 #[test]
 fn print_exits_zero_with_text_on_stdout() {
   let child = spawn_ribo(&["print", "hello", "--session", "print-test"]);
@@ -50,8 +48,6 @@ fn print_exits_zero_with_text_on_stdout() {
   assert!(stderr.trim().is_empty(), "成功时 stderr 不应有错误摘要");
 }
 
-/// 场景：`ribo json` 在 mock 空脚本下输出 NDJSON 事件流与 run_end。
-/// 预期：每行可解析为 JSON；含 agent_start；末行 type=run_end 且 ok=true。
 #[test]
 fn json_emits_ndjson_events_and_run_end() {
   let child = spawn_ribo(&["json", "hello", "--session", "json-test"]);
@@ -76,9 +72,6 @@ fn json_emits_ndjson_events_and_run_end() {
   assert_eq!(last["session"], "json-test");
 }
 
-/// 场景：`ribo rpc` 收到坏 JSON、未知命令、list_sessions 后 EOF。
-/// 预期：坏行回 rpc.bad_request，未知命令回 rpc.unknown_command，
-/// list_sessions 回 sessions 数组；EOF 后进程退出码 0。
 #[test]
 fn rpc_protocol_handles_bad_json_unknown_and_eof() {
   let mut child = spawn_ribo(&["rpc", "--session", "rpc-test"]);
@@ -112,10 +105,6 @@ fn rpc_protocol_handles_bad_json_unknown_and_eof() {
   assert!(listed["sessions"].is_array());
 }
 
-/// 场景：rpc 运行期再发 prompt → rpc.busy；set_model 走真实现。
-/// 预期：空 prompt 回 bad_request；合法双元组切换 ok=true 并回带
-/// `model`；不可达模型回 `agent.model_not_found`。mock 模式可达集
-/// 只含 mock/mock-model。
 #[test]
 fn rpc_busy_and_set_model_commands() {
   let mut child = spawn_ribo(&["rpc", "--session", "rpc-busy"]);
@@ -166,8 +155,6 @@ fn rpc_busy_and_set_model_commands() {
   assert_eq!(ghost["code"], "agent.model_not_found");
 }
 
-/// 场景：rpc 命令全部带关联 id；prompt 的事件与 result 回带同一 id。
-/// 预期：mock 空脚本下，prompt 产生的事件与最终 result 的 id 均为 c-prompt。
 #[test]
 fn rpc_correlation_id_follows_events_and_result() {
   let mut child = spawn_ribo(&["rpc", "--session", "rpc-id"]);

@@ -12,8 +12,9 @@ use std::{
 use async_trait::async_trait;
 use dashmap::DashMap;
 use ra_agent::{
-  session::{CompactionStats, Session, SessionManager},
-  session_meta::{SessionKind, SessionMeta},
+  session::{
+    CompactionStats, Session, SessionKind, SessionManager, SessionMeta,
+  },
   traits::SessionProvider,
 };
 use ra_core::{error::RiboResult, message::Message};
@@ -350,7 +351,7 @@ impl SessionProvider for PersistentSessionProvider {
 mod tests {
   use std::{sync::Arc, time::Duration};
 
-  use ra_agent::{session_meta::SessionKind, traits::SessionProvider};
+  use ra_agent::{session::SessionKind, traits::SessionProvider};
   use ra_core::message::{
     AssistantMessage, Content, Message, TextContent, UserContent,
   };
@@ -491,10 +492,6 @@ mod tests {
     assert!(store.exists("disk-only").await);
   }
 
-  // 场景：list_with_meta 合并磁盘与内存。物化即写 meta 后，get_or_create
-  // 过的键都会落盘；内存独有键仅在 meta 写失败等边缘场景出现。
-  // 预期：磁盘 key 的 meta 来自首行（created_at 为物化时刻），
-  // 元组 key 与 meta.key 一致；list() 只取 key。
   #[tokio::test]
   async fn list_with_meta_merges_disk_and_memory_keys() {
     let dir =
@@ -524,9 +521,6 @@ mod tests {
     );
   }
 
-  // 场景：cleanup 删除前复查内存，另一线程刚重建的会话不被删。
-  // 预期：清理进入差集删除时阻塞在 init_lock；锁内重建内存会话后，
-  // 清理复查发现会话已存在，跳过删除。
   #[tokio::test]
   async fn cleanup_does_not_delete_recreated_session() {
     let dir =
@@ -575,10 +569,6 @@ mod tests {
     assert!(provider.get("s1").await.is_none());
   }
 
-  // 场景：物化即写首行 meta，created_at 取会话创建时刻。
-  // 预期：get_or_create 后磁盘 meta 已存在且 created_at 与内存会话
-  // created_at 相等；首次消息落盘（晚于物化）不改变该值——created_at
-  // 不再被推迟到落盘时刻。
   #[tokio::test]
   async fn meta_written_at_materialization_with_session_created_at() {
     let dir = crate::test_util::test_dir(

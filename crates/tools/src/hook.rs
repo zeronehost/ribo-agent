@@ -159,9 +159,6 @@ mod tests {
 
   use super::*;
 
-  // 场景：对象参数取顶层键与一层嵌套键。
-  // 预期：只含键名，不含值；键序与插入序无关（serde_json 按字典序
-  // 迭代），断言前排序。
   #[test]
   fn arg_keys_digest_returns_key_names_only() {
     let args = json!({
@@ -178,16 +175,12 @@ mod tests {
     );
   }
 
-  // 场景：非对象参数。
-  // 预期：只记录类型形态。
   #[test]
   fn arg_keys_digest_non_object_returns_type_tag() {
     assert_eq!(arg_keys_digest(&json!("secret")), vec!["string"]);
     assert_eq!(arg_keys_digest(&json!([1, 2])), vec!["array"]);
   }
 
-  // 场景：嵌套对象键超过 8 个。
-  // 预期：嵌套摘要截断到 8 个。
   #[test]
   fn arg_keys_digest_caps_nested_keys() {
     let mut map = serde_json::Map::new();

@@ -69,7 +69,6 @@ pub fn normalize_project_key(path: &Path) -> String {
 mod tests {
   use super::*;
 
-  /// 场景：项目代码信任判定（域信任已删除，只保留项目维度）。
   #[test]
   fn code_trust_project_only() {
     let project = Path::new("/home/user/proj-a");

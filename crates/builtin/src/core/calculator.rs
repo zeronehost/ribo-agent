@@ -167,10 +167,6 @@ mod tests {
     }
   }
 
-  /// 场景：基础四则表达式求值。
-  ///
-  /// 预期：整数字面量按整数运算，输出 "<表达式> = 3"，details 携带
-  /// 整数结果 3；整数除法截断。
   #[tokio::test]
   async fn evaluates_arithmetic_expression() {
     let tool = create_calculator_tool();
@@ -198,10 +194,6 @@ mod tests {
     assert_eq!(first_text(&result), "7/2 = 3");
   }
 
-  /// 场景：浮点运算保留 IEEE 语义，NaN / 无穷大归一为文本。
-  ///
-  /// 预期：0.0/0.0 输出 "NaN"、1.0/0.0 输出 "inf"；两者的数值均无法
-  /// 表示为 JSON Number，details 字段退化为文本。
   #[tokio::test]
   async fn normalizes_nan_and_infinity() {
     let tool = create_calculator_tool();
@@ -229,9 +221,6 @@ mod tests {
     assert_eq!(result.details, Some(json!({ "result": "inf" })));
   }
 
-  /// 场景：整数除零报错（evalexpr 整数运算用 checked_div）。
-  ///
-  /// 预期：`1/0` 返回 `tool.exec_failed`；与浮点除零（得 inf）语义区分。
   #[tokio::test]
   async fn integer_division_by_zero_maps_to_exec_failed() {
     let tool = create_calculator_tool();
@@ -246,10 +235,6 @@ mod tests {
     assert_eq!(err.code(), EXEC_FAILED);
   }
 
-  /// 场景：常量、幂运算与注入的 abs 函数。
-  ///
-  /// 预期：pi / e 可用；`^` 为幂；abs 经上下文注入可用；
-  /// 浮点结果以最短文本表示。
   #[tokio::test]
   async fn constants_power_and_abs_are_available() {
     let tool = create_calculator_tool();
@@ -286,10 +271,6 @@ mod tests {
     assert_eq!(first_text(&result), "floor(pi) = 3");
   }
 
-  /// 场景：非数值结果（布尔 / 字符串）拒绝。
-  ///
-  /// 预期：表达式产出布尔或字符串时返回 `tool.exec_failed`（计算器
-  /// 语义只接受数值结果）。
   #[tokio::test]
   async fn non_numeric_result_maps_to_exec_failed() {
     let tool = create_calculator_tool();
@@ -306,9 +287,6 @@ mod tests {
     }
   }
 
-  /// 场景：非法表达式。
-  ///
-  /// 预期：语法错误的表达式返回 `tool.exec_failed`。
   #[tokio::test]
   async fn invalid_expression_maps_to_exec_failed() {
     let tool = create_calculator_tool();
@@ -323,9 +301,6 @@ mod tests {
     assert_eq!(err.code(), EXEC_FAILED);
   }
 
-  /// 场景：expression 缺失或非字符串。
-  ///
-  /// 预期：返回 `tool.invalid_arguments`。
   #[tokio::test]
   async fn missing_or_non_string_expression_is_invalid() {
     let tool = create_calculator_tool();

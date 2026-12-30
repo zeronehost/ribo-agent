@@ -350,10 +350,6 @@ mod tests {
   use super::*;
   use crate::{ids::ModelId, options::StreamOptions};
 
-  /// 场景：非 2xx 响应且开启落盘目录。
-  ///
-  /// 预期：原始请求体以合法 JSON 写入目录，请求头（鉴权密钥）不落盘，
-  /// 建流错误仍按原语义返回。
   #[tokio::test]
   async fn failed_request_body_dumped_without_headers() {
     crate::test_support::init();

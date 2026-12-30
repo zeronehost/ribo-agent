@@ -268,9 +268,6 @@ mod tests {
     AssistantMessage::terminal("p1", "m1", StopReason::Stop, "", 0)
   }
 
-  /// 场景：流以 `Done` 正常终结。
-  ///
-  /// 预期：熔断器记录成功并保持 Closed，配额恰好在终结时归还。
   #[tokio::test]
   async fn done_records_success_and_releases_permit() {
     let (semaphore, permit) = permits();
@@ -293,9 +290,6 @@ mod tests {
     assert!(observed.next().await.is_none());
   }
 
-  /// 场景：流以 `Error` 终结。
-  ///
-  /// 预期：熔断器记录失败并打开，配额归还。
   #[tokio::test]
   async fn error_records_failure_and_releases_permit() {
     let (semaphore, permit) = permits();
@@ -317,9 +311,6 @@ mod tests {
     assert_eq!(semaphore.available_permits(), 1);
   }
 
-  /// 场景：用户取消导致的流终结。
-  ///
-  /// 预期：不推动熔断（状态保持 Closed），配额仍归还。
   #[tokio::test]
   async fn cancelled_error_does_not_trip_breaker() {
     let (semaphore, permit) = permits();
@@ -341,9 +332,6 @@ mod tests {
     assert_eq!(semaphore.available_permits(), 1);
   }
 
-  /// 场景：内容被提供方安全策略过滤。
-  ///
-  /// 预期：不视为上游故障，熔断保持 Closed。
   #[tokio::test]
   async fn content_filtered_does_not_trip_breaker() {
     let (_, permit) = permits();
@@ -368,10 +356,6 @@ mod tests {
     assert_eq!(breaker.state(), CircuitState::Closed);
   }
 
-  /// 场景：配置了空闲超时且上游迟迟不发事件。
-  ///
-  /// 预期：合成 `TIMEOUT` 终结事件、记录一次失败并回收原流；
-  /// 后续再调用 `next()` 返回 `None`。
   #[tokio::test(start_paused = true)]
   async fn idle_timeout_synthesizes_timeout_and_trips_breaker() {
     let (semaphore, permit) = permits();
@@ -401,9 +385,6 @@ mod tests {
     assert_eq!(err.code(), crate::error::TIMEOUT);
   }
 
-  /// 场景：配置空闲超时但事件及时到达。
-  ///
-  /// 预期：`next()` 的事件分支胜出，不触发空闲超时。
   #[tokio::test]
   async fn next_event_wins_over_idle_timeout() {
     let (semaphore, permit) = permits();
@@ -424,9 +405,6 @@ mod tests {
     assert_eq!(semaphore.available_permits(), 1);
   }
 
-  /// 场景：配置空闲超时但终态及时到达。
-  ///
-  /// 预期：`result()` 的终态分支胜出，返回最终消息。
   #[tokio::test]
   async fn result_wins_over_idle_timeout() {
     let (_, permit) = permits();
@@ -447,9 +425,6 @@ mod tests {
     assert_eq!(breaker.state(), CircuitState::Closed);
   }
 
-  /// 场景：`result()` 路径下生产端未终结即被丢弃。
-  ///
-  /// 预期：返回 STREAM_INTERRUPTED，并记录一次熔断失败。
   #[tokio::test]
   async fn result_path_dropped_producer_marks_failure() {
     let (_, permit) = permits();
@@ -470,9 +445,6 @@ mod tests {
     assert_eq!(breaker.state(), CircuitState::Open);
   }
 
-  /// 场景：调用方直接 `result()` 等待终态且流成功结束。
-  ///
-  /// 预期：返回最终消息、熔断记录成功、配额归还。
   #[tokio::test]
   async fn result_path_records_success() {
     let (semaphore, permit) = permits();
@@ -494,9 +466,6 @@ mod tests {
     assert_eq!(semaphore.available_permits(), 1);
   }
 
-  /// 场景：调用方直接 `result()` 且流以失败终结。
-  ///
-  /// 预期：终态消息标记为 `Error`、熔断记录失败。
   #[tokio::test]
   async fn result_path_records_failure() {
     let (_, permit) = permits();
@@ -517,9 +486,6 @@ mod tests {
     assert_eq!(breaker.state(), CircuitState::Open);
   }
 
-  /// 场景：调用方直接 `result()` 且流因取消终结。
-  ///
-  /// 预期：终态消息标记为 `Aborted`，熔断保持 Closed。
   #[tokio::test]
   async fn result_path_cancel_does_not_trip_breaker() {
     let (_, permit) = permits();
@@ -550,9 +516,6 @@ mod tests {
     assert_eq!(breaker.state(), CircuitState::Closed);
   }
 
-  /// 场景：先经 `next()` 读到终结事件，再调用 `result()`。
-  ///
-  /// 预期：熔断只回报一次——阈值 2 时一次失败不应打开熔断。
   #[tokio::test]
   async fn terminal_is_reported_only_once() {
     let (_, permit) = permits();
@@ -580,9 +543,6 @@ mod tests {
     );
   }
 
-  /// 场景：`result()` 路径下等待终态超时。
-  ///
-  /// 预期：返回 TIMEOUT 错误并记录失败。
   #[tokio::test(start_paused = true)]
   async fn result_path_idle_timeout() {
     let (_, permit) = permits();

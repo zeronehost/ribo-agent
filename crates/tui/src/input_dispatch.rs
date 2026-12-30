@@ -69,7 +69,6 @@ pub fn handle_key_sync(
   session: &CliSession,
   key: KeyEvent,
 ) -> Option<command_dispatch::PendingCommand> {
-  // ===== 审批浮层态：模态接管 =====
   if approval::handle_approval_key(state, session, &key) {
     return None;
   }
@@ -81,7 +80,6 @@ pub fn handle_key_sync(
     crate::mouse::copy_selection(state);
     return None;
   }
-  // ===== 改参编辑态：Esc 收起编辑回浮层，其余照常 =====
   if state.approval_editing
     && key.kind == crossterm::event::KeyEventKind::Press
     && keybindings::map_key(&key) == Some(Action::Cancel)
@@ -109,29 +107,42 @@ pub fn handle_key_sync(
       None
     }
     Action::ScrollUp => {
-      event_reducer::scroll_by(state, -1);
+      scroll_active(state, -1, false);
       None
     }
     Action::ScrollDown => {
-      event_reducer::scroll_by(state, 1);
+      scroll_active(state, 1, false);
       None
     }
     Action::PageUp => {
-      event_reducer::scroll_page(state, -1);
+      scroll_active(state, -1, true);
       None
     }
     Action::PageDown => {
-      event_reducer::scroll_page(state, 1);
+      scroll_active(state, 1, true);
       None
     }
     Action::Cancel => {
       if state.help_open || state.overlay_text.is_some() {
         state.help_open = false;
         state.overlay_text = None;
+        state.overlay_scroll = 0;
       } else {
         input_view::clear_editor(state);
       }
       None
     }
+  }
+}
+
+/// 滚动当前可见层：通用浮层（`/sessions` 等）优先，否则滚对话区。
+fn scroll_active(state: &mut AppState, direction: i32, page: bool) {
+  if state.overlay_text.is_some() {
+    let lines = if page { direction * 10 } else { direction };
+    crate::view::overlay::scroll_overlay(state, lines);
+  } else if page {
+    event_reducer::scroll_page(state, direction);
+  } else {
+    event_reducer::scroll_by(state, direction);
   }
 }

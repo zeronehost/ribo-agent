@@ -185,7 +185,6 @@ mod tests {
     Storage::new(&PluginRuntimeConfig::default(), &acl)
   }
 
-  /// 场景：三态契约——Ok(None) 表示 key 不存在（正常态）；写入后可读回。
   #[test]
   fn get_returns_none_for_missing_key_and_some_after_put() {
     let storage = storage_with_quota(None);
@@ -200,7 +199,6 @@ mod tests {
     );
   }
 
-  /// 场景：key / value 长度上限（第二道防线）。
   #[test]
   fn oversized_key_or_value_is_rejected() {
     let storage = storage_with_quota(None);
@@ -233,7 +231,6 @@ mod tests {
     ));
   }
 
-  /// 场景：总配额（默认 1MB）——累计写入超限返回 Full，覆盖写入按净增计。
   #[test]
   fn total_quota_is_enforced() {
     let storage = storage_with_quota(Some(1024));
@@ -256,7 +253,6 @@ mod tests {
       .expect("freed quota allows new key");
   }
 
-  /// 场景：插件配额覆写只能收紧（min(覆写, 进程默认)）。
   #[test]
   fn acl_quota_override_can_only_shrink() {
     // 覆写 1KB < 进程默认 1MB：生效
@@ -271,7 +267,6 @@ mod tests {
     ));
   }
 
-  /// 场景：ACL 未授权时 get/put 一律 Denied。
   #[test]
   fn denied_when_acl_disallows_storage() {
     let acl = PluginAcl::default(); // storage = false
@@ -280,8 +275,6 @@ mod tests {
     assert!(matches!(storage.put("k", b"v"), Err(StorageError::Denied)));
   }
 
-  /// 场景：`Storage` 满足 Send + Sync（作为 `Arc<Storage>` 放进
-  /// `HostState` / `HostStateSnapshot` 的前提）。
   #[test]
   fn storage_is_send_and_sync() {
     fn assert_send_sync<T: Send + Sync>() {}

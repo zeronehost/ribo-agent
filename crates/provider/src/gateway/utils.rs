@@ -174,18 +174,12 @@ mod tests {
     .with_max_tokens(1024)
   }
 
-  /// 场景：目录完全合法的提供方。
-  ///
-  /// 预期：校验通过。
   #[test]
   fn accepts_valid_provider() {
     let stub = provider("p1", vec![model("p1", "m1")]);
     assert!(validate_provider(&stub).is_ok());
   }
 
-  /// 场景：提供方未暴露任何模型。
-  ///
-  /// 预期：拒绝注册（INVALID_REQUEST）。
   #[test]
   fn rejects_provider_without_models() {
     let stub = provider("p1", vec![]);
@@ -193,9 +187,6 @@ mod tests {
     assert_eq!(err.code(), INVALID_REQUEST);
   }
 
-  /// 场景：模型声明的 provider 与注册 ID 不一致。
-  ///
-  /// 预期：拒绝注册（INVALID_REQUEST）。
   #[test]
   fn rejects_model_provider_mismatch() {
     let stub = provider("p1", vec![model("p2", "m1")]);
@@ -203,9 +194,6 @@ mod tests {
     assert_eq!(err.code(), INVALID_REQUEST);
   }
 
-  /// 场景：上下文窗口或输出限额为零。
-  ///
-  /// 预期：拒绝注册（INVALID_REQUEST）。
   #[test]
   fn rejects_zero_window_or_output_limit() {
     let zero_window = Model::new(
@@ -231,9 +219,6 @@ mod tests {
     assert_eq!(err.code(), INVALID_REQUEST);
   }
 
-  /// 场景：输出限额超过上下文窗口。
-  ///
-  /// 预期：拒绝注册（INVALID_REQUEST）。
   #[test]
   fn rejects_output_limit_exceeding_window() {
     let stub = provider(
@@ -253,9 +238,6 @@ mod tests {
     assert_eq!(err.code(), INVALID_REQUEST);
   }
 
-  /// 场景：模型 ID 在同一提供方内重复。
-  ///
-  /// 预期：拒绝注册（INVALID_REQUEST）。
   #[test]
   fn rejects_duplicate_model_ids() {
     let stub = provider("p1", vec![model("p1", "m1"), model("p1", "m1")]);
@@ -263,9 +245,6 @@ mod tests {
     assert_eq!(err.code(), INVALID_REQUEST);
   }
 
-  /// 场景：测试桩的建流方法。
-  ///
-  /// 预期：返回 INVALID_REQUEST，便于覆盖测试桩自身的函数。
   #[tokio::test]
   async fn validation_stub_stream_returns_error() {
     let stub = provider("p1", vec![model("p1", "m1")]);

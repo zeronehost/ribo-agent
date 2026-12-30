@@ -22,8 +22,7 @@ use tokio::sync::broadcast;
 
 use crate::{
   events::AgentEvent,
-  session::Session,
-  session_meta::{SessionKind, SessionMeta},
+  session::{Session, SessionKind, SessionMeta},
   types::AgentContext,
   usage::UsageLedger,
 };
@@ -274,8 +273,6 @@ mod tests {
     }
   }
 
-  // 场景：user_text_message 便捷构造。
-  // 预期：产出 User 消息、文本载荷一致、时间戳为当前毫秒。
   #[test]
   fn user_text_message_builds_user_variant() {
     let message = user_text_message("hello");
@@ -287,8 +284,6 @@ mod tests {
     assert_eq!(user_text(&message), "hello");
   }
 
-  // 场景：AgentEmitter 的 try_emit 默认实现（空操作）。
-  // 预期：仅实现 emit 的最小实现可直接调用默认 try_emit，不 panic。
   #[tokio::test]
   async fn emitter_default_try_emit_is_noop() {
     struct MinimalEmitter;
@@ -303,8 +298,6 @@ mod tests {
     emitter.emit(AgentEvent::AgentStart).await;
   }
 
-  // 场景：直通上下文构建的排列与系统提示透传。
-  // 预期：会话快照在前、本轮输入在后；系统提示块原样携带。
   #[tokio::test]
   async fn passthrough_build_orders_snapshot_then_input() {
     let session = Session::new("s1");
@@ -325,8 +318,6 @@ mod tests {
     assert_eq!(texts, vec!["history".to_string(), "input".to_string()]);
   }
 
-  // 场景：PassthroughContextProvider::default 且输入为空。
-  // 预期：系统提示为空、构建结果为空（恒 Ok 的直通语义）。
   #[tokio::test]
   async fn passthrough_default_has_empty_system_prompt() {
     let session = Session::new("s1");
@@ -341,8 +332,6 @@ mod tests {
     assert!(context.messages.is_empty());
   }
 
-  // 场景：SessionProvider 默认 list_with_meta 从内存会话合成元数据。
-  // 预期：元组 key 与 meta.key 一致，kind 为 User、created_at 为 0。
   #[tokio::test]
   async fn session_provider_default_list_with_meta_synthesizes_user_meta() {
     let provider = SessionManager::new();
@@ -358,8 +347,6 @@ mod tests {
     );
   }
 
-  // 场景：SessionProvider 默认 get_or_create_with_usage 回退到 get_or_create。
-  // 预期：返回目标会话，账本与会话类别参数被忽略，不产生错误。
   #[tokio::test]
   async fn session_provider_default_get_or_create_with_usage_falls_back() {
     let provider = SessionManager::new();
@@ -378,8 +365,6 @@ mod tests {
     assert_eq!(session.key, "s1");
   }
 
-  // 场景：ContextProvider 的对象安全性（Arc<dyn _> 跨任务共享）。
-  // 预期：trait 对象调用与具体类型行为一致。
   #[tokio::test]
   async fn context_provider_is_object_safe() {
     let session = Session::new("s1");

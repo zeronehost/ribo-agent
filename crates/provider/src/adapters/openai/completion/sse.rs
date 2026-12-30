@@ -107,8 +107,8 @@ struct WireFunction {
 /// 2. 缓存命中按「官方 details 对象 → 平铺别名 → 顶层同名」三级兜底；
 /// 3. `input` 扣除缓存部分——启用缓存的提供方把缓存计入 `prompt_tokens`，
 ///    而 [`Usage::input`] 语义是「未命中缓存的纯输入」——并 `max(0)` 防御
-///    个别提供方的口径漂移；
-/// 4. `total_tokens` 按统一口径求和。
+///    个别提供方的规则漂移；
+/// 4. `total_tokens` 按同一规则求和。
 fn parse_usage(value: &serde_json::Value) -> Usage {
   // 第一步：基准计数
   let prompt_tokens = value
@@ -326,8 +326,6 @@ mod tests {
   // 测试辅助构造
   // 聚合器与事件流拉取由 crate::test_support 提供。
 
-  // 场景：CRLF 行结束符 + 注释行 + 空行分帧。
-  // 预期：注释与空行不产生帧，data 载荷剥离 \r 后成单帧。
   #[test]
   fn feed_handles_crlf_comments_and_blank_lines() {
     let mut parser = SseParser::default();
@@ -337,8 +335,6 @@ mod tests {
     assert!(frames[0].event.is_none());
   }
 
-  // 场景：一行数据跨多次 chunk 到达。
-  // 预期：不完整的行留在缓冲中，直到空行到达才成帧。
   #[test]
   fn feed_buffers_partial_lines_across_chunks() {
     let mut parser = SseParser::default();
@@ -347,8 +343,6 @@ mod tests {
     assert!(parser.feed(b"\n").is_empty());
   }
 
-  // 场景：同一帧内多行 data 与 event 字段。
-  // 预期：多行 data 以 '\n' 连接，event 名随帧返回。
   #[test]
   fn feed_joins_multi_line_data_and_keeps_event_name() {
     let mut parser = SseParser::default();
@@ -358,16 +352,12 @@ mod tests {
     assert_eq!(frames[0].data, "line1\nline2");
   }
 
-  // 场景：纯 event 无 data 的心跳帧。
-  // 预期：不产生帧（避免被误判为 INVALID_RESPONSE）。
   #[test]
   fn push_line_drops_event_only_frames() {
     let mut parser = SseParser::default();
     assert!(parser.feed(b"event: ping\n\n").is_empty());
   }
 
-  // 场景：末帧不带空行（部分服务商行为）。
-  // 预期：finish 冲刷残余行并按 data 非空成帧。
   #[test]
   fn finish_flushes_trailing_data_without_blank_line() {
     let mut parser = SseParser::default();
@@ -377,8 +367,6 @@ mod tests {
     assert_eq!(frames[0].data, "tail");
   }
 
-  // 场景：finish_reason 的权威映射。
-  // 预期：已知值精确映射；未知值回落 Stop 并保留原文；None 得 Stop。
   #[test]
   fn map_stop_reason_covers_known_and_unknown_values() {
     assert_eq!(map_stop_reason(Some("stop")), (StopReason::Stop, None));
@@ -394,8 +382,6 @@ mod tests {
     assert_eq!(map_stop_reason(None), (StopReason::Stop, None));
   }
 
-  // 场景：usage 解析的三级缓存别名兜底。
-  // 预期：官方 details 对象优先；DeepSeek 平铺别名次之；input 扣除缓存部分。
   #[test]
   fn parse_usage_prefers_official_details_then_aliases() {
     // 1) 官方 details 对象
@@ -426,9 +412,6 @@ mod tests {
     assert_eq!(usage.input + usage.output + usage.cache_read, 0);
   }
 
-  // 场景：错误映射的两级优先级。
-  // 预期：显式 code 优先；未识别 code 落入 message 关键词；
-  // 内容安全关键词优先于其他关键词；无法分类返回 None。
   #[test]
   fn map_provider_error_prefers_explicit_then_keywords() {
     // 显式 code 精确匹配
@@ -462,9 +445,6 @@ mod tests {
     );
   }
 
-  // 场景：文本增量的块纪律自愈 + finalize 的 End 补发与 Done 终结。
-  // 预期：事件序列 Start（spawn 外不验）→ TextStart → TextDelta* →
-  // TextEnd → Done；最终消息内容与 usage / 停止原因正确。
   #[tokio::test]
   async fn text_delta_then_finalize_emits_full_sequence() {
     let (producer, mut stream) = ProviderEventStreamProducer::build();
@@ -520,8 +500,6 @@ mod tests {
     aggregator.finalize(&mut none_producer);
   }
 
-  // 场景：工具调用分片缺 id 且块未登记（必需结构缺失）。
-  // 预期：dispatch 以 INVALID_RESPONSE 终结流。
   #[tokio::test]
   async fn tool_fragment_without_id_terminates_with_invalid_response() {
     let (producer, mut stream) = ProviderEventStreamProducer::build();
@@ -550,8 +528,6 @@ mod tests {
     }
   }
 
-  // 场景：完整分帧 → 分派 → 聚合 → finalize 的端到端路径。
-  // 预期：多帧文本增量聚为单块，[DONE] 帧触发终结；事件流按序完整。
   #[tokio::test]
   async fn dispatch_frames_end_to_end_produce_done() {
     let (producer, mut stream) = ProviderEventStreamProducer::build();
@@ -597,10 +573,6 @@ mod tests {
     }
   }
 
-  /// 场景：推理增量（`reasoning_content`）的分派与收尾。
-  ///
-  /// 预期：自动补 `ReasoningStart`，增量累积到思考块，
-  /// finalize 产出 `ReasoningEnd` 与携带思考内容的终态消息。
   #[tokio::test]
   async fn dispatch_reasoning_delta_then_finalize() {
     let (producer, mut stream) = ProviderEventStreamProducer::build();
@@ -650,10 +622,6 @@ mod tests {
     }
   }
 
-  /// 场景：工具调用分片（id / 函数名 / 参数分段到达）。
-  ///
-  /// 预期：聚合为单个工具调用块，finalize 产出 `ToolCallEnd` 与
-  /// `ToolUse` 停止原因，参数被解析为 JSON 对象。
   #[tokio::test]
   async fn dispatch_tool_delta_accumulates_and_finalizes() {
     let (producer, mut stream) = ProviderEventStreamProducer::build();
@@ -707,9 +675,6 @@ mod tests {
     assert_eq!(aggregator.tools.len(), 0, "finalize 应清空工具状态");
   }
 
-  /// 场景：数据帧不是合法 JSON。
-  ///
-  /// 预期：以 INVALID_RESPONSE 终结，不继续解析。
   #[tokio::test]
   async fn dispatch_invalid_json_terminates_invalid_response() {
     let (producer, mut stream) = ProviderEventStreamProducer::build();
@@ -741,9 +706,6 @@ mod tests {
     }
   }
 
-  /// 场景：服务商在流内返回业务错误。
-  ///
-  /// 预期：映射为 QUOTA_EXCEEDED 并以 Error 终结。
   #[tokio::test]
   async fn dispatch_provider_error_maps_code() {
     let (producer, mut stream) = ProviderEventStreamProducer::build();
@@ -776,9 +738,6 @@ mod tests {
     }
   }
 
-  /// 场景：响应元信息与 choice 内用量。
-  ///
-  /// 预期：`id` / `model` 写入快照，用量从 choice 内解析。
   #[tokio::test]
   async fn dispatch_meta_and_choice_usage() {
     let (producer, mut stream) = ProviderEventStreamProducer::build();
@@ -817,10 +776,6 @@ mod tests {
     }
   }
 
-  /// 场景：流中完全没有 usage 帧（`supports_usage_in_streaming`
-  /// = false 时网关不回 usage）。
-  ///
-  /// 预期：聚合结果 usage 全 0，回合正常完成不判错（宽松兜底）。
   #[tokio::test]
   async fn stream_without_usage_frames_yields_zero_usage() {
     let (producer, mut stream) = ProviderEventStreamProducer::build();
@@ -859,9 +814,6 @@ mod tests {
     }
   }
 
-  /// 场景：工具调用参数聚合结果不是合法 JSON。
-  ///
-  /// 预期：宽松兜底为空对象 `{}`，不判错。
   #[tokio::test]
   async fn finalize_falls_back_to_empty_args_for_invalid_json() {
     let (producer, mut stream) = ProviderEventStreamProducer::build();
@@ -900,9 +852,6 @@ mod tests {
     }
   }
 
-  /// 场景：消费端已放弃时 finalize 关闭文本块。
-  ///
-  /// 预期：`TextEnd` 推送失败后立即返回，不再构建终态。
   #[tokio::test]
   async fn finalize_stops_when_consumer_gone_for_text() {
     let (producer, consumer) = ProviderEventStreamProducer::build();
@@ -919,7 +868,6 @@ mod tests {
     assert!(producer.is_some(), "finalize 不应在推送失败后终结");
   }
 
-  /// 场景：消费端已放弃时 finalize 关闭思考块。
   #[tokio::test]
   async fn finalize_stops_when_consumer_gone_for_reasoning() {
     let (producer, consumer) = ProviderEventStreamProducer::build();
@@ -936,7 +884,6 @@ mod tests {
     assert!(producer.is_some());
   }
 
-  /// 场景：消费端已放弃时 finalize 关闭工具块。
   #[tokio::test]
   async fn finalize_stops_when_consumer_gone_for_tool() {
     let (producer, consumer) = ProviderEventStreamProducer::build();
@@ -953,9 +900,6 @@ mod tests {
     assert!(producer.is_some());
   }
 
-  /// 场景：解析器遇到无冒号行与 id/retry 等无关字段。
-  ///
-  /// 预期：无关行被忽略，只产出真正的 data 帧。
   #[test]
   fn parser_ignores_unknown_and_no_colon_lines() {
     let mut parser = SseParser::default();
@@ -966,7 +910,6 @@ mod tests {
     assert_eq!(frames[0].data, "x");
   }
 
-  /// 场景：错误映射的鉴权与关键词兜底分支。
   #[test]
   fn map_provider_error_covers_auth_and_keywords() {
     assert_eq!(
@@ -995,10 +938,6 @@ mod tests {
     );
   }
 
-  /// 场景：帧携带非标准 event 名，且终结后 producer 已为空。
-  ///
-  /// 预期：event 名仅记录不参与分派；producer 为空时后续帧直接
-  /// 返回 Terminated，不再产生事件。
   #[tokio::test]
   async fn dispatch_ignores_event_name_and_missing_producer() {
     let (producer, mut stream) = ProviderEventStreamProducer::build();
@@ -1041,7 +980,6 @@ mod tests {
     let _ = collect_events(&mut stream).await;
   }
 
-  /// 场景：消费端已放弃时，三类增量分派均返回 ConsumerGone。
   #[tokio::test]
   async fn dispatch_returns_consumer_gone_for_all_delta_kinds() {
     let frames = [
@@ -1067,9 +1005,6 @@ mod tests {
     }
   }
 
-  /// 场景：文本块已打开后消费端放弃，再次追加增量。
-  ///
-  /// 预期：`push_or_gone` 返回 ConsumerGone。
   #[test]
   fn text_delta_reports_consumer_gone_on_subsequent_push() {
     let (producer, consumer) = ProviderEventStreamProducer::build();
@@ -1086,7 +1021,6 @@ mod tests {
     ));
   }
 
-  /// 场景：读取聚合器身份信息；producer 为空时 finalize 直接返回。
   #[test]
   fn aggregator_exposes_identity_and_finalizes_without_producer() {
     let aggregator = crate::test_support::aggregator("p1", "m1");
@@ -1099,9 +1033,6 @@ mod tests {
     assert!(producer.is_none());
   }
 
-  /// 场景：工具增量只带 id 与函数名、不带参数片段。
-  ///
-  /// 预期：登记块后返回 Continue，不产生 ToolCallDelta。
   #[test]
   fn tool_delta_without_args_continues() {
     let (producer, _stream) = ProviderEventStreamProducer::build();
@@ -1112,9 +1043,6 @@ mod tests {
     assert!(matches!(flow, LineFlow::Continue));
   }
 
-  /// 场景：未知 finish_reason。
-  ///
-  /// 预期：原文写入 `raw_stop_reason`，映射结果保留为错误停止原因。
   #[tokio::test]
   async fn finalize_records_unknown_finish_reason() {
     let (producer, mut stream) = ProviderEventStreamProducer::build();

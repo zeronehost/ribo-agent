@@ -203,11 +203,6 @@ mod tests {
     ))
   }
 
-  /// 场景：内容事件在时限内到达 → 返回 Ready，且窥视到的事件
-  /// 连同后续事件与终结事件被无损转发到新流（数量、顺序、内容一致）。
-  ///
-  /// 预期：新流依次收到 Start、TextStart（窥视缓存）、TextDelta（后续
-  /// 转发）、Done（终结分派），最后流关闭。
   #[tokio::test(start_paused = true)]
   async fn ready_stream_forwards_events_losslessly() {
     let (producer, stream) = ProviderEventStreamProducer::build();
@@ -242,10 +237,6 @@ mod tests {
     assert_eq!(new_stream.next().await, None);
   }
 
-  /// 场景：`Start` 事件不算内容（TTFT 语义）——只有 Start 时守卫
-  /// 继续等待，直至策略超时返回 Timeout 而非 Ready。
-  ///
-  /// 预期：Start 之后无内容事件，守卫在 50ms 虚拟时间后返回 Timeout。
   #[tokio::test(start_paused = true)]
   async fn start_event_is_not_treated_as_content() {
     let (producer, stream) = ProviderEventStreamProducer::build();
@@ -262,7 +253,6 @@ mod tests {
     );
   }
 
-  /// 场景：时限内无任何事件 → 返回 Timeout。
   #[tokio::test(start_paused = true)]
   async fn times_out_when_no_event_arrives() {
     let (_producer, stream) = ProviderEventStreamProducer::build();
@@ -274,7 +264,6 @@ mod tests {
     assert_eq!(format!("{res:?}"), "Peeked::Timeout");
   }
 
-  /// 场景：等待期间取消令牌已触发 → 返回 Aborted。
   #[tokio::test(start_paused = true)]
   async fn aborted_when_cancel_token_fired() {
     let (_producer, stream) = ProviderEventStreamProducer::build();
@@ -291,7 +280,6 @@ mod tests {
     assert_eq!(format!("{res:?}"), "Peeked::Aborted");
   }
 
-  /// 场景：原流未终结即关闭（生产端 drop）→ 返回 Closed。
   #[tokio::test(start_paused = true)]
   async fn closed_when_producer_dropped_without_terminal() {
     let (producer, stream) = ProviderEventStreamProducer::build();
@@ -303,12 +291,6 @@ mod tests {
     assert_eq!(format!("{res:?}"), "Peeked::Closed");
   }
 
-  /// 场景：原流在终结事件前意外关闭 → forward_loop 合成
-  /// STREAM_INTERRUPTED 终结事件，消费端不永久挂起。
-  ///
-  /// 预期：先收到窥视转发的 Start、TextStart，随后收到 code 为
-  /// STREAM_INTERRUPTED 的 Error 终结事件；流随即关闭，`result()`
-  /// 路径同样能拿到终态消息（stop_reason 为 Error）。
   #[tokio::test(start_paused = true)]
   async fn synthesized_interrupted_when_source_closes_before_terminal() {
     let (producer, stream) = ProviderEventStreamProducer::build();
@@ -339,9 +321,6 @@ mod tests {
     assert_eq!(final_msg.stop_reason, StopReason::Error);
   }
 
-  /// 场景：窥视到内容后，源流以 `Error` 终结事件结束。
-  ///
-  /// 预期：`Error` 事件被原样转发，消费端可读取错误码。
   #[tokio::test(start_paused = true)]
   async fn forwards_error_terminal_event() {
     let (producer, stream) = ProviderEventStreamProducer::build();
@@ -367,7 +346,6 @@ mod tests {
     assert_eq!(new_stream.next().await, None);
   }
 
-  /// 场景：`Peeked` 的 Debug 输出覆盖全部变体。
   #[test]
   fn peeked_debug_covers_all_variants() {
     let (_, stream) = ProviderEventStreamProducer::build();
@@ -378,18 +356,12 @@ mod tests {
     assert_eq!(format!("{:?}", Peeked::Closed), "Peeked::Closed");
   }
 
-  /// 场景：`into_ready` 收到非 Ready 结果。
-  ///
-  /// 预期：panic（覆盖测试辅助函数的失败分支）。
   #[test]
   #[should_panic(expected = "预期 Peeked::Ready")]
   fn into_ready_panics_for_non_ready() {
     let _ = into_ready(Peeked::Timeout);
   }
 
-  /// 场景：转发窥视缓存时消费端已关闭。
-  ///
-  /// 预期：转发任务在首个事件处直接返回，不 panic。
   #[tokio::test]
   async fn forward_loop_stops_when_consumer_closed() {
     let (producer, consumer) = ProviderEventStreamProducer::build();
@@ -404,9 +376,6 @@ mod tests {
     .await;
   }
 
-  /// 场景：转发后续事件时消费端关闭。
-  ///
-  /// 预期：任务在 while 循环的推送处返回，不 panic。
   #[tokio::test]
   async fn forward_loop_stops_on_later_push_when_consumer_closed() {
     let (producer, mut consumer) = ProviderEventStreamProducer::build();
@@ -433,9 +402,6 @@ mod tests {
     drop(source_producer);
   }
 
-  /// 场景：终结分派函数收到非终结事件（违反契约）。
-  ///
-  /// 预期：不推送任何终结事件，生产端被丢弃，消费端读取到通道关闭。
   #[tokio::test]
   async fn terminal_producer_ignores_non_terminal_event() {
     let (producer, mut consumer) = ProviderEventStreamProducer::build();

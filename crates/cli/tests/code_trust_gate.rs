@@ -58,8 +58,6 @@ fn outcome(
   }
 }
 
-/// 场景：有 Global 域但项目未信任 → 插件不加载（连缺失 wasm 都不触碰），
-/// 装配成功且 warnings 含提示文案；技能/AGENTS.md 不受影响。
 #[test]
 fn untrusted_project_skips_plugins_with_warning() {
   let dir = tempfile::tempdir().expect("temp dir");
@@ -80,7 +78,6 @@ fn untrusted_project_skips_plugins_with_warning() {
   );
 }
 
-/// 场景：项目已 code-trusted → 尝试加载，缺失 wasm 仍致命（闸门不掩盖真实加载错误）。
 #[test]
 fn trusted_project_attempts_load_and_stays_fatal_on_missing_wasm() {
   let dir = tempfile::tempdir().expect("temp dir");
@@ -97,7 +94,6 @@ fn trusted_project_attempts_load_and_stays_fatal_on_missing_wasm() {
   assert_eq!(err.code(), "plugin_file_missing");
 }
 
-/// 场景：无 Global 域（code_trust=None）→ 退化为自动加载，缺失 wasm 致命（兼容旧行为）。
 #[test]
 fn no_global_domain_keeps_legacy_auto_load() {
   let dir = tempfile::tempdir().expect("temp dir");

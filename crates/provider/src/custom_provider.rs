@@ -145,9 +145,6 @@ mod tests {
     (provider, model)
   }
 
-  // 场景：自定义 provider 注册进 Gateway 并按模型路由选中。
-  // 预期：注册成功（模型归属一致），gateway.stream 按模型解析到
-  // 本 provider 并成功建流。
   #[tokio::test]
   async fn custom_provider_registers_into_gateway() {
     let (provider, _model) = fixture();
@@ -169,9 +166,6 @@ mod tests {
     }
   }
 
-  // 场景：流式解析跑通 mock 行协议。
-  // 预期：Start → 三个 TextDelta → Done；终态消息归属正确、
-  // usage.output 为分块累计字节数、停止原因 Stop。
   #[tokio::test]
   async fn custom_provider_streams_mock() {
     let (provider, model) = fixture();
@@ -205,9 +199,6 @@ mod tests {
     assert_eq!(message.usage.output, expected, "output = 分块累计字节数");
   }
 
-  // 场景：回复耗尽的兜底行为。
-  // 预期：不 panic 不挂起，以空文本 Done(Stop) 收敛（与 mock 脚本
-  // 耗尽报错不同——本示例定位是演示，耗尽按空回复处理）。
   #[tokio::test]
   async fn exhausted_replies_return_empty_done() {
     let (provider, model) = fixture();

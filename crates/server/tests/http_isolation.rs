@@ -73,7 +73,7 @@ fn build_state(caller: &str) -> ServerState {
   ServerState::new(build_harness(caller), build_config())
 }
 
-/// 构造 mock Harness（服务状态与审批路由共用同一事件中心）。
+/// 构造 mock Harness（服务状态与审批路由共用事件中心）。
 fn build_harness(caller: &str) -> Arc<Harness> {
   let root = test_dir(caller);
   let store = Arc::new(JsonlSessionStore::new(root.clone()));
@@ -178,8 +178,6 @@ async fn start_server(
   (format!("http://{addr}"), handle)
 }
 
-/// 场景：一次完整会话可由外部请求驱动完成。
-/// 预期：POST messages 返回助手消息，GET 历史可复现。
 #[tokio::test]
 async fn full_session_driven_by_http() {
   let (base, handle) = start_server(build_state("full_session")).await;
@@ -208,8 +206,6 @@ async fn full_session_driven_by_http() {
   handle.abort();
 }
 
-/// 场景：两个用户的会话历史互不可见。
-/// 预期：alice 建会话后，bob GET 同名 key 得到 404，列表互不含对方会话。
 #[tokio::test]
 async fn two_users_cannot_see_each_other() {
   let (base, handle) = start_server(build_state("two_users")).await;
@@ -255,8 +251,6 @@ async fn two_users_cannot_see_each_other() {
   handle.abort();
 }
 
-/// 场景：非法会话键被拒。
-/// 预期：含斜杠的键在路由层不匹配（404）；其余非法键在 handler 返回 400。
 #[tokio::test]
 async fn invalid_keys_rejected() {
   let (base, handle) = start_server(build_state("invalid_keys")).await;
@@ -292,8 +286,6 @@ async fn invalid_keys_rejected() {
   handle.abort();
 }
 
-/// 场景：无 token / 错误 token 被拒。
-/// 预期：401 且错误码 auth.invalid。
 #[tokio::test]
 async fn missing_or_invalid_token_rejected() {
   let (base, handle) = start_server(build_state("auth")).await;
@@ -320,10 +312,6 @@ async fn missing_or_invalid_token_rejected() {
   handle.abort();
 }
 
-/// 场景：POST /v1/sessions/{key}/model 会话内切模型。
-/// 预期：合法双元组 200（temporary=true）；不可达模型 400
-/// validation.model_not_found；缺 provider 400 invalid_request；
-/// 切换后消息回合正常收敛。
 #[tokio::test]
 async fn set_session_model_switches_and_validates() {
   let (base, handle) = start_server(build_state("set_model")).await;
@@ -375,11 +363,6 @@ async fn set_session_model_switches_and_validates() {
   handle.abort();
 }
 
-/// 场景：OpenAPI 端点（utoipa 编译期生成）。
-///
-/// 预期：`/api-docs/openapi.json` 公开可达（无鉴权），含全部会话
-/// 路径、请求体 schema 与各端点 200 成功响应体 schema；`/docs` 返回 HTML
-/// 参考页。规格只描述 API 形态不含用户数据，因此公开不破坏隔离模型。
 #[tokio::test]
 async fn openapi_doc_and_reference_page_are_served() {
   let (base, handle) = start_server(build_state("openapi")).await;
@@ -528,11 +511,6 @@ async fn openapi_doc_and_reference_page_are_served() {
   handle.abort();
 }
 
-/// 场景：审批决策端点的多用户隔离与生命周期。
-///
-/// 预期：bob 决策 alice 的挂起请求 → 404 `validation.approval_not_found`
-/// 且条目保留；alice 决策 → 200；已消费的 request_id 再决策 → 404；
-/// 未知 request_id → 404（同一错误码，不泄露存在性）。
 #[tokio::test]
 async fn approval_decisions_are_namespaced() {
   let (state, router) = build_approval_state("approval_ns");
@@ -613,10 +591,6 @@ async fn approval_decisions_are_namespaced() {
   handle.abort();
 }
 
-/// 场景：审批决策请求体校验。
-///
-/// 预期：非法 action 与 edit 缺 args → 400 `validation.invalid_request`；
-/// approve 携带即席授权指令时按授权种类送达（oneshot 缺省）。
 #[tokio::test]
 async fn approval_endpoint_validates_request_body() {
   let (state, router) = build_approval_state("approval_body");
@@ -679,9 +653,6 @@ async fn approval_endpoint_validates_request_body() {
   handle.abort();
 }
 
-/// 场景：审批通道未装配时端点的降级行为。
-///
-/// 预期：404 `approval.not_found`（通道故障语义，与 request_id 无关）。
 #[tokio::test]
 async fn approval_endpoint_degrades_without_router() {
   let (base, handle) = start_server(build_state("approval_off")).await;
@@ -712,8 +683,6 @@ fn authed_session(
     .header("Authorization", format!("Bearer {token}"))
 }
 
-/// 场景：打快照 → 再跑一轮 → 回滚到快照的完整生命周期。
-/// 预期：列表含快照及其节点 id；回滚返回目标节点与放弃计数
 ///（目标为当前叶的直系祖先时按 Harness 语义记 0）；未知目标与
 /// 空白快照名均被 400 拒绝。
 #[tokio::test]
@@ -803,9 +772,6 @@ async fn snapshot_and_rollback_roundtrip() {
   handle.abort();
 }
 
-/// 场景：用量与模型查看端点，以及无活动运行时的 steer。
-/// 预期：有消息后 usage 返回三维对象；model 初始未覆盖、切换后可查回；
-/// steer 返回 injected=false（尽力而为，不是失败）。
 #[tokio::test]
 async fn usage_and_model_reads() {
   let (base, handle) = start_server(build_state("usage_model_reads")).await;
@@ -875,9 +841,6 @@ async fn usage_and_model_reads() {
   handle.abort();
 }
 
-/// 场景：新增端点继承命名空间隔离与鉴权。
-/// 预期：bob 读 alice 的快照/用量/模型一律 404，写操作同样 404；
-/// 无 token 访问 usage 返回 401。
 #[tokio::test]
 async fn new_endpoints_are_namespaced() {
   let (base, handle) = start_server(build_state("new_endpoints_ns")).await;

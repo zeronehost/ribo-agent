@@ -249,7 +249,6 @@ mod tests {
     )
   }
 
-  /// 场景：读取适配器的身份与模型目录。
   #[test]
   fn exposes_identity_and_models() {
     let addr = "127.0.0.1:1".parse::<SocketAddr>().expect("地址");
@@ -260,9 +259,6 @@ mod tests {
     assert!(!adapter.is_retrying_provider());
   }
 
-  /// 场景：请求未在目录中暴露的模型。
-  ///
-  /// 预期：本地校验阶段返回 INVALID_REQUEST，不发起请求。
   #[tokio::test]
   async fn rejects_model_not_exposed() {
     let addr = "127.0.0.1:1".parse::<SocketAddr>().expect("地址");
@@ -284,9 +280,6 @@ mod tests {
     assert_eq!(err.code(), INVALID_REQUEST);
   }
 
-  /// 场景：未配置 API Key。
-  ///
-  /// 预期：返回 AUTH_FAILED。
   #[tokio::test]
   async fn rejects_missing_api_key() {
     let addr = "127.0.0.1:1".parse::<SocketAddr>().expect("地址");
@@ -308,9 +301,6 @@ mod tests {
     assert_eq!(err.code(), AUTH_FAILED);
   }
 
-  /// 场景：采样温度超出合法区间。
-  ///
-  /// 预期：返回 INVALID_REQUEST，不发起请求。
   #[tokio::test]
   async fn rejects_invalid_temperature() {
     let addr = "127.0.0.1:1".parse::<SocketAddr>().expect("地址");
@@ -338,9 +328,6 @@ mod tests {
     assert_eq!(err.code(), INVALID_REQUEST);
   }
 
-  /// 场景：上游返回非 2xx。
-  ///
-  /// 预期：按 HTTP 状态映射为 RATE_LIMITED。
   #[tokio::test]
   async fn maps_http_error_status() {
     let (addr, handle) =
@@ -364,9 +351,6 @@ mod tests {
     assert_eq!(err.code(), RATE_LIMITED);
   }
 
-  /// 场景：连接失败（端口不可达）。
-  ///
-  /// 预期：映射为 TRANSPORT。
   #[tokio::test]
   async fn maps_transport_error() {
     let addr = "127.0.0.1:1".parse::<SocketAddr>().expect("地址");
@@ -406,9 +390,6 @@ mod tests {
     assert_eq!(err.code(), TRANSPORT);
   }
 
-  /// 场景：等待响应头超时。
-  ///
-  /// 预期：返回 TIMEOUT。
   #[tokio::test]
   async fn times_out_waiting_for_headers() {
     let (addr, handle) = serve(None).await;
@@ -434,9 +415,6 @@ mod tests {
     assert_eq!(err.code(), TIMEOUT);
   }
 
-  /// 场景：等待响应头期间被取消。
-  ///
-  /// 预期：返回 CANCELLED。
   #[tokio::test]
   async fn cancels_while_waiting_for_headers() {
     let (addr, handle) = serve(None).await;
@@ -471,9 +449,6 @@ mod tests {
     assert_eq!(err.code(), CANCELLED);
   }
 
-  /// 场景：成功建流并消费 SSE。
-  ///
-  /// 预期：返回事件流，最终消息包含聚合文本且以 Stop 结束。
   #[tokio::test]
   async fn streams_sse_events_and_finishes() {
     let body = "data: {\"id\":\"r1\",\"model\":\"m1\",\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
@@ -502,10 +477,6 @@ mod tests {
     assert_eq!(message.content.len(), 1);
   }
 
-  /// 场景：SSE 在末尾只有 `[DONE]` 且没有空行。
-  ///
-  /// 预期：EOF 冲刷残余帧后由 `[DONE]` 触发终结（走 EOF 冲刷的
-  /// Terminated 分支）。
   #[tokio::test]
   async fn eof_with_trailing_done_without_blank_line() {
     let (addr, handle) =
@@ -529,9 +500,6 @@ mod tests {
     assert!(message.content.is_empty());
   }
 
-  /// 场景：消费端在建流后立即放弃。
-  ///
-  /// 预期：解析任务观察到消费端关闭并静默退出，不产生错误。
   #[tokio::test]
   async fn drop_stream_before_consuming() {
     let body = "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\ndata: [DONE]\n\n";
@@ -556,10 +524,6 @@ mod tests {
     handle.await.expect("服务端任务不应 panic");
   }
 
-  /// 场景：SSE 在最后一个帧后直接 EOF（无 [DONE] 哨兵）。
-  ///
-  /// 预期：截断检测生效——finalize 收敛为 Error + STREAM_INTERRUPTED，
-  /// 已聚合内容（"x"）仍保留在 terminal_error 消息里。
   #[tokio::test]
   async fn stream_eof_without_done_converges_to_error() {
     let body =
@@ -593,9 +557,6 @@ mod tests {
     );
   }
 
-  /// 场景：流式传输中途取消。
-  ///
-  /// 预期：以 Aborted 终结，错误码为 CANCELLED。
   #[tokio::test]
   async fn cancels_mid_stream() {
     let head = format!(
@@ -634,9 +595,6 @@ mod tests {
     assert_eq!(message.stop_reason, ra_core::message::StopReason::Aborted);
   }
 
-  /// 场景：响应体以 chunked 编码传输但中途被截断。
-  ///
-  /// 预期：读取失败映射为 TRANSPORT，并以 Error 终结。
   #[tokio::test]
   async fn read_error_maps_to_transport() {
     let raw = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n10\r\ndata: {\"choices\"";

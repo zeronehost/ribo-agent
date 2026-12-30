@@ -3,6 +3,23 @@
 > 本项目所有值得注意的变更都会记录在本文件中。
 > 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## \[0.0.18] — 2026-12-30
+
+### 新增（Added）
+
+- 主会话按场景注入两段静态系统提示指引：`[session] planning = true` 时注入 `<planning-guidance>` 并注册 `plan`，主会话恒注入 `<subagent-guidance>`，由模型按任务复杂度自行决定是否规划或委派；`SubagentTool` 描述同步。子代理不注入这两段，也不暴露 `plan`。
+- TUI 的全部工具调用、推理和子代理轨迹接入默认折叠的 Collapse 面板：折叠态显示工具名与状态，展开态显示结果；`read` / `write` / `edit` 只显示行数与路径，不显示文件内容。`Thinking` 开始时展开、完成时折叠；子代理卡片实时显示增量轨迹、结束自动折叠，轨迹内文件参数与结果做路径和行数脱敏。
+
+### 变更（Changed）
+
+- 每个 Rust 源码文件的非测试部分限制在 500 行内，超限文件按功能命名拆分子模块；移除全仓零引用的公开死项及不可达的会话移除回调链。
+
+### 修复（Fixed）
+
+- 累计 `MessageUpdate` 快照不再重复插入 think 面板：`streaming_thinking_id` 绑定到当前助手消息全生命周期，推理完成只折叠不解绑。空白正文且无错误的助手消息不再渲染空卡片，历史回放保留 `assistant.error_message`。
+- 子代理轨迹按 `think ›` 段全文去重，跳过空白推理与空白 assistant；实时增量、重同步、历史回放和终态校准使用同一过滤与截断逻辑。
+- CI 与发布工作流全部改用 `stable` 工具链，与 `rust-toolchain.toml` 一致，修复 musl / wasm32 目标缺 std 的 `E0463` 构建失败。
+
 ## \[0.0.17] — 2026-12-25
 
 ### 变更（Changed）

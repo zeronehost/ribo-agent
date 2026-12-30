@@ -100,9 +100,6 @@ mod tests {
   use super::*;
   use crate::test_support::TempRoot;
 
-  /// 场景：以完整上下文构造 fs 插件并登记工具。
-  ///
-  /// 预期：id 为 `builtin.fs`，工具集恰为 10 个 fs 工具，名称与迁移前一致。
   #[test]
   fn registers_exact_fs_toolset() {
     let tmp = TempRoot::new("builtin-fs-plugin");
@@ -129,9 +126,6 @@ mod tests {
     );
   }
 
-  /// 场景：构造上下文时未提供 `fs_root`。
-  ///
-  /// 预期：`BuiltinFsPlugin::new` 按文档约定 panic。
   #[test]
   #[should_panic(expected = "builtin.fs requires fs_root")]
   fn panics_when_fs_root_is_missing() {
@@ -139,9 +133,6 @@ mod tests {
     let _ = BuiltinFsPlugin::new(&ctx);
   }
 
-  /// 场景：从上下文取到的 `Arc<FsRoot>` 与装配层共享所有权。
-  ///
-  /// 预期：插件持有的 Arc 与上下文来自同一实例（强计数大于 1）。
   #[test]
   fn shares_fs_root_arc_with_context() {
     let tmp = TempRoot::new("builtin-fs-arc");

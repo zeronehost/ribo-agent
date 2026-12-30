@@ -12,7 +12,7 @@ pub const MAX_INPUT_ROWS: usize = 6;
 
 /// 把逻辑行按可用宽度折成视觉行（字符级贪心、CJK 宽字符友好）。
 ///
-/// 与根布局的高度估算共用本函数，保证「折行口径」唯一：长单行不再
+/// 与根布局的高度估算共用本函数，保证「折行规则」唯一：长单行不再
 /// 挤在一行、把后续内容滚出视口。折行结果与
 /// [`crate::render_helpers::hard_wrap`] 严格一致。
 pub fn wrapped_lines(state: &AppState, width: u16) -> Vec<String> {
@@ -184,8 +184,6 @@ pub fn set_editor_text(state: &AppState, text: &str) {
 mod tests {
   use super::*;
 
-  // 场景：ASCII 长行按显示宽度折成多个视觉行。
-  // 预期：10 宽下 25 字符 → 3 行（10/10/5）。
   #[test]
   fn wraps_ascii_long_line() {
     let lines = ["a".repeat(25)];
@@ -193,9 +191,6 @@ mod tests {
     assert_eq!(wrapped, vec!["a".repeat(10), "a".repeat(10), "a".repeat(5)]);
   }
 
-  // 场景：光标落在折行边界前后的视觉坐标。
-  // 预期：10 宽下 25 字符，col=15 → (行 1, 列 5)；
-  //       col=20 恰在折行边界 → 下一行行首 (2, 0)；文末 col=25 → (2, 5)。
   #[test]
   fn maps_cursor_to_visual_position() {
     let lines = ["a".repeat(25)];
@@ -205,9 +200,6 @@ mod tests {
     assert_eq!(map_cursor(&lines, (0, 25), 10), (2, 5));
   }
 
-  // 场景：CJK 宽字符按显示宽度折行，光标映射用字符索引。
-  // 预期：10 宽下 6 个汉字（宽 12）→ 2 行（5 字 / 1 字）；
-  //       col=5 恰在边界 → (1, 0)。
   #[test]
   fn maps_cjk_cursor() {
     let lines = ["汉".repeat(6)];
@@ -216,15 +208,12 @@ mod tests {
     assert_eq!(map_cursor(&lines, (0, 6), 10), (1, 1));
   }
 
-  // 场景：多逻辑行时视觉行号累加。
-  // 预期：首行 12 字符（10 宽 → 2 行），次行光标 col=2 → 视觉 (2, 2)。
   #[test]
   fn maps_cursor_across_logical_lines() {
     let lines = ["a".repeat(12), "bcdef".to_string()];
     assert_eq!(map_cursor(&lines, (1, 2), 10), (2, 2));
   }
 
-  // 场景：视觉坐标逆映射与 map_cursor 互逆（含 CJK 宽字符）。
   #[test]
   fn maps_visual_cursor_back_to_editor() {
     let lines = vec!["汉".repeat(6), "abcdef".to_string()];

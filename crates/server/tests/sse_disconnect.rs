@@ -193,8 +193,6 @@ async fn wait_assistant_stop_reason(
   panic!("{context}: 6s 内未在转录中看到助手消息");
 }
 
-// 场景：cancel_on_disconnect = true（默认），客户端断开。
-// 预期：回合在事件回放期间被取消，助手消息以 Aborted 收敛。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn disconnect_cancels_run_when_enabled() {
   let (addr, _harness) =
@@ -207,8 +205,6 @@ async fn disconnect_cancels_run_when_enabled() {
     .await;
 }
 
-// 场景：cancel_on_disconnect = false，客户端断开。
-// 预期：回合不受断开影响，回放跑完为止，助手消息以 Stop 收敛。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn disconnect_leaves_run_running_when_disabled() {
   let (addr, _harness) =

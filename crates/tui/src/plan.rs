@@ -81,7 +81,7 @@ pub fn status_color(status: PlanStepStatus) -> Option<Color> {
   }
 }
 
-/// 单个步骤行的整行样式（与 `CollapsePanel::lines_with_tags` 折行同口径）。
+/// 单个步骤行的整行样式（与 `CollapsePanel::lines_with_tags` 折行同规则）。
 pub fn step_style(status: PlanStepStatus) -> Style {
   match status_color(status) {
     Some(color) => Style::default().fg(color),

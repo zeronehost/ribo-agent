@@ -287,8 +287,6 @@ mod tests {
     ]
   }
 
-  /// 场景：project_event 穷尽覆盖 12 个变体。
-  /// 预期：6 个白名单变体投影成功且标签一致；6 个 payload / 显示层变体返回 None。
   #[test]
   fn project_event_covers_all_variants() {
     let expected: [Option<&str>; 12] = [
@@ -326,8 +324,6 @@ mod tests {
     }
   }
 
-  // 场景：投影产物脱敏——序列化后的标签不含任何 payload 字符串。
-  // 预期：白名单 6 变体的投影经 serde_json 序列化后不含正文 / 参数 / 结果文本。
   #[test]
   fn projected_tags_carry_no_payload() {
     for event in all_variants() {
@@ -349,8 +345,6 @@ mod tests {
     }
   }
 
-  // 场景：投影仅携带声明的脱敏字段。
-  // 预期：ToolExecutionStart 只含工具名；ToolExecutionEnd 只含工具名 + is_error。
   #[test]
   fn projected_tags_only_carry_sanitized_fields() {
     let events = all_variants();
@@ -380,8 +374,6 @@ mod tests {
     );
   }
 
-  // 场景：PluginEventKind serde 严格解析。
-  // 预期：snake_case 解析成功；未知字符串直接报错（Fail-Fast，不静默）。
   #[test]
   fn plugin_event_kind_serde_is_strict() {
     let kind: PluginEventKind =
@@ -400,8 +392,6 @@ mod tests {
     );
   }
 
-  // 场景：PluginEventTag serde round-trip。
-  // 预期：标签序列化后可无损还原（WIT 阶段 ABI 编码复用同一形状）。
   #[test]
   fn plugin_event_tag_serde_round_trip() {
     let tags = vec![
@@ -425,7 +415,6 @@ mod tests {
     }
   }
 
-  // 场景：全部 kind 当前均可投影（装配期可达性校验的基线）。
   #[test]
   fn all_kinds_are_projectable() {
     for kind in [

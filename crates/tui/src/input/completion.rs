@@ -114,7 +114,6 @@ fn common_prefix<'a>(names: impl Iterator<Item = &'a str>) -> String {
 mod tests {
   use super::*;
 
-  // 场景：前缀补全（唯一命中 → 命令名 + 尾随空格）。
   #[test]
   fn unique_prefix_completes_with_space() {
     let completion = complete("/se").expect("/se 应命中 /sessions");
@@ -122,7 +121,6 @@ mod tests {
     assert!(!completion.ambiguous);
   }
 
-  // 场景：多候选 → 最长公共前缀 + 候选列表。
   #[test]
   fn ambiguous_completion_reports_alternatives() {
     // /s 命中 /stop /skills /sessions（status 为 CliOnly 不参与补全）
@@ -132,14 +130,12 @@ mod tests {
     assert!(completion.text.starts_with("/s"));
   }
 
-  // 场景：别名参与模糊匹配（c 命中 /cancel）。
   #[test]
   fn aliases_participate() {
     let completion = complete("/ca").expect("/ca 应命中 /cancel 别名");
     assert_eq!(completion.text, "/cancel ");
   }
 
-  // 场景：带空格（已有参数）不补全；普通文本不补全。
   #[test]
   fn no_completion_for_args_or_plain_text() {
     assert!(complete("/sessions work").is_none());
@@ -147,7 +143,6 @@ mod tests {
     assert!(complete("/zzz").is_none());
   }
 
-  // 场景：空 token（仅 "/"）列出全部命令（CliOnly 命令被过滤）。
   #[test]
   fn bare_slash_lists_all() {
     let completion = complete("/").expect("/ 应列出全部");

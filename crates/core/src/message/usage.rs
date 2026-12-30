@@ -160,9 +160,6 @@ impl UsageCost {
 mod tests {
   use super::*;
 
-  /// 场景：必填字段与可选字段均存在时逐项累加。
-  ///
-  /// 预期：计数、费用与可选字段全部相加。
   #[test]
   fn add_accumulates_all_fields() {
     let mut total = Usage {
@@ -220,9 +217,6 @@ mod tests {
     );
   }
 
-  /// 场景：对方可选字段缺省时，本方的可选字段保持原值。
-  ///
-  /// 预期：`cache_write_1h` 保留、`reasoning` 仍为 `None`。
   #[test]
   fn add_keeps_optional_none_when_other_absent() {
     let mut total = Usage::zero();
@@ -235,7 +229,6 @@ mod tests {
     assert_eq!(total.reasoning, None);
   }
 
-  /// 场景：`total_tokens` 为 0 时退化为分量求和，大于 0 时直接采用上报值。
   #[test]
   fn context_tokens_prefers_reported_total_or_component_sum() {
     let mut usage = Usage {
@@ -251,7 +244,6 @@ mod tests {
     assert_eq!(usage.context_tokens(), 42, "已上报总量时应直接采用");
   }
 
-  /// 场景：serde 往返保留可选字段，并使用 camelCase 键。
   #[test]
   fn serde_roundtrip_preserves_optional_fields() {
     let usage = Usage {
@@ -280,7 +272,6 @@ mod tests {
     assert_eq!(back, usage);
   }
 
-  /// 场景：可选字段为 `None` 时序列化省略对应键。
   #[test]
   fn serde_skips_absent_optional_fields() {
     let value = serde_json::to_value(Usage::zero()).expect("序列化应成功");
